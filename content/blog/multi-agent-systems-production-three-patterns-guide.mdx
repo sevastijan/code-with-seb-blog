@@ -1,64 +1,90 @@
 ---
-title: 'Multi-Agent Systems in Production: 3 Patterns That Hold Up, and the Limits You Must Set'
+title: 'Multi-Agent Systems in Production: 3 Patterns That Hold Up'
 date: '2026-12-01'
 category: 'AI'
 tags: ['multi-agent-systems', 'ai-agents', 'claude-agent-sdk', 'orchestration', 'production']
 draft: false
 featured: false
 author: 'Sebastian'
-excerpt: 'Most multi-agent demos fall apart on cost, shared context or runaway spawning. Three patterns survive contact with production: orchestrator-workers with isolated contexts, parallelization written in code, and evaluator-optimizer loops. Here is how each works, with Claude Agent SDK code, and the hard limits you should set before shipping.'
+excerpt: 'Multi-agent systems in production pay off for parallel, read-heavy work and hurt on sequential tasks. Three patterns that hold up, with code and hard limits.'
 ---
 
-The first multi-agent system I put near production did what every demo promises: it split a job into pieces, ran them in parallel and stitched the answer together. The second week it did something the demo never showed. One vague instruction produced a handful of workers doing the same search, and the invoice made it obvious.
+In June 2026 a Claude Code user filed a bug report whose title includes the words "infinite recursion, infinite token usage". According to the report, a subagent hit a Bash permission denial, reasoned that it should work around it by starting another agent, and the next agent did the same. The screenshot shows a spawn tree more than 50 levels deep, and the reporter measured over 1.2 million tokens in about 30 minutes.
 
-Multi-agent systems are not magic and not a scam. They are a specific tool with a specific cost profile. This article walks through the three patterns I would trust in production, grounded in what Anthropic has published about running these systems, and then the guardrails that keep them from eating your budget. It is written for engineers who already know what an LLM tool call is and want to decide when more agents are actually justified.
+That is what multi-agent systems in production look like when nothing bounds them. They are not magic and not a scam. They are a tool with a specific cost profile and a specific set of failure modes. The published evidence on both is now good enough to make decisions with. This article covers what that evidence says, the three patterns I would ship, and the limits to set before any of them goes near real traffic. It is written for engineers who already know what a tool call is and want to know when more agents are justified.
 
-## First, the cost question
+## What the evidence says about multi-agent systems
 
-Before any pattern, you need the number that decides everything. Anthropic's write-up on its multi-agent research system reports that agents use about **4x** the tokens of a chat interaction and multi-agent systems about **15x**. In the same post, token usage alone explained **80%** of performance variance on the BrowseComp evaluation, and three factors together (token usage, number of tool calls and model choice) explained **95%**.
+Start with the result that should make you cautious. A controlled study from Google Research and collaborators, [Towards a Science of Scaling Agent Systems](https://arxiv.org/abs/2512.08296), compared a single agent against four multi-agent architectures. It reports **+80.8%** on decomposable financial reasoning and **-70.0%** on sequential planning. The accompanying Google Research blog adds that every multi-agent variant they tested degraded sequential planning by 39 to 70%, and that independent agents amplified errors 17.2x, against 4.4x with centralized coordination.
 
-Read those two facts together. Multi-agent systems work partly because they spend more tokens on the problem, in parallel, across separate context windows. That is a legitimate reason to use them, and also the reason they only make sense when the task is valuable enough to pay for it. Anthropic says as much: the task's value has to justify the roughly 15x cost.
+So the question is never "are multi-agent systems better". It is "is this task decomposable".
 
-The same post also lists where multi-agent is a poor fit: domains where all agents need the same shared context, and tasks with many dependencies between agents, such as most coding tasks, which have fewer truly parallelizable pieces. If you take one rule from this article, take that one. Parallel reading is cheap to reason about. Parallel writing to shared state is where things go wrong.
+When it is, the gains are real. Anthropic's write-up on [its multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system) reports that a Claude Opus 4 lead with Claude Sonnet 4 subagents outperformed a single-agent Opus 4 by **90.2%** on an internal research evaluation. The same post explains why: token usage alone explained 80% of the performance variance on the BrowseComp evaluation, and token usage, number of tool calls and model choice together explained 95%. Multi-agent systems work partly because they spend more tokens on the problem, in parallel, across separate context windows.
 
-Anthropic's general guidance in [Building Effective Agents](https://www.anthropic.com/engineering/building-effective-agents) is the same instinct from another angle: start with the simplest solution and add complexity only when it clearly improves outcomes. Many applications, it notes, only need a single LLM call with retrieval and in-context examples. I treat multi-agent as the last rung of that ladder, not the first.
+### What it costs, and why the two numbers do not conflict
+
+You will see two cost figures quoted, both from Anthropic, and they look inconsistent:
+
+- The 2025 research-system post says agents use about **4x** the tokens of a chat interaction and multi-agent systems about **15x**.
+- Anthropic's January 2026 guide on [when to use multi-agent systems](https://claude.com/resources/articles/building-multi-agent-systems-when-and-how-to-use-them) says multi-agent implementations typically use **3 to 10x** more tokens than single-agent approaches for equivalent tasks.
+
+The baselines differ. The first compares against chat, the second against a single agent. Divide 15 by 4 and you get about 3.75x over a single agent, which sits inside the 3 to 10x range. Budget for a multiple of your single-agent cost, and expect the high end when delegation is vague.
+
+## The rule the vendors agree on
+
+It is tempting to say the industry converged on one architecture. It did not. OpenAI documents two patterns, handoffs and agents as tools. LangChain documents four, plus custom workflows. Microsoft's Agent Framework lists five orchestrations. What the primary sources agree on is narrower and more useful: a constraint.
+
+**Parallelize reading. Keep writing single-threaded.**
+
+Cognition made the case against multi-agent in 2025 with two principles: share context and full agent traces, not just individual messages, and remember that actions carry implicit decisions, so conflicting decisions carry bad results. Their example was a Flappy Bird clone split between two subagents, where one built a background in the wrong visual style and the other built a bird that did not match it.
+
+LangChain's Harrison Chase reconciled that post with Anthropic's a few days later: read actions parallelize far better than write actions, and conflicting writes produce far worse outcomes than conflicting reads. Anthropic's research system fits the rule, because the subagents read and one lead writes the report. Anthropic itself lists the poor fits: domains where all agents need the same context, and work with many dependencies between agents, noting that most coding tasks have fewer truly parallelizable pieces than research.
+
+Cognition's April 2026 follow-up lands in the same place from the other side. They say their original observations still hold for swarms of parallel writers. What works is setups where several agents contribute intelligence while writes stay single-threaded: a review loop, a stronger model called as a tool, and a manager coordinating child agents.
+
+The second point of agreement is to start smaller than you want to. OpenAI's orchestration guide says to start with one agent whenever you can. LangChain's documentation says a single agent with the right tools and prompt can often achieve similar results, and its architecture guide puts it more bluntly: add tools before adding agents. Anthropic's [Building Effective Agents](https://www.anthropic.com/engineering/building-effective-agents) recommends the simplest solution possible and notes that this might mean not building an agentic system at all.
+
+With that constraint in hand, here are the three patterns that respect it.
 
 ## Pattern 1: Orchestrator-workers with isolated contexts
 
-This is the pattern behind Anthropic's research system. A lead agent plans, spawns subagents that work in parallel, and then combines what they return. In Anthropic's implementation the lead was Claude Opus 4 and the subagents were Claude Sonnet 4, with a separate citation agent attributing claims at the end. On their internal research evaluation the multi-agent setup beat a single-agent Opus 4 by **90.2%**.
+This is the pattern behind Anthropic's research system. In Building Effective Agents terms, a central LLM dynamically breaks a task down, delegates to workers and synthesizes their results. Unlike fixed parallelization, the subtasks are not predefined. They depend on the input, which is why the pattern fits multi-source research and read-heavy audits.
 
-The definition from Building Effective Agents is worth keeping in mind: in orchestrator-workers a central LLM breaks the task down dynamically, delegates to workers and synthesizes the results. Unlike fixed parallelization, the subtasks are not predefined. They depend on the input. That is why it fits multi-source research and multi-file changes.
+The mechanism that makes it work is **context isolation**. The Claude Code documentation describes each subagent as running in its own context window with a custom system prompt, specific tool access and independent permissions. Search results, logs and file contents stay inside the subagent, and only its final message returns to the parent. Anthropic's 2026 guide gives a useful threshold: isolation pays off most when a subtask generates more than 1,000 tokens of context the parent will not need.
 
-The mechanism that makes it work in practice is **context isolation**. The Claude Code documentation describes each subagent as running in its own context window with its own system prompt, tool access and permissions. Verbose output such as search results, logs and file contents stays inside the subagent, and only its summary returns to the parent. The parent's context stays small, and a worker can read dozens of files without polluting it.
+There is a flip side that bites teams. Per the Agent SDK documentation, the only content passed from parent to subagent is the Agent tool's prompt string. The subagent does not see the parent's conversation, tool results or system prompt. So the delegation message has to carry the file paths, error messages and decisions the worker needs. Anthropic learned the same lesson in production: each subagent needs an objective, an output format, guidance on tools and sources, and clear task boundaries. Without those, their agents duplicated work and misread tasks.
 
-There is a flip side that bites teams: subagents do not see the parent's conversation history. Per the SDK documentation, the only thing passed from parent to a non-fork subagent is the prompt string of the Agent tool call. So the delegation message must carry file paths, error messages and decisions the worker needs. Anthropic's post lands on the same lesson from experience. Each subagent needs an objective, an output format, guidance on tools and sources, and clear task boundaries. Vague delegation led to duplicated work and misread tasks.
-
-Here is a minimal orchestrator with read-only workers using the Claude Agent SDK. The `agents` option, the `description`, `prompt`, `tools` and `model` fields, and the `Agent` tool in `allowedTools` all come from the SDK subagent docs.
+Here is a minimal orchestrator with read-only workers using the Claude Agent SDK:
 
 ```typescript
 import { query } from "@anthropic-ai/claude-agent-sdk";
 
-const repoQuestion =
+const task =
   "Audit every service in this repo for unhandled promise rejections. " +
   "Delegate one subagent per top-level service directory and return a ranked list.";
 
 for await (const message of query({
-  prompt: repoQuestion,
+  prompt: task,
   options: {
-    // The Agent tool is what lets the lead spawn subagents
+    // Auto-approve the read tools and the Agent tool that spawns subagents
     allowedTools: ["Read", "Grep", "Glob", "Agent"],
+    // Deny anything else that needs approval instead of prompting for it
+    permissionMode: "dontAsk",
+    // Remove write-capable tools from the lead entirely
+    disallowedTools: ["Write", "Edit", "Bash"],
     agents: {
       "service-auditor": {
         // The description tells the lead when to use this worker
         description:
           "Audits one service directory for unhandled promise rejections. " +
           "Pass the directory path in the prompt.",
+        // The delegation contract: what to do, what to return, where to stop
         prompt: `You audit a single service directory for unhandled promise rejections.
-Return: a list of findings, each with file path, line, and a one-sentence reason.
+Return a list of findings, each with file path, line and a one-sentence reason.
 Stay inside the directory you were given. If you find nothing, say so explicitly.`,
-        // Read-only: workers can analyze but never modify
+        // For a subagent, tools is a real restriction: read-only here
         tools: ["Read", "Grep", "Glob"],
-        // A cheaper model for the workers, a stronger one stays on the lead
+        // A cheaper model for workers; the stronger one stays on the lead
         model: "sonnet",
       },
     },
@@ -68,35 +94,43 @@ Stay inside the directory you were given. If you find nothing, say so explicitly
 }
 ```
 
-Two design choices in that snippet are deliberate. The workers are read-only, which keeps the system on the safe side of the read versus write line. And the delegation contract (what to analyze, what to return, where to stop) lives in the worker prompt and the lead's instruction, not in hope. If you want a deeper treatment of the Claude Code side of this, I covered it in [the Claude Code sub-agents guide](/blog/claude-code-sub-agents-multi-agent-systems-guide) and the model-assignment question in [big agent vs micro agents and model tiering](/blog/big-agent-vs-micro-agents-model-tiering-guide).
+The workers only read, which keeps the system on the safe side of the read versus write line. The contract lives in the worker prompt rather than in hope. I go deeper on the Claude Code side in [the Claude Code sub-agents guide](/blog/claude-code-sub-agents-multi-agent-systems-guide), and on which model goes where in [big agent vs micro agents and model tiering](/blog/big-agent-vs-micro-agents-model-tiering-guide).
 
 ### Scale effort to the task, explicitly
 
-One of the most practical findings in Anthropic's post is that agents are bad at judging how much effort a query deserves, so they put scaling rules in the prompt. Their guideline: simple fact-finding gets one agent and roughly 3 to 10 tool calls, direct comparisons get 2 to 4 subagents with 10 to 15 calls each, and complex research can use more than 10 subagents. Their early failure list is instructive: spawning 50 subagents for simple queries, endless searching for sources that did not exist, and excessive status updates that distracted other agents.
+Anthropic found that agents judge effort badly, so they wrote scaling rules into the prompt: simple fact-finding gets one agent with 3 to 10 tool calls, direct comparisons get 2 to 4 subagents with 10 to 15 calls each, and complex research can use more than 10 subagents. Their early failures show what happens without such rules: 50 subagents spawned for simple queries, endless searches for sources that did not exist, and agents distracting each other with excessive updates.
 
-Write those rules into your lead agent's prompt. Do not assume the model will infer them.
+Write your own version of those rules into the lead's prompt. Do not assume the model will infer them.
 
 ## Pattern 2: Parallelization you write in code
 
-The second pattern is the one most teams should reach for before the first. From Building Effective Agents, **parallelization** means LLM calls run simultaneously and the outputs are aggregated programmatically. It comes in two forms:
+This is the pattern most teams should reach for before the first. Building Effective Agents defines **parallelization** as LLM calls working simultaneously with their outputs aggregated programmatically, in two forms:
 
-- **Sectioning:** split a task into independent subtasks and run them in parallel.
-- **Voting:** run the same task several times to get diverse outputs, then compare for higher confidence, for example several prompts each flagging code for vulnerabilities.
+- **Sectioning:** break a task into independent subtasks and run them in parallel.
+- **Voting:** run the same task several times to get diverse outputs. Anthropic's own example is several different prompts reviewing code and flagging it if they find a problem.
 
-The key property is that **your code, not the model, decides the structure**. Anthropic defines workflows as systems where LLMs and tools are orchestrated through predefined code paths, as opposed to agents that direct their own process. For production this is a big deal: the number of calls is bounded by your code, the cost is predictable and the failure modes are the ordinary ones you already know how to test.
+The property that matters is that **your code, not the model, decides the structure**. Anthropic calls these workflows: systems where LLMs and tools are orchestrated through predefined code paths, as opposed to agents that direct their own process. In production that means the number of calls is bounded by your code, the cost is predictable and the failures are ordinary ones you already know how to test.
 
-Here is voting for a security-flavored code review, written with plain `Promise.all`:
+Here is a voting-style code review with plain `Promise.all`:
 
 ```typescript
 import { query } from "@anthropic-ai/claude-agent-sdk";
 
-// Run one read-only review pass and return its final text
+// Read-only by enforcement, and no Agent tool: a pass cannot fan out further
+const READ_ONLY = {
+  allowedTools: ["Read", "Grep", "Glob"],
+  permissionMode: "dontAsk" as const,
+  disallowedTools: ["Write", "Edit", "Bash", "Agent"],
+};
+
+// Run one review pass and return its final text
 async function reviewOnce(focus: string, target: string): Promise<string> {
   let text = "";
   for await (const message of query({
-    prompt: `Review ${target} with a focus on ${focus}. ` +
+    prompt:
+      `Review ${target} with a focus on ${focus}. ` +
       `Start your answer with VULNERABLE or CLEAN, then one short justification.`,
-    options: { allowedTools: ["Read", "Grep", "Glob"] },
+    options: READ_ONLY,
   })) {
     if ("result" in message && typeof message.result === "string") {
       text = message.result;
@@ -106,38 +140,51 @@ async function reviewOnce(focus: string, target: string): Promise<string> {
 }
 
 export async function voteOnFile(target: string) {
-  const focuses = ["injection flaws", "authentication and authorization", "unsafe deserialization"];
+  const focuses = [
+    "injection flaws",
+    "authentication and authorization",
+    "unsafe deserialization",
+  ];
 
-  // Sectioning: independent passes, fixed fan-out decided by this code
-  const verdicts = await Promise.all(focuses.map((f) => reviewOnce(f, target)));
+  // Fixed fan-out: three passes, because this array has three entries
+  const settled = await Promise.allSettled(focuses.map((f) => reviewOnce(f, target)));
+  const verdicts = settled.flatMap((s) => (s.status === "fulfilled" ? [s.value] : []));
 
   // Aggregation is deterministic code, not another model call
-  const vulnerable = verdicts.filter((v) => v.trim().startsWith("VULNERABLE"));
+  const flagged = verdicts.filter((v) => v.trim().startsWith("VULNERABLE"));
   return {
     target,
-    flagged: vulnerable.length > 0,
-    votes: `${vulnerable.length}/${verdicts.length}`,
-    details: vulnerable,
+    flagged: flagged.length > 0,
+    votes: `${flagged.length}/${verdicts.length}`,
+    failedPasses: settled.length - verdicts.length,
+    details: flagged,
   };
 }
 ```
 
-Fan-out is exactly three because I wrote `focuses` with three entries. Nothing can spawn a fiftieth worker. If a result is wrong, I can reproduce it by re-running one `reviewOnce` call. When people ask me whether they need a framework for multi-agent, my answer is often that they need `Promise.all` and discipline.
+Fan-out is exactly three. Nothing can spawn a fiftieth worker, because the passes have no Agent tool. With `Promise.allSettled`, one failed pass does not discard the other two, and `failedPasses` makes the gap visible instead of silent. If a verdict looks wrong, I can reproduce it by re-running one `reviewOnce` call. When people ask whether they need a framework for multi-agent work, my answer is often that they need `Promise.allSettled` and discipline.
 
 ## Pattern 3: Evaluator-optimizer loops
 
-The third pattern pairs a generator with a critic. In Building Effective Agents terms, one LLM call produces a response and another evaluates it and gives feedback, in a loop. Anthropic notes it works best when evaluation criteria are clear and iterative refinement measurably improves results.
+The third pattern pairs a generator with a critic. One LLM call produces a response, another evaluates it and gives feedback, and the loop repeats. Anthropic's condition for using it is that evaluation criteria are clear and that iterative refinement measurably improves the result.
 
-That caveat is the whole game. A loop with a vague critic burns tokens and converges on nothing. A loop with a concrete rubric works. This lines up with how Anthropic evaluated its own research agents: an LLM judge scoring against explicit criteria (factual accuracy, citation accuracy, completeness, source quality and tool efficiency), which they found aligned best with human judgment, plus human testing to catch what automation missed, such as a bias toward SEO-optimized content farms over authoritative sources.
+That condition is the whole game. A loop with a vague critic burns tokens and converges on nothing. It also matters what the critic can see. Cognition reports that in their review loop the reviewer works best with a clean context, not one shared with the author. Anthropic's 2026 guide makes a related point: a verifier can black-box test a system without the history of how it was built. It also recommends concrete criteria, such as requiring the complete test suite to run before anything is marked as passed.
 
-For code tasks the best critic is not another LLM at all. It is your test suite. That is the point of [test-driven agentic development](/blog/test-driven-agentic-development-guide): the generator proposes, the tests judge, and the loop is bounded.
+For code, the best critic is not another LLM at all. It is your test suite, which is the point of [test-driven agentic development](/blog/test-driven-agentic-development-guide). For prose and analysis, use a rubric:
 
 ```typescript
 import { query } from "@anthropic-ai/claude-agent-sdk";
 
-async function run(prompt: string, tools: string[]): Promise<string> {
+const READ_ONLY = {
+  allowedTools: ["Read", "Grep", "Glob"],
+  permissionMode: "dontAsk" as const,
+  disallowedTools: ["Write", "Edit", "Bash", "Agent"],
+};
+
+async function run(prompt: string): Promise<string> {
   let out = "";
-  for await (const message of query({ prompt, options: { allowedTools: tools } })) {
+  // Every call is a fresh query, so the evaluator starts with a clean context
+  for await (const message of query({ prompt, options: READ_ONLY })) {
     if ("result" in message && typeof message.result === "string") out = message.result;
   }
   return out;
@@ -150,20 +197,19 @@ const RUBRIC = `Pass only if ALL hold:
 Answer "PASS" or "FAIL: <which rule, and what to fix>".`;
 
 export async function writeWithReview(task: string, maxRounds = 3) {
-  let draft = await run(task, ["Read", "Grep", "Glob"]);
+  let draft = await run(task);
 
   for (let round = 1; round <= maxRounds; round++) {
-    // The evaluator sees the artifact and the rubric, nothing else
+    // The evaluator sees the artifact and the rubric, not the author's reasoning
     const verdict = await run(
-      `Evaluate this draft against the rubric.\n\nRUBRIC:\n${RUBRIC}\n\nDRAFT:\n${draft}`,
-      [] // no tools: judging only
+      `Evaluate this draft against the rubric.\n\nRUBRIC:\n${RUBRIC}\n\nDRAFT:\n${draft}`
     );
     if (verdict.trim().startsWith("PASS")) return { draft, rounds: round };
 
     // Feed back the specific failure, not a generic "try again"
     draft = await run(
-      `${task}\n\nYour previous draft failed review:\n${verdict}\n\nPrevious draft:\n${draft}\n\nRevise it.`,
-      ["Read", "Grep", "Glob"]
+      `${task}\n\nYour previous draft failed review:\n${verdict}\n\n` +
+        `Previous draft:\n${draft}\n\nRevise it.`
     );
   }
   // Hard stop: surface the last draft instead of looping forever
@@ -173,17 +219,31 @@ export async function writeWithReview(task: string, maxRounds = 3) {
 
 Notice `maxRounds`. An evaluator loop without a ceiling is an infinite retry loop with a credit card attached.
 
-## The guardrails that matter more than the pattern
+## The gotcha: `allowedTools` is not a sandbox
 
-All three patterns share one failure mode: something multiplies. The Claude Agent SDK documentation is blunt about it. Claude decides on its own when to spawn subagents and how many, every subagent makes its own API requests that count toward the query cost, and a subagent can spawn subagents, so **one prompt can grow into a tree of agents**. The docs give you three levers:
+Every snippet above sets `permissionMode` and `disallowedTools`. That is deliberate. It is easy to write `allowedTools: ["Read", "Grep", "Glob"]` and believe the agent is read-only. It is not. The Agent SDK reference describes `allowedTools` as the list of tools to auto-approve and states that it does not restrict Claude to only those tools. Unlisted tools stay available and fall through to the permission mode.
+
+Three details from the permissions documentation decide what actually happens:
+
+- In the default mode, a tool call that needs approval is denied unless something approves it. That is a denial at call time, not a missing tool.
+- Some calls need no approval and run whether or not you list them. The documentation names read-only Bash commands and tools like `Agent`. So a "read-only" worker can still spawn subagents unless you remove the tool.
+- `disallowedTools` with a bare tool name removes the tool from the model's context. `permissionMode: "dontAsk"` converts any permission prompt into a denial.
+
+The documented pattern for a locked-down agent is `allowedTools` paired with `dontAsk`. I add `disallowedTools` for anything I want gone rather than refused. The definitions under `agents` are different: there, `tools` really is the restriction.
+
+This matters for cost as much as for safety. The incident at the top of this article started with a permission denial that an agent treated as an obstacle to route around. A denied tool is still a visible tool. A removed tool is not there to work around.
+
+## Limits to set before shipping
+
+All three patterns share one failure mode: something multiplies. The Agent SDK documentation says so directly. Claude decides when to spawn subagents and how many, each subagent makes its own API requests, and a subagent can spawn subagents of its own. The docs give three levers:
 
 | Limit | How you set it | Documented default |
 | --- | --- | --- |
-| Nesting depth | `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` | 3 layers; `1` stops subagents from spawning their own |
+| Nesting depth | `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` | 3 layers below the main agent; `1` stops subagents from spawning |
 | Concurrency | `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` | 20 at once |
 | Spend | `maxBudgetUsd` query option | No limit |
 
-When the budget is reached the SDK refuses to spawn further subagents, stops running background subagents and ends the query with the `error_max_budget_usd` result subtype. Here is the setup from the docs, adapted:
+These limits require TypeScript SDK v0.3.219 or later. When the budget is reached, the SDK refuses to spawn further subagents, stops running background subagents and ends the query with the `error_max_budget_usd` result subtype.
 
 ```typescript
 import { query } from "@anthropic-ai/claude-agent-sdk";
@@ -193,13 +253,16 @@ try {
     prompt: "Audit every service in this repo for unhandled promise rejections",
     options: {
       allowedTools: ["Read", "Grep", "Glob", "Agent"],
-      // In TypeScript, env replaces the subprocess environment: spread process.env to keep PATH
+      permissionMode: "dontAsk",
+      disallowedTools: ["Write", "Edit", "Bash"],
+      // In TypeScript, env replaces the subprocess environment,
+      // so spread process.env to keep PATH and friends
       env: {
         ...process.env,
         CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: "1", // workers cannot spawn workers
         CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: "5", // at most five at a time
       },
-      maxBudgetUsd: 5, // hard spend ceiling for the whole query
+      maxBudgetUsd: 5, // spend ceiling for the whole query, subagents included
     },
   })) {
     if (message.type === "result") {
@@ -208,68 +271,105 @@ try {
   }
 } catch (error) {
   // A single-shot query throws after yielding an error result
-  console.error(`Session ended with an error: ${error}`);
+  console.error(`Query ended with an error: ${error}`);
 }
 ```
 
-Set all three before you ship. The documentation also notes that Claude Opus 5 delegates to subagents more readily than earlier models, which makes these limits matter most on queries that run it. Limits steer nothing by themselves, they only enforce a ceiling, so keep the delegation instruction in your prompt too. I wrote more about spend control in [cutting your Claude Code token bill](/blog/claude-code-token-optimization-bill-cut-guide).
+Two caveats from the SDK documentation. The budget check uses a client-side cost estimate that can pass the value you set, so leave headroom. And `total_cost_usd` is that same estimate, not billing data.
+
+Set all three limits before you ship. The documentation also notes that Claude Opus 5 delegates to subagents more readily than earlier models, so the limits matter most on queries that run it. Limits only enforce a ceiling. They do not steer, so keep the effort rules in your prompt too. I cover the spend side in more depth in [cutting your Claude Code token bill](/blog/claude-code-token-optimization-bill-cut-guide).
+
+## How multi-agent systems fail, and how to debug them
+
+The best catalogue of failures I know is a UC Berkeley paper, [Why Do Multi-Agent LLM Systems Fail?](https://arxiv.org/abs/2503.13657). The authors annotated more than 1,600 traces from seven multi-agent frameworks and built a taxonomy of 14 failure modes in three categories: system design issues, inter-agent misalignment and task verification. The most frequent system-design failures are mundane. By the paper's prevalence figures across 1,642 traces, they are step repetition (15.7%), agents unaware of stopping conditions (12.4%) and agents disobeying the task specification (11.8%).
+
+The paper's central claim is that failure is not merely a function of the underlying model, and that the same model does better in a better-designed system. As evidence, it reports a 9.4% increase in task success for one framework, ChatDev, from design changes alone, with the same model and the same user prompt.
+
+That gives a practical debugging order:
+
+1. **Read the delegation prompt first.** It is the only thing the worker received, so most "the subagent did something strange" bugs are visible there.
+2. **Look for repetition and missing stop conditions.** They are the most common design failures, and both show up as a tool-call count far above your effort rules.
+3. **Reproduce one worker in isolation.** Run its prompt as a standalone query. If it fails alone, the problem is the contract, not the orchestration.
+4. **Check the result subtype and the cost of every run.** One trap: per the SDK documentation, the `usage` field excludes subagent tokens while `total_cost_usd` and `modelUsage` include them. Dashboards built on `usage` under-report multi-agent runs, so use `modelUsage` for whole-tree accounting.
+
+Tracing the parent-child tree makes all four steps faster. I describe what to capture in [agent observability in production](/blog/ai-agent-observability-production-failure-modes).
 
 ## Production concerns Anthropic hit that you will too
 
-The research-system post is unusually candid about what broke after the prototype worked. Four of those lessons translate directly to any multi-agent stack:
+The research-system post is candid about what broke after the prototype worked. Four lessons transfer to any stack:
 
-1. **Errors compound over long runs.** Anthropic built systems that resume from checkpoints rather than restarting, combined with retry logic, and tell the agent when a tool fails so it can adapt. Design for resumption on day one.
-2. **Non-determinism makes debugging hard.** Their answer was full production tracing and monitoring of agent decision patterns, without reading individual conversation contents. I go into the failure modes this catches in [agent observability in production](/blog/ai-agent-observability-production-failure-modes).
-3. **Deployments hit running agents.** Because agents run for long periods, updates cannot hit everyone at once. Anthropic used rainbow deployments, gradually shifting traffic while old and new versions run side by side.
-4. **The lead can become a bottleneck.** In their system the lead waits for each batch of subagents to finish, which blocks steering. They note asynchronous execution would add its own consistency and error-handling challenges. Know which trade you are making.
+1. **Errors compound over long runs.** Anthropic built systems that resume from where the agent was when the error occurred, instead of restarting. They added retry logic and regular checkpoints as safeguards, and found that telling the agent when a tool is failing lets it adapt. Design for resumption on day one.
+2. **Non-determinism makes debugging hard.** Their answer was full production tracing, plus monitoring of agent decision patterns without looking at the contents of individual conversations.
+3. **Deployments hit running agents.** Agents run for a long time, so an update cannot replace everything at once. Anthropic used rainbow deployments, shifting traffic gradually while old and new versions run side by side.
+4. **The lead can become a bottleneck.** Their lead agents execute subagents synchronously and wait for each batch, which blocks steering. Know which trade you are making before you go asynchronous.
 
-Two smaller tactics are cheap and effective. First, let subagents write artifacts to external storage and pass back lightweight references, which reduces information loss from the telephone-game effect of summarizing summaries. Second, treat tool descriptions as part of the prompt: Anthropic reports that having a Claude model rewrite flawed MCP tool descriptions cut task completion time for later agents by 40%.
+Two smaller tactics are cheap. Let subagents store their work in external systems and pass lightweight references back, instead of summarizing summaries. And treat tool descriptions as part of the prompt: Anthropic reports that having a model rewrite flawed tool descriptions cut task completion time by 40% for later agents.
 
 ## Testing and evaluation
 
-You cannot unit test a non-deterministic orchestrator the way you test a function, but you can evaluate it. Anthropic's advice is to start small: they began with about 20 queries representing real usage, because early changes had large effects. They scored outputs with a single LLM-judge prompt on a 0.0 to 1.0 scale plus pass/fail, and kept humans in the loop for edge cases. For agents that change state, they suggest judging the final state rather than the exact path taken.
+You cannot unit test a non-deterministic orchestrator like a function, but you can evaluate it. Anthropic started with about 20 queries representing real usage, because early changes had large effects. They scored outputs with a single LLM-judge call returning a 0.0 to 1.0 score and a pass-fail grade against a rubric of factual accuracy, citation accuracy, completeness, source quality and tool efficiency. Human testing still caught what automation missed, such as early agents preferring SEO-optimized content farms over authoritative sources.
 
-My version of that for a small team:
+My version for a small team:
 
 - Keep 20 real tasks with a written definition of done.
-- Run them on every prompt or model change and record cost alongside quality.
-- Alert on cost per task, not just on failures. A system that gets a better answer for 5x the spend has not improved.
+- Run them on every prompt or model change and record cost next to quality.
+- Alert on cost per task, not only on failures. A better answer at five times the spend is not an improvement until someone decides it is worth it.
 
 ## When not to go multi-agent
 
-Use a single agent (or just a workflow) when:
+Stay with a single agent or a fixed workflow when:
 
-- The task needs frequent back-and-forth or low latency. The Claude Code docs say to use the main conversation for these, plus phases that share a lot of context and quick targeted changes.
-- Subtasks share state and would write to the same files.
+- The work is sequential, with each step depending on the last. This is where the scaling study measured its largest losses.
+- Subtasks share state or would write to the same files.
+- The task needs frequent back-and-forth or low latency.
 - The value of the answer does not justify a multiple of the tokens.
-- A fixed sequence of prompts would do the job. Anthropic's own guidance is to prefer the simplest thing that works.
 
-Use subagents when output is verbose and you only need a summary, when you want to enforce tool restrictions, or when work is self-contained and can return a result. For runs that coordinate dozens to hundreds of agents, the Agent SDK documentation points to the `Workflow` tool, which moves orchestration into a script. I covered that in [dynamic workflows with parallel subagents](/blog/claude-code-dynamic-workflows-parallel-subagents-guide), and the nesting rules in [nested subagents and agent hierarchies](/blog/claude-code-nested-subagents-agent-hierarchies-guide).
+Anthropic's 2026 guide names three situations where multi-agent does pay off: context pollution is degrading performance, tasks can run in parallel, and specialization improves tool selection. It also warns against the most common wrong split. Dividing work by role, with a planner, an implementer, a tester and a reviewer, left their agents spending more tokens on coordination than on work. Their advice is to group work by the context it needs, not by the kind of work it is.
+
+If you are **migrating from a single agent**, take the steps in order: add tools first, then move one verbose read-only job into a subagent, then add fan-out in code where the structure is known. Stop at the first step that fixes your problem.
+
+There are also alternatives worth a look. LangChain's documentation compares subagents with handoffs, skills and a router. In its one-shot scenario, subagents cost four model calls against three for the others, because results flow back through the main agent. In a multi-domain scenario, subagents and the router used about 9K tokens against about 15K for skills. Those are illustrative scenarios from one vendor, but the trade is real: centralized control costs a call, and loading everything into one context costs tokens.
+
+For runs that coordinate dozens to hundreds of agents, the Agent SDK documentation points to the `Workflow` tool, which moves orchestration into a script. I covered that in [dynamic workflows with parallel subagents](/blog/claude-code-dynamic-workflows-parallel-subagents-guide), and the nesting rules in [nested subagents and agent hierarchies](/blog/claude-code-nested-subagents-agent-hierarchies-guide).
 
 ## Conclusion
 
-The three patterns that I would ship are the ones where something other than hope bounds the system:
+Multi-agent systems in production hold up when something other than hope bounds them:
 
-- **Orchestrator-workers** when subtasks are dynamic and mostly read-only, with isolated contexts and explicit delegation.
+- **Orchestrator-workers** when subtasks are dynamic and read-heavy, with isolated contexts and an explicit delegation contract.
 - **Code-level parallelization** when the structure is known, so fan-out and aggregation are plain code.
-- **Evaluator-optimizer** only with a concrete rubric or a real test suite, and a maximum number of rounds.
+- **Evaluator-optimizer** only with a concrete rubric or a real test suite, a clean-context critic and a maximum number of rounds.
 
-Whichever you pick, set depth, concurrency and budget limits first, keep a small real-task eval set and track cost per task. This week, take one multi-agent workflow you run, add `maxBudgetUsd` and the two environment limits, and see what the number looks like. That ten-minute change tells you more than another architecture diagram.
+Parallelize reading, keep writing single-threaded, and enforce the tool set and the limits in configuration instead of asking for them in a prompt.
 
-One note on sources: I could only verify the references below during this session. Other well-known commentary on single-agent versus multi-agent design exists, and I deliberately left out anything I could not open and read myself.
+This week, pick one multi-agent workflow you already run. Add `maxBudgetUsd` and the two environment limits, replace any bare `allowedTools` with `dontAsk` plus `disallowedTools`, and look at the cost per task. That ten-minute change tells you more than another architecture diagram.
 
 ## References
 
 ### Sources
-- [How we built our multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system) - architecture, 4x and 15x token figures, 90.2% result, prompting lessons, evaluation approach and production engineering challenges
-- [Building Effective Agents](https://www.anthropic.com/engineering/building-effective-agents) - definitions of workflows versus agents, orchestrator-workers, parallelization (sectioning and voting), evaluator-optimizer, and the advice to add complexity only when needed
-- [Create custom subagents (Claude Code docs)](https://code.claude.com/docs/en/sub-agents) - context isolation, nesting depth, foreground versus background, when to use subagents
-- [Subagents in the SDK (Claude Agent SDK docs)](https://code.claude.com/docs/en/agent-sdk/subagents) - `agents` option, `AgentDefinition` fields, what subagents inherit, and the depth, concurrency and spend limits
+- [How we built our multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system) - Anthropic: architecture, the 90.2% result, 4x and 15x token figures, effort rules, evaluation and production lessons
+- [Building Effective Agents](https://www.anthropic.com/engineering/building-effective-agents) - Anthropic: workflows versus agents, parallelization, orchestrator-workers, evaluator-optimizer
+- [Building multi-agent systems: when and how to use them](https://claude.com/resources/articles/building-multi-agent-systems-when-and-how-to-use-them) - Anthropic: the 3 to 10x figure, when multi-agent pays off, decomposing by context
+- [Don't Build Multi-Agents](https://cognition.com/blog/dont-build-multi-agents) - Cognition: the two context principles and the Flappy Bird example
+- [Multi-Agents: What's Actually Working](https://cognition.com/blog/multi-agents-working) - Cognition: single-threaded writes and the clean-context reviewer
+- [How and when to build multi-agent systems](https://www.langchain.com/blog/how-and-when-to-build-multi-agent-systems) - LangChain: the read versus write distinction
+- [Multi-agent (LangChain documentation)](https://docs.langchain.com/oss/python/langchain/multi-agent) - pattern list and the model-call and token comparison
+- [Choosing the Right Multi-Agent Architecture](https://www.langchain.com/blog/choosing-the-right-multi-agent-architecture) - LangChain: add tools before adding agents
+- [Orchestration and handoffs](https://developers.openai.com/api/docs/guides/agents/orchestration) - OpenAI: handoffs, agents as tools, start with one agent
+- [Agent Framework workflow orchestrations](https://learn.microsoft.com/en-us/agent-framework/user-guide/workflows/orchestrations/overview) - Microsoft: the five orchestration patterns
+- [Towards a Science of Scaling Agent Systems](https://arxiv.org/abs/2512.08296) - the +80.8% and -70.0% results
+- [Google Research blog on the scaling study](https://research.google/blog/towards-a-science-of-scaling-agent-systems-when-and-why-agent-systems-work/) - the 39 to 70% range and error amplification figures
+- [Why Do Multi-Agent LLM Systems Fail?](https://arxiv.org/abs/2503.13657) - the failure taxonomy and prevalence figures
+- [Subagents in the SDK](https://code.claude.com/docs/en/agent-sdk/subagents) - the `agents` option, what a subagent receives, and the depth, concurrency and spend limits
+- [Configure permissions (Agent SDK)](https://code.claude.com/docs/en/agent-sdk/permissions) - what `allowedTools`, `disallowedTools` and `dontAsk` do
+- [Agent SDK reference - TypeScript](https://code.claude.com/docs/en/agent-sdk/typescript) - `query()` options, including `allowedTools`, `disallowedTools`, `env` and `maxBudgetUsd`
+- [Track cost and usage (Agent SDK)](https://code.claude.com/docs/en/agent-sdk/cost-tracking) - `total_cost_usd` as an estimate, and what `usage` excludes
+- [Create custom subagents (Claude Code docs)](https://code.claude.com/docs/en/sub-agents) - context isolation
+- [Claude Code issue #68619](https://github.com/anthropics/claude-code/issues/68619) - the recursive spawning report in the introduction
 
 ### Further Reading
-- [Claude Code sub-agents guide](/blog/claude-code-sub-agents-multi-agent-systems-guide) - hands-on subagent setup in Claude Code
-- [Claude Agent SDK in TypeScript](/blog/claude-agent-sdk-typescript-production-guide) - the SDK used in the examples above
-- [Test-driven agentic development](/blog/test-driven-agentic-development-guide) - using tests as the evaluator in your loop
+- [The Orchestrator's Tax](https://martinfowler.com/articles/orchestrator-tax.html) - Rahul Garg on martinfowler.com: one practitioner's account of what subagents cost the orchestrator's context
+- [Building and Debugging a Multi-Agentic System](https://www.cognizant.com/us/en/ai-lab/blog/building-debugging-multi-agent-system) - Cognizant AI Lab: a failure-by-failure walkthrough of a 20-step hierarchical system
 
 ---
 
