@@ -127,6 +127,27 @@ async function canReceiveMail(domain: string): Promise<boolean> {
   }
 }
 
+// Cloudflare Turnstile. Enforced only when TURNSTILE_SECRET_KEY is set, so the
+// form keeps working before the keys are configured. Fails closed otherwise:
+// a missing, rejected or unverifiable token blocks the submission.
+async function passesCaptcha(token: string, ip: string): Promise<boolean> {
+  const secret = process.env.TURNSTILE_SECRET_KEY;
+  if (!secret) return true;
+  if (!token || token.length > 2048) return false;
+  try {
+    const params = new URLSearchParams({ secret, response: token });
+    if (ip !== 'unknown') params.set('remoteip', ip);
+    const res = await fetch(
+      'https://challenges.cloudflare.com/turnstile/v0/siteverify',
+      { method: 'POST', body: params, signal: AbortSignal.timeout(5000) }
+    );
+    const data = (await res.json()) as { success?: boolean };
+    return data.success === true;
+  } catch {
+    return false;
+  }
+}
+
 function field(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
@@ -195,6 +216,10 @@ export async function POST(request: Request) {
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (!emailRegex.test(body.email)) {
       return badRequest('Invalid email address.');
+    }
+
+    if (!(await passesCaptcha(field(parsed.turnstileToken), clientIp(request)))) {
+      return badRequest('Verification failed. Please try again.', 403);
     }
 
     // We send a confirmation to this address, so refuse ones that are

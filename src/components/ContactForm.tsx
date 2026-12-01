@@ -1,9 +1,23 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import Script from 'next/script';
 import { ArrowUpRight, Check, Loader2 } from 'lucide-react';
 
 type FormStatus = 'idle' | 'sending' | 'success' | 'error';
+
+// Cloudflare Turnstile. The widget only appears when the site key is set.
+const TURNSTILE_SITE_KEY = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY;
+
+declare global {
+  interface Window {
+    turnstile?: {
+      render: (el: HTMLElement, options: Record<string, unknown>) => string;
+      reset: (widgetId?: string) => void;
+      remove: (widgetId: string) => void;
+    };
+  }
+}
 
 const budgetOptions = [
   { value: '$5,000 - $10,000', label: '$5k–10k' },
@@ -23,6 +37,30 @@ export function ContactForm() {
   });
   const [status, setStatus] = useState<FormStatus>('idle');
   const [errorMessage, setErrorMessage] = useState('');
+  const [captchaToken, setCaptchaToken] = useState('');
+  const [captchaReady, setCaptchaReady] = useState(false);
+  const captchaRef = useRef<HTMLDivElement>(null);
+  const widgetIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!TURNSTILE_SITE_KEY || !captchaReady) return;
+    const turnstile = window.turnstile;
+    if (!turnstile || !captchaRef.current) return;
+
+    const widgetId = turnstile.render(captchaRef.current, {
+      sitekey: TURNSTILE_SITE_KEY,
+      theme: 'dark',
+      callback: (token: string) => setCaptchaToken(token),
+      'expired-callback': () => setCaptchaToken(''),
+      'error-callback': () => setCaptchaToken(''),
+    });
+    widgetIdRef.current = widgetId;
+
+    return () => {
+      turnstile.remove(widgetId);
+      widgetIdRef.current = null;
+    };
+  }, [captchaReady]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -33,7 +71,7 @@ export function ContactForm() {
       const res = await fetch('/api/contact', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(formData),
+        body: JSON.stringify({ ...formData, turnstileToken: captchaToken }),
       });
 
       const data = await res.json();
@@ -47,6 +85,11 @@ export function ContactForm() {
     } catch (err) {
       setStatus('error');
       setErrorMessage(err instanceof Error ? err.message : 'Failed to send message.');
+      // A token is single-use, so get a fresh one for the next attempt.
+      if (widgetIdRef.current) {
+        setCaptchaToken('');
+        window.turnstile?.reset(widgetIdRef.current);
+      }
     }
   };
 
@@ -166,13 +209,24 @@ export function ContactForm() {
         />
       </div>
 
+      {TURNSTILE_SITE_KEY && (
+        <>
+          <Script
+            src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"
+            strategy="afterInteractive"
+            onReady={() => setCaptchaReady(true)}
+          />
+          <div ref={captchaRef} />
+        </>
+      )}
+
       {status === 'error' && (
         <p className="text-red-400 text-sm">{errorMessage}</p>
       )}
 
       <button
         type="submit"
-        disabled={status === 'sending'}
+        disabled={status === 'sending' || (!!TURNSTILE_SITE_KEY && !captchaToken)}
         className="btn-magnetic disabled:opacity-50 disabled:cursor-not-allowed"
       >
         {status === 'sending' ? (
