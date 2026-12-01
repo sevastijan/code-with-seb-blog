@@ -11,23 +11,142 @@ interface ContactFormData {
   message: string;
 }
 
+const MAX_BODY_BYTES = 16 * 1024;
+const MAX_LENGTH = {
+  name: 100,
+  email: 254,
+  company: 150,
+  budget: 50,
+  message: 5000,
+} as const;
+
+// Best-effort rate limiting. State lives in the memory of one serverless
+// instance, so it stops a burst hitting a warm instance but is not a hard
+// guarantee across instances or cold starts. Pair it with a platform-level
+// rule (Vercel Firewall) or a captcha for real enforcement.
+const IP_WINDOW_MS = 10 * 60 * 1000;
+const MAX_PER_IP = 3;
+const GLOBAL_WINDOW_MS = 60 * 60 * 1000;
+const MAX_GLOBAL = 30;
+const hitsByIp = new Map<string, number[]>();
+let globalHits: number[] = [];
+
+function isRateLimited(ip: string): boolean {
+  const now = Date.now();
+  globalHits = globalHits.filter((t) => now - t < GLOBAL_WINDOW_MS);
+  const ipHits = (hitsByIp.get(ip) ?? []).filter((t) => now - t < IP_WINDOW_MS);
+
+  if (ipHits.length >= MAX_PER_IP || globalHits.length >= MAX_GLOBAL) {
+    hitsByIp.set(ip, ipHits);
+    return true;
+  }
+
+  ipHits.push(now);
+  hitsByIp.set(ip, ipHits);
+  globalHits.push(now);
+
+  if (hitsByIp.size > 5000) {
+    hitsByIp.forEach((hits, key) => {
+      if (hits.every((t) => now - t >= IP_WINDOW_MS)) hitsByIp.delete(key);
+    });
+  }
+  return false;
+}
+
+function clientIp(request: Request): string {
+  const forwarded = request.headers.get('x-forwarded-for');
+  return (
+    forwarded?.split(',')[0]?.trim() ||
+    request.headers.get('x-real-ip') ||
+    'unknown'
+  );
+}
+
+// Browsers always send Origin on a cross-origin-capable POST. Requiring it to
+// match our own host rejects other sites and the laziest scripts.
+function isSameOrigin(request: Request): boolean {
+  const origin = request.headers.get('origin');
+  const host = request.headers.get('host');
+  if (!origin || !host) return false;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
+
+function field(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+// Keeps user input from breaking out of a single header line.
+function singleLine(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+}
+
+function badRequest(error: string, status = 400) {
+  return NextResponse.json({ error }, { status });
+}
+
 export async function POST(request: Request) {
   try {
-    const body: ContactFormData = await request.json();
+    if (!isSameOrigin(request)) {
+      return badRequest('Forbidden.', 403);
+    }
+
+    const declaredLength = Number(request.headers.get('content-length') ?? 0);
+    if (declaredLength > MAX_BODY_BYTES) {
+      return badRequest('Request is too large.', 413);
+    }
+    const raw = await request.text();
+    if (raw.length > MAX_BODY_BYTES) {
+      return badRequest('Request is too large.', 413);
+    }
+
+    let parsed: Record<string, unknown>;
+    try {
+      const json = JSON.parse(raw);
+      if (!json || typeof json !== 'object' || Array.isArray(json)) {
+        return badRequest('Invalid request.');
+      }
+      parsed = json;
+    } catch {
+      return badRequest('Invalid request.');
+    }
+
+    const body: ContactFormData = {
+      name: singleLine(field(parsed.name)),
+      email: field(parsed.email),
+      company: singleLine(field(parsed.company)) || undefined,
+      budget: singleLine(field(parsed.budget)) || undefined,
+      message: field(parsed.message),
+    };
 
     if (!body.name || !body.email || !body.message) {
-      return NextResponse.json(
-        { error: 'Name, email, and message are required.' },
-        { status: 400 }
+      return badRequest('Name, email, and message are required.');
+    }
+
+    if (
+      body.name.length > MAX_LENGTH.name ||
+      body.email.length > MAX_LENGTH.email ||
+      (body.company?.length ?? 0) > MAX_LENGTH.company ||
+      (body.budget?.length ?? 0) > MAX_LENGTH.budget
+    ) {
+      return badRequest('One of the fields is too long.');
+    }
+    if (body.message.length > MAX_LENGTH.message) {
+      return badRequest(
+        `Message is too long (max ${MAX_LENGTH.message} characters).`
       );
     }
 
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (!emailRegex.test(body.email)) {
-      return NextResponse.json(
-        { error: 'Invalid email address.' },
-        { status: 400 }
-      );
+      return badRequest('Invalid email address.');
+    }
+
+    if (isRateLimited(clientIp(request))) {
+      return badRequest('Too many messages. Please try again later.', 429);
     }
 
     // Email to me (notification)

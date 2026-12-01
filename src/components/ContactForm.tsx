@@ -80,6 +80,7 @@ export function ContactForm() {
             id="name"
             name="name"
             required
+            maxLength={100}
             value={formData.name}
             onChange={(e) => setFormData({ ...formData, name: e.target.value })}
             className={inputClasses}
@@ -96,6 +97,7 @@ export function ContactForm() {
             id="email"
             name="email"
             required
+            maxLength={254}
             value={formData.email}
             onChange={(e) => setFormData({ ...formData, email: e.target.value })}
             className={inputClasses}
@@ -114,6 +116,7 @@ export function ContactForm() {
             type="text"
             id="company"
             name="company"
+            maxLength={150}
             value={formData.company}
             onChange={(e) => setFormData({ ...formData, company: e.target.value })}
             className={inputClasses}
@@ -154,6 +157,7 @@ export function ContactForm() {
           name="message"
           required
           rows={5}
+          maxLength={5000}
           value={formData.message}
           onChange={(e) => setFormData({ ...formData, message: e.target.value })}
           className={`${inputClasses} resize-none`}
