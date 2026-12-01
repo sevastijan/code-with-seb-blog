@@ -1,5 +1,6 @@
 import { Resend } from 'resend';
 import { NextResponse } from 'next/server';
+import { resolveMx } from 'dns/promises';
 
 const resend = new Resend(process.env.RESEND_API_KEY);
 
@@ -75,6 +76,57 @@ function isSameOrigin(request: Request): boolean {
   }
 }
 
+// Placeholder domains people type to get past a form, plus common
+// disposable-inbox providers. Easy to sidestep on purpose; it filters junk.
+const BLOCKED_EMAIL_DOMAINS = new Set([
+  'example.com',
+  'example.org',
+  'example.net',
+  'test.com',
+  'test.co',
+  'test.org',
+  'domain.com',
+  'email.test',
+  'a.com',
+  'b.co',
+  'mailinator.com',
+  'guerrillamail.com',
+  'sharklasers.com',
+  '10minutemail.com',
+  'tempmail.com',
+  'temp-mail.org',
+  'yopmail.com',
+  'trashmail.com',
+  'getnada.com',
+  'dispostable.com',
+  'maildrop.cc',
+  'throwawaymail.com',
+  'fakeinbox.com',
+]);
+const RESERVED_TLDS = ['test', 'example', 'invalid', 'localhost', 'local'];
+
+function isBlockedDomain(domain: string): boolean {
+  const tld = domain.slice(domain.lastIndexOf('.') + 1);
+  return BLOCKED_EMAIL_DOMAINS.has(domain) || RESERVED_TLDS.includes(tld);
+}
+
+// True when the domain publishes a usable MX record. Fails open on timeouts
+// and resolver errors so a DNS hiccup never blocks a genuine enquiry.
+async function canReceiveMail(domain: string): Promise<boolean> {
+  try {
+    const records = await Promise.race([
+      resolveMx(domain),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000)),
+    ]);
+    if (records === null) return true;
+    // A single "." exchange is a null MX: the domain accepts no mail.
+    return records.some((record) => record.exchange && record.exchange !== '.');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code !== 'ENOTFOUND' && code !== 'ENODATA';
+  }
+}
+
 function field(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
@@ -143,6 +195,13 @@ export async function POST(request: Request) {
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (!emailRegex.test(body.email)) {
       return badRequest('Invalid email address.');
+    }
+
+    // We send a confirmation to this address, so refuse ones that are
+    // obviously fake or cannot receive mail.
+    const emailDomain = body.email.slice(body.email.lastIndexOf('@') + 1).toLowerCase();
+    if (isBlockedDomain(emailDomain) || !(await canReceiveMail(emailDomain))) {
+      return badRequest('Please use a real email address so I can reply.');
     }
 
     if (isRateLimited(clientIp(request))) {
