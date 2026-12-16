@@ -1,0 +1,434 @@
+---
+title: 'Claude Code Code Mode: Check Your Hooks Before You Enable It'
+date: '2026-12-16'
+category: 'AI'
+tags: ['claude-code', 'code-mode', 'hooks', 'ai-agents', 'security']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Claude Code Code Mode lets Claude script its own tool calls. The 37% saving people quote is from another feature. Check what it does to your hooks first.'
+---
+
+The number attached to Claude Code Code Mode in most headlines is a 37% token saving. The number is real, and it is not about Code Mode. It comes from an Anthropic engineering post published on November 24, 2025 about Programmatic Tool Calling on the API: "Average usage dropped from 43,588 to 27,297 tokens, a 37% reduction on complex research tasks." Code Mode arrived in Claude Code almost a year later, in version 2.1.323 on November 12, 2026. Neither its documentation nor its changelog says how many tokens it saves.
+
+I think the saving is the less interesting question anyway. Code Mode changes what your guardrails get to look at. Auto mode's classifier stops reviewing individual tool calls and reviews a script instead. A hook that blocks `git push` by checking how the command starts can receive `cd 'app' && git push`. A hook that times out refuses the call, where outside Code Mode it lets the call through. If you run Claude Code with hooks, permission rules or telemetry that someone depends on, those are the things to check before you set the variable.
+
+This article is for developers and team leads who already use Claude Code and want to know what Code Mode is, what has changed in the month since it shipped, and what to test first.
+
+One note on sourcing. I have not benchmarked Code Mode, and nothing below is a measurement of mine. The article is built from the Code Mode documentation, the Claude Code changelog up to 2.1.348 (December 15, 2026), the hooks and permissions references, Anthropic's two engineering posts on the pattern, and Cloudflare's `codemode` package. I could not open most third-party write-ups. I use one of them, and only as evidence of what launch-week guides said.
+
+## What Claude Code Code Mode is
+
+Without Code Mode, Claude asks for tool calls such as Bash, Read or Edit one at a time and reads each result before it decides what to do next. With Code Mode, Claude writes a piece of JavaScript that makes the tool calls, and Claude Code runs that code in your session. One script can run commands in parallel, feed one result into the next call, and return only the part of the output Claude needs to read.
+
+The documentation's example is a request to raise a retry limit. Claude might write this:
+
+```javascript
+const files = await $`rg -l "function retryPolicy" src`.text();
+const target = files.trim().split("\n")[0];
+await edit(target, "maxAttempts: 3", "maxAttempts: 5");
+({ edited: target, tests: $`npm test -- retryPolicy`.nothrow() });
+```
+
+The script searches, picks the first match, edits it and runs the tests. The last line returns the file's path and the test output to Claude. The search results never enter the conversation.
+
+In the conversation you still see the tool calls, such as the edit's diff. You do not see the code. To read it, press `Ctrl+O` to open the transcript viewer and expand a **Code** row. The tool that runs the script is called `REPL`, and that name matters later, because it is what you match in rules and hooks.
+
+If you have used [dynamic workflows](/blog/claude-code-dynamic-workflows-parallel-subagents-guide), the idea will look familiar, but the scope differs. A workflow script orchestrates subagents in a separate runtime. A Code Mode script makes the session's own tool calls.
+
+The docs suggest trying Code Mode on tasks that take many related tool calls: a change that repeats across many files, a search whose results need filtering before Claude reads them, and several independent commands that can run at the same time.
+
+Two sentences from the same page set the expectations: "Code Mode is experimental and off by default. It may change or be removed in any release."
+
+## Where the 37% comes from: Code Mode vs Programmatic Tool Calling
+
+Three different features implement the same idea, and two of them share a name. The numbers in circulation belong to only one of them.
+
+| | Claude Code Code Mode | Programmatic Tool Calling | Cloudflare `codemode` |
+| --- | --- | --- | --- |
+| Where it lives | Claude Code, in an interactive terminal session | The Claude API | The `@cloudflare/codemode` npm package |
+| What the model writes | JavaScript | Python | Code against generated TypeScript types |
+| Where the code runs | In your Claude Code session | In Anthropic's code execution container | In an isolated Worker, or a sandboxed iframe in the browser |
+| Tools it can call | Claude Code's own tools and your MCP tools | Custom tools you mark with `allowed_callers`, not MCP connector tools | The tools and connectors you configure |
+| Status | Experimental | Listed as stable on the Claude API | Marked experimental in its README |
+| Published numbers | None | See below | None in the README |
+
+The published numbers are all for **Programmatic Tool Calling**. The engineering post has the 37%. The API documentation adds three results from Anthropic's internal evaluations:
+
+- On a 75-tool project-management benchmark, billed input tokens fell by roughly 38% with no change in task accuracy.
+- On τ²-bench, where each turn makes one or two sequential tool calls, scores were unchanged and cost went up by roughly 8%. The docs say it directly: "Sequential single-call workflows do not benefit."
+- Across production API traffic, requests with 10 to 49 tool definitions see typical savings of 20 to 40%.
+
+Those numbers do not transfer to Claude Code. The tools, the language and the place the code runs are all different. What does transfer is the shape of the result: scripting pays off when work fans out or when large intermediate results can be filtered in code, and it can cost more when every step needs the model to reason over the previous one.
+
+The idea itself is older than both Anthropic features. Anthropic's post on code execution with MCP, published November 4, 2025, notes that Cloudflare had already published similar findings under the name "Code Mode".
+
+The same post has a caveat worth keeping in mind: running agent-generated code "requires a secure execution environment with appropriate sandboxing, resource limits, and monitoring". Cloudflare's package handles that by running the code in an isolated Worker with external `fetch()` and `connect()` blocked by default. Claude Code runs the script in your session, on your machine. The section on guardrails below is about what that means.
+
+## Claude Code Code Mode one month in: what launch-week guides get wrong
+
+Code Mode has changed quickly. I counted the changelog: 91 entries mention Code Mode, spread over 14 of the 21 releases from 2.1.323 to 2.1.348. Two releases account for 39 of them: 22 in 2.1.328 and 17 in 2.1.329.
+
+Most guides that rank for this topic were written in the first week. The one I could read in full, an AgentsPulse review dated November 19, says Code Mode does not start on Amazon Bedrock, Google Cloud or Microsoft Foundry, and tells readers to unset their OpenTelemetry variables. Both were true at launch. Neither is true now.
+
+| Version | Changelog date | What changed |
+| --- | --- | --- |
+| 2.1.326 | Nov 16 | Code Mode can be turned on while agent teams are enabled |
+| 2.1.327 | Nov 17 | It no longer refuses to start when an installed mod hooks tool calls |
+| 2.1.328 | Nov 19 | `UserPromptSubmit` hooks no longer run on a script's output. Tool descriptions got shorter to reduce token use. A 0.75 second pause after most scripts in auto and bypass modes was removed |
+| 2.1.329 | Nov 19 | Works with OpenTelemetry events and metrics on. A `PreToolUse` hook that errors no longer refuses a script's tool call |
+| 2.1.330 | Nov 20 | Fixed `/context` undercounting system tools in Code Mode before Claude's first reply |
+| 2.1.331 | Nov 23 | Works on Amazon Bedrock, Google Cloud's Agent Platform, Microsoft Foundry and Claude Platform on AWS |
+| 2.1.333 | Nov 30 | Works with OpenTelemetry tracing on. Each tool call the code makes gets its own spans |
+| 2.1.334 | Dec 1 | Fixed a script's tool calls being counted toward the context size, which caused early compaction |
+| 2.1.339 | Dec 7 | Added Remote Control, `/background` and `/fork`. Resuming a Code Mode session with Code Mode off usually moves it to the ordinary tools instead of refusing |
+
+Two things follow from that table.
+
+First, any token or timing comparison made on 2.1.323 to 2.1.327 measured a different feature from the one you would turn on today. The tool descriptions changed, a fixed pause was removed, and two accounting bugs were fixed.
+
+Second, the documentation itself lags. On the day I read it, the Code Mode page still listed Remote Control under unavailable features and still said that Claude Code refuses to resume a Code Mode session with Code Mode off. The 2.1.339 changelog says otherwise on both. When the two disagree, I would trust the changelog and then check on my own version.
+
+The bug list is also worth a look before you rely on Code Mode for long sessions. The fixes include a runaway loop filling the machine's memory, high memory use after many large MCP results, and subagents failing with "Agent stalled" when a script ran for more than ten minutes. That last one was fixed in 2.1.332, came back in 2.1.333 and was fixed again in 2.1.334.
+
+On December 16 the npm registry had `stable` at 2.1.345 and `latest` at 2.1.348, so both channels now include everything in the table.
+
+## How to enable Claude Code Code Mode
+
+Check the requirements first. If one is missing, Claude Code starts with the ordinary tools and, in most cases, prints the reason near the top of the session.
+
+- **Version**: 2.1.323 or later, and the native build. With a cloud provider you need 2.1.331 or later.
+- **Account**: a Claude subscription, a Console account, or a cloud provider such as Amazon Bedrock, Google Cloud's Agent Platform or Microsoft Foundry. It does not work through a gateway or with Claude for Government.
+- **Organization**: not on the HIPAA configuration or zero data retention.
+- **Model**: Claude Opus 5.5, Sonnet 5.5, Haiku 5.5 or Fable 5.2.
+- **Surface**: an interactive `claude` session in a terminal. The VS Code panel, the Desktop app and cloud sessions are not supported.
+
+Then set the variable for one session:
+
+```bash
+CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 claude
+```
+
+Or for every new session, in `~/.claude/settings.json`:
+
+```json
+{
+  "env": {
+    "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"
+  }
+}
+```
+
+Claude Code ignores this variable in a project's settings files, so a repository you clone cannot turn Code Mode on for you. The first time, Claude Code asks you to confirm. After that, this line near the top of the session tells you it worked:
+
+```text
+Code Mode (experimental) is on · this session can be resumed only with Code Mode on
+```
+
+If you see `Code Mode (experimental) isn't available` instead, the reason follows on the same line and `/status` shows it too. One reason is easy to hit: `it only works with Opus 5.5, Sonnet 5.5 and later models`. The docs recommend passing a full model name such as `--model claude-opus-5-5`, because aliases such as `sonnet` select older models on some providers.
+
+A few details that the short guides skip:
+
+- **Subagents**: if a [subagent](/blog/claude-code-sub-agents-multi-agent-systems-guide) has a `tools` list, add `REPL` to it, for example `tools: Read, Bash, REPL`. Without that, the subagent does not use Code Mode.
+- **Turning it off**: remove the variable, or set it to `0`, then start a new session. A `0` in any one place wins over a `1` in another.
+- **Blocking it for an organization**: put the variable with the value `0` in the `env` block of your managed settings. If you already deploy a policy, add it to that policy's `env` block. The docs warn that putting it in a new, higher-ranked source can make Claude Code ignore your existing policy's permission rules. You cannot force Code Mode on from managed settings.
+
+## What Code Mode changes about your guardrails
+
+Claude Code gives you four controls over what Claude does: the auto mode classifier, permission rules, hooks and the sandbox. Code Mode affects each one differently.
+
+### Auto mode reviews the script, not the calls
+
+In auto mode, a classifier model reviews actions instead of you. With Code Mode on, the docs say the classifier "reviews each piece of code before it runs, not each tool call". It "doesn't see values computed at run time, such as a path taken from search output".
+
+Read the example script above with that in mind. The classifier sees `edit(target, ...)`. It does not see which file `target` turns out to be. The documentation's advice is to "keep rules or hooks for calls you must control".
+
+This affects more people than it may seem. Since version 2.1.283, auto mode is the built-in starting permission mode for interactive terminal sessions. If you never chose a permission mode, the classifier is probably your main check.
+
+In the other permission modes, you are prompted for each tool call that would prompt you in that mode.
+
+### Permission rules still see every call
+
+`deny` and `ask` rules apply to tool calls made from code under the tool's usual name, such as `Bash` or an MCP tool's name. Rules also handle compound commands for you. The permissions reference says deny and ask rules apply when any subcommand matches, and gives `cd /tmp && git clean -f` as a case that still prompts, even in auto mode.
+
+So the simplest way to keep a human in front of a push is a rule, not a hook:
+
+```json
+{
+  "permissions": {
+    "ask": ["Bash(git push *)"]
+  }
+}
+```
+
+A trailing ` *` also matches the bare command, so this covers `git push` on its own.
+
+Rules have a limit that Code Mode does not change. A Bash rule matches the command text Claude writes. The permissions reference lists forms that `Bash(git push *)` does not stop, including `git -C . push origin main`, and says plainly that a deny or ask rule "isn't a security boundary around the program". For limits that do not depend on how a command is spelled, the docs point to sandboxing.
+
+### A hook that survives compound commands
+
+If you already have [a `PreToolUse` hook](/blog/claude-code-hooks-custom-agents-ai-pipelines-guide) that allows or blocks shell commands, the Code Mode page has one sentence for you: "In Code Mode, a `git push` in a folder named `app` can reach your hook as `cd 'app' && git push`." A hook that only checks how the command starts will let that through.
+
+A hook has to split the command itself. Here is a minimal version in Node:
+
+```javascript
+#!/usr/bin/env node
+// .claude/hooks/no-push.js
+// PreToolUse hook for Bash: blocks `git push` in every part of a compound command.
+const { readFileSync } = require('node:fs');
+
+let command = '';
+try {
+  const input = JSON.parse(readFileSync(0, 'utf8'));
+  command = input.tool_input?.command ?? '';
+} catch {
+  console.error('Blocked: cannot read hook input');
+  process.exit(2); // exit 2 blocks the call; stderr is shown to Claude
+}
+
+// Split on the separators Claude Code recognizes: && || ; | |& & and newlines.
+// Quoted text is split too, so the check errs on the side of blocking.
+const parts = command
+  .split(/&&|\|\||\|&|[;|&\n]/)
+  .map((part) => part.trim().replace(/^(\w+=\S*\s+)+/, '')); // drop leading VAR=value
+
+if (parts.some((part) => /^git\s+push\b/.test(part))) {
+  console.error('Blocked: git push needs a human. Ask the user to push.');
+  process.exit(2);
+}
+
+process.exit(0); // no decision: the normal permission flow applies
+```
+
+Register it in `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/no-push.js"],
+            "timeout": 10,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+I ran this script against sample hook inputs outside Claude Code. It exits 2 for `git push origin main`, `cd 'app' && git push`, `FOO=bar git push` and `npm test; git push -f`, and exits 0 for `git status && npm test`. It also exits 0 for `git -C . push origin main`. That is the same gap the rule has, and a longer regular expression only moves it. I have not run the hook inside a Code Mode session, so test it in yours before you rely on it.
+
+The `timeout` and `onFailure` fields are there for a reason, which is the next point.
+
+### Hook failures behave differently in Code Mode
+
+Outside Code Mode, the hooks reference says a timed-out `PreToolUse` hook does not block the tool call. Its advice is not to count on a stalled hook to act as a gate.
+
+For calls made from code, the outcomes are different. On 2.1.329 or later, with `command` and `http` hooks:
+
+| `onFailure` | Hook times out | Hook fails another way, such as a missing script |
+| --- | --- | --- |
+| Not set | Refused | Goes on to permission checks, with rare exceptions |
+| `"block"` | Refused | Refused |
+| `"continue"` | Goes on to permission checks | Goes on to permission checks |
+
+Two practical consequences:
+
+- A slow hook that was harmless before can now cause refused calls. A command hook may run for 600 seconds by default, so give policy hooks a short `timeout`.
+- A policy hook with a wrong path still lets calls through unless you set `"onFailure": "block"`. That was already true outside Code Mode. If the same hook is defined in several settings files, give it the same `onFailure` value in each.
+
+If Claude reports a refused call, ask it for the error text. `the hook did not finish` means the hook timed out or ended without a decision.
+
+### Read the script itself
+
+You can also check the JavaScript before it runs. Write a `PreToolUse` hook that matches `REPL` and read the code from `tool_input.code`. This one only keeps a copy, which gives you an audit trail of every script:
+
+```javascript
+#!/usr/bin/env node
+// .claude/hooks/log-code.js
+// PreToolUse hook for REPL: keeps a copy of every script before it runs.
+const { readFileSync, appendFileSync, mkdirSync } = require('node:fs');
+const { join } = require('node:path');
+
+const input = JSON.parse(readFileSync(0, 'utf8'));
+const dir = join(process.env.CLAUDE_PROJECT_DIR ?? input.cwd, '.claude', 'audit');
+mkdirSync(dir, { recursive: true });
+
+appendFileSync(
+  join(dir, 'code-mode.jsonl'),
+  JSON.stringify({
+    at: new Date().toISOString(),
+    session: input.session_id,
+    toolUseId: input.tool_use_id,
+    code: input.tool_input?.code ?? '',
+  }) + '\n',
+);
+
+process.exit(0); // log only, make no decision
+```
+
+Register it the same way as the first hook, with `"matcher": "REPL"`. Add `.claude/audit/` to `.gitignore`, because scripts can contain whatever Claude put in them.
+
+If you would rather approve each script by hand, add an `ask` rule for the tool:
+
+```json
+{
+  "permissions": {
+    "ask": ["REPL"]
+  }
+}
+```
+
+The prompt does not include the code. Press `Ctrl+O`, expand the **Code** row, then press `Ctrl+O` again to return and answer. The docs note two catches. If you approve in auto mode, the code starts even when the classifier would have blocked it, and its project edits and read-only commands then run without a prompt. And from the main conversation you do not see a subagent's code in that view.
+
+One more thing to expect in auto mode. After you approve code yourself, you can be asked about individual tool calls in it, and with no IDE connected that prompt can show a countdown. If you do not answer in time, the call is refused.
+
+### Searches from code use Grep and Glob
+
+If you check file searches with `Bash` rules or hooks, cover the `Grep` and `Glob` tools too. By default, code can search with them without running a Bash command. Use the hook matcher `Grep|Glob`, or add both tools to your `ask` or `deny` rules. To protect a path, the docs recommend a `Read` deny rule such as `Read(./secrets/**)` in place of a `Grep` or `Glob` path rule.
+
+### The sandbox covers the shell commands, not the JavaScript
+
+Your sandbox settings apply to the shell commands that code runs. The JavaScript itself, and its file, web and MCP tool calls, run outside the sandbox. That matches the sandbox reference in general: Claude's file and web tools, such as Read, Edit, Write, WebFetch and WebSearch, run outside the sandbox and follow your permission rules.
+
+Compare that with Cloudflare's design, where the generated code runs in a Worker with no network access. If you want the same level of isolation for Claude Code, the docs' answer is to run Claude Code itself in a container or virtual machine. My [Claude Code security hardening guide](/blog/claude-code-security-hardening-enterprise-guide) covers the sandbox and managed-policy setup around that.
+
+### Redact what a script returns
+
+To check or redact a script's output, write a `PostToolUse` hook that matches `REPL`. The hook receives a `tool_response` with fields such as `code`, `result`, `stdout`, `stderr` and `toolsUsed`. To hide something, return a changed copy as `updatedToolOutput`:
+
+```json
+{
+  "hookSpecificOutput": {
+    "hookEventName": "PostToolUse",
+    "updatedToolOutput": {
+      "code": "(await $`cat notes.txt`.text())",
+      "result": "deploy token: REDACTED",
+      "stdout": "",
+      "stderr": "",
+      "toolsUsed": ["Bash"]
+    }
+  }
+}
+```
+
+Keep the shape. The docs warn that if you break it, Claude can get the unredacted output. The same happens if the hook crashes, times out or prints invalid JSON.
+
+Three limits apply:
+
+- If you used a `UserPromptSubmit` hook for this, move the check. On 2.1.328 or later those hooks do not receive code output.
+- Do not rely on the hook to hide a value in a refused call's input. The `refusedCalls` field can repeat that input, and Claude reads it unchanged.
+- The hooks reference notes that `updatedToolOutput` only changes what Claude sees. Telemetry captures the original output before the hook runs.
+
+### Telemetry sees more than the conversation does
+
+If you collect OpenTelemetry events, your backend receives `tool_decision` and `tool_result` events for the calls a script makes, under each tool's usual name. Two things change in your queries:
+
+- To find calls from code, filter on `tool_use_id` values that start with `repl_` or `toolu_cc_`.
+- In auto mode, a call covered by the classifier's review of the code has no `classifier_verdict` of its own. The verdict is on the `REPL` tool's `tool_decision` event.
+
+There is a privacy point too. Code can read far more than it shows Claude. A script can read a token from a file and pass it to another call without the value appearing in the conversation. The docs say to leave `OTEL_LOG_TOOL_DETAILS` and `OTEL_LOG_TOOL_CONTENT` unset if your backend should not receive those values. If you run an observability stack for agents, as in [the Langfuse, LangSmith and Braintrust comparison](/blog/langfuse-vs-langsmith-vs-braintrust-agent-observability), check these two variables before anyone on the team turns Code Mode on.
+
+## Long-running code: ten minutes or two hours
+
+While a script runs a long build or test, Claude either waits for it or lets it continue in the background.
+
+- **Waiting**: Claude answers after the code finishes, and the code stops after ten minutes. Since 2.1.328, time you spend at a permission prompt in Manual and `acceptEdits` modes does not count toward that limit.
+- **Background**: you can keep talking to Claude, and the code can run for up to two hours.
+
+Background code needs a session that was started in auto or `bypassPermissions` mode. If Claude still waits, check how you started the session. Passing tool names to `--tools` is one documented cause.
+
+To stop a script while Claude is responding or waiting, press `Esc`. To stop background code afterwards, run `/tasks`, select the task and press `x`. Then check `/tasks` again for subagents, shell commands and MCP calls that the script started and that are still running.
+
+## How to measure Code Mode token usage on your own repository
+
+Since there is no official number, the only figure that means anything is the effect on your own Claude Code token usage. Here is the comparison I would run.
+
+1. **Update first.** Use a version that includes the accounting fixes, so 2.1.334 or later.
+2. **Pick three real tasks** from your backlog: one that repeats a change across many files, one search that needs filtering, and one debugging task where each step depends on the last. The third is there to show you the downside.
+3. **Run each task twice** in a fresh session, once with Code Mode on and once with it off. Keep the model, the effort level and the prompt identical.
+4. **Compare the fixed overhead.** Run `/context` in both sessions after Claude's first reply and compare the system tools figure. Before 2.1.330 that figure was undercounted in Code Mode before the first reply.
+5. **Compare the session totals.** `/usage` shows session cost. Note wall-clock time as well.
+6. **Check the result.** A cheaper run that edits the wrong file has not saved anything. Read the script with `Ctrl+O`.
+
+One run per task is an anecdote. The launch-week tests relayed in the AgentsPulse review were single runs on 2.1.323 and 2.1.325, and they point in opposite directions on time: a data task took more than twice as long with Code Mode on, and a link audit took less than half as long. Repeat each task a few times before you decide anything.
+
+For the rest of your bill, [the token optimization guide](/blog/claude-code-token-optimization-bill-cut-guide) covers the levers that do not depend on an experimental flag.
+
+## When to use Code Mode, and when to leave it off
+
+Turn it on for a session when:
+
+- The task is one of the three shapes the docs name: a repeated change across many files, a search that needs filtering, or independent commands that can run in parallel.
+- You want a long job to run in the background while you keep working with Claude.
+- Your controls are rules and tested hooks, not the classifier alone.
+
+Leave it off when:
+
+- The work is sequential and each step needs Claude to read the previous result. This is where Anthropic's own data for the API version of the pattern shows no gain and a higher cost.
+- You work in the VS Code panel, the Desktop app or cloud sessions, you connect through a gateway, or your organization uses the HIPAA configuration or zero data retention. Code Mode does not run there.
+- You need Claude in Chrome, computer use, MCP events or file transfers to a connector. The docs list all four among Code Mode's limitations.
+- Your hooks are gates and you have not tested them against compound commands and timeouts.
+- You cannot accept a feature that may change or be removed in any release.
+
+For a team, I would do it in this order:
+
+1. Block Code Mode in managed settings with the value `0` until the checks below are done.
+2. Test every `PreToolUse` hook against compound commands, and set `timeout` and `onFailure` on the ones that enforce policy.
+3. Add `ask` or `deny` rules for the commands you must control, and cover `Grep` and `Glob`.
+4. Decide what telemetry may export, then turn on events so you can audit calls from code.
+5. Let a few people enable it per shell, run the measurement above, and compare.
+6. Only then remove the block.
+
+## Conclusion
+
+Claude Code Code Mode is a real change in how Claude works: one script in place of a chain of tool calls. The benefit is plausible for fan-out work. Anthropic has not published a savings number for it. The 37% people quote belongs to Programmatic Tool Calling on the API.
+
+The part you can verify today is the control surface, and that is where I would start:
+
+- Rules and hooks still see every call from code, under the tool's usual name.
+- Auto mode's classifier sees the script once, without run-time values.
+- Hooks have to handle compound commands, and timeouts now refuse calls.
+- The sandbox covers the shell commands a script runs, not the script.
+- The feature has changed in 14 of the last 21 releases, so check the changelog, not a guide from launch week.
+
+If you have hooks in production, run them against `cd 'app' && git push` this week, whether or not you plan to turn Code Mode on. It is a cheap test and it tells you how much your gates depend on the shape of a command.
+
+## References
+
+### Sources
+
+- [Run tool calls from code with Code Mode](https://code.claude.com/docs/en/code-mode) - Claude Code docs: definition, requirements, permission checks, hook behavior, long-running code, output redaction, telemetry and troubleshooting
+- [Claude Code changelog](https://code.claude.com/docs/en/changelog) - release dates and every Code Mode change from 2.1.323 to 2.1.348
+- [Claude Code CHANGELOG.md](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md) - the same changelog at its source
+- [Hooks reference](https://code.claude.com/docs/en/hooks) - exit codes, timeouts, `onFailure`, exec form, `PreToolUse` input and `PostToolUse` output control
+- [Configure permissions](https://code.claude.com/docs/en/permissions) - compound commands, wildcard matching and what a Bash rule does not match
+- [Choose a permission mode](https://code.claude.com/docs/en/permission-modes) - auto mode, the classifier and the starting mode since 2.1.283
+- [Sandbox reference](https://code.claude.com/docs/en/sandbox-reference) - what runs outside the sandbox
+- [Tools reference](https://code.claude.com/docs/en/tools-reference) - the `REPL` tool
+- [Settings reference](https://code.claude.com/docs/en/settings-reference) - variables Claude Code ignores in project settings
+- [Commands](https://code.claude.com/docs/en/commands) - `/context`, `/usage`, `/status` and `/tasks`
+- [Introducing advanced tool use](https://www.anthropic.com/engineering/advanced-tool-use) - Anthropic, November 24, 2025: the 37% figure and when Programmatic Tool Calling helps
+- [Code execution with MCP](https://www.anthropic.com/engineering/code-execution-with-mcp) - Anthropic, November 4, 2025: the pattern, the reference to Cloudflare's Code Mode and the execution-environment caveat
+- [Programmatic tool calling](https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling) - Claude API docs: the 38%, 8% and 20 to 40% results, tool restrictions and weak-fit cases
+- [@cloudflare/codemode README](https://github.com/cloudflare/agents/blob/main/packages/codemode/README.md) - Cloudflare: the experimental status, executors and network isolation
+- [Codemode documentation](https://github.com/cloudflare/agents/blob/main/docs/codemode/index.md) - Cloudflare: the design rationale and the no-network sandbox
+- [@anthropic-ai/claude-code on the npm registry](https://registry.npmjs.org/@anthropic-ai/claude-code) - publish times and the `stable` and `latest` tags on December 16, 2026
+- [Claude Code Code Mode Tested (page source)](https://github.com/agentspulse/agentspulse.github.io/blob/main/_tutorials/claude-code-code-mode.md) - AgentsPulse, November 19, 2026: what a launch-week guide said, and the two single-run tests it relays
+
+### Further Reading
+
+- [Bash sandboxing](https://code.claude.com/docs/en/sandboxing) - the control the docs point to for limits that do not depend on command text
+- [Monitoring usage](https://code.claude.com/docs/en/monitoring-usage) - the OpenTelemetry events, spans and content variables mentioned above
+- [cloudflare/agents](https://github.com/cloudflare/agents) - the repository behind `@cloudflare/codemode`, for a look at a sandbox-first take on the same idea
+
+---
+
+~Seb 👊
