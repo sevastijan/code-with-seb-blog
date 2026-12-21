@@ -1,0 +1,412 @@
+---
+title: 'Next.js 16.5.2 Security Release: What the 12 Commits Change'
+date: '2026-12-21'
+category: 'Development'
+tags: ['nextjs', 'security', 'server-actions', 'image-optimization', 'lts']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'The December Next.js security release fixes eight advisories in 16.5.2 and 15.5.31. I read the commits: four changes can alter your app. Check them first.'
+---
+
+The December Next.js security release shipped on December 15, 2026. If you have not upgraded yet, do that before you read anything else:
+
+```bash
+npm install next@16.5.3    # 16.x: the security fixes landed in 16.5.2, 16.5.3 is the current patch
+npm install next@15.5.31   # 15.x: the patched Maintenance LTS version
+```
+
+Going by the headlines and search snippets, the coverage of this Next.js security release mostly restates the same eight advisory summaries. A summary tells you what was reported. It does not tell you what the code does now, and for this release the difference matters, because the patch is not behavior-neutral. After upgrading, a `distDir` inside `public/` fails the build. TIFF images stop being optimized. Very wide or very tall PNGs get a 400. `ImageResponse` renders with a different engine by default.
+
+So I read the patch instead: 12 fix commits between `v16.5.1` and `v16.5.2`, and 10 on the 15.5 line. This article walks through what each one changes, how to tell whether your app was exposed, what the 15.x backport did and did not get, and what has moved in the six days since release.
+
+One note on sourcing, because it limits what I can claim. The vendor announcement on nextjs.org and the eight advisory pages on GitHub were not reachable from where I work, so I have not read them.
+
+The advisory list, the severity labels and the GHSA IDs below come from Pantheon's platform notice, which relays the announcement. Everything else comes from the `vercel/next.js` repository at the release tags, the npm registry and the published tarballs. I print no CVE numbers, no CVSS scores and no per-advisory affected ranges, because I could not verify any of them.
+
+## How to upgrade Next.js: which version to install today
+
+The headline versions of the Next.js security release are 16.5.2 and 15.5.31. The npm registry adds a few details that the headline skips.
+
+| Version | Published (UTC) | What it is |
+| --- | --- | --- |
+| 16.5.0 | December 2 | New minor on the Active LTS line |
+| 16.5.1 | December 7 | Last 16.x release without the fixes |
+| 16.5.2 | December 15, 18:55 | The security release for 16.x |
+| 15.5.31 | December 15, 21:16 | The security release for 15.x, npm tag `backport` |
+| 16.5.3 | December 17, 05:48 | Follow-up patch, npm tag `latest` |
+
+**16.5.3 is not a second security release.** It adds four commits on top of 16.5.2: `@next/mcp` is public again, the regression tests for one of the fixes now also run in deploy mode, and a Turbopack migration page was added to the docs. There is no reason to stay on 16.5.2, and no urgency in the extra hop either.
+
+**15.5.30 does not exist on npm.** The tag `v15.5.30` is in the repository, created on December 15 at 17:50 UTC with all ten backported fixes. Two hours later `v15.5.31` followed with one more commit, a fix for the LLVM install in the musl native builds. Only 15.5.31 was published. If a guide tells you to install 15.5.30, it was written from the tag list.
+
+**`next@latest` on a 15.x app crosses a major.** `latest` points to 16.5.3. The patched 15.x version sits under the `backport` tag, so install it by version number.
+
+**Other lines got nothing.** The newest 16.4 release is 16.4.6 from November 9. The newest 14.x is 14.2.35 from December 2025 and the newest 13.x is 13.5.11 from March 2025. If you are on any of those, the route to these fixes is 16.5.x or 15.5.31. I covered how the Active and Maintenance LTS lines work in [the July security release write-up](/blog/nextjs-july-2026-security-release-lts-program).
+
+**Check your Node.js version while you are there.** `next@16.5.2` declares `node >=20.9.0`. Node.js 20 reached end-of-life on April 30, 2026 according to the Node.js release schedule, so "the minimum Next.js accepts" and "a supported runtime" are no longer the same thing. Node.js 22 is supported until April 30, 2027 and 24 until April 30, 2028.
+
+### Confirm that the patched build is what you run
+
+`package.json` usually holds a range, not a version. Check what was installed:
+
+```bash
+npm ls next
+```
+
+To confirm the fixes are in the installed files, search for a string that only the patched builds contain:
+
+```bash
+grep -rl "Invalid PNG width" node_modules/next/dist/server --include=*.js | head -1
+```
+
+I ran this against the published tarballs. On 16.5.2 and 15.5.31 it prints a file path. On 16.5.1 and 15.5.29 it prints nothing. Run it inside your built container image, because that is the copy that serves traffic.
+
+## The eight Next.js vulnerabilities at a glance
+
+Pantheon's notice counts eight vulnerabilities, six high and two medium. Each one maps onto a fix commit, which is how I matched them.
+
+| Advisory | Severity | Feature | You are exposed if |
+| --- | --- | --- | --- |
+| GHSA-4f2j-f7g9-g3gf | High | Server Actions | An action redirects to a local route that redirects to another origin |
+| GHSA-rq6j-fh97-5944 | High | `distDir` config | `distDir` points at or inside a served directory |
+| GHSA-88fg-wmqf-r2vf | High | Route Handlers | A streaming `GET` handler has no `HEAD` export |
+| GHSA-v7pf-f7p7-pj9g | High | App Router `Link` | Link targets contain attacker-influenced values |
+| GHSA-8887-pcm3-cj28 | High | Image Optimization | A source the optimizer permits can serve someone else's TIFF, including same-origin uploads |
+| GHSA-7v27-pfr2-q832 | High | Image Optimization | A source the optimizer permits can serve someone else's PNG |
+| GHSA-v3w4-h9c5-whmh | Medium | Proxy matchers | A matcher uses a `has` or `missing` query condition as an auth gate |
+| GHSA-ccxq-p9j9-rxm5 | Medium | Turbopack font fetching | An attacker can intercept your build's font downloads and holds a certificate from a compromised authority |
+
+The last column is my reading of the fix and its regression test, not a quote from the advisory. Use it to prioritize, not to decide you can skip the upgrade.
+
+## What Next.js 16.5.2 actually fixes
+
+### Server Action redirect chains
+
+When a Server Action calls `redirect()` to a path inside the app, Next.js does not send the browser there. The server fetches the target itself and streams the result back in the same response. To do that it forwards the incoming request's headers.
+
+Before the fix, that internal `fetch` followed HTTP redirects on its own. If the local target answered with a redirect to another origin, the forwarded headers went with it. Pantheon's summary describes the result as disclosure of platform credentials, with an impact that depends on which sensitive headers are present and what they grant. The regression test models the case with an SSO route. Simplified:
+
+```ts
+// app/page.tsx
+async function chain() {
+  'use server'
+  redirect('/api/auth/sso?organization=example')
+}
+
+// app/api/auth/sso/route.ts
+export function GET() {
+  return Response.redirect('https://idp.example.com/authorize', 307)
+}
+```
+
+The test sends platform headers such as `x-vercel-oidc-token` and `x-vercel-sc-headers` with the action request and asserts that the external host never receives a request at all.
+
+The fix sets `redirect: 'manual'` on the internal fetch and follows redirects in a loop. A hop is followed only while it stays on the server's own origin, or on the request's host under the `basePath`. Anything else stops the loop, and the browser performs the navigation instead. The loop also caps at five hops.
+
+What to check in your app: any Server Action that redirects to a Route Handler which then redirects elsewhere. OAuth and SSO start routes are the obvious shape. The pattern still works after the upgrade. The external hop just happens in the browser. If you want a wider review of what a Server Action exposes, [the Server Actions security guide](/blog/nextjs-server-actions-security) covers the rest.
+
+### HEAD requests to streaming Route Handlers
+
+If a `route.ts` exports `GET` and no `HEAD`, Next.js answers `HEAD` requests by running the `GET` handler and dropping the body. The bug was in how the body was dropped. The response ended, but the body stream was never cancelled, so a handler that streams, such as a server-sent events endpoint, kept producing into a stream nobody was reading. Pantheon's summary calls the result unbounded memory allocation from an unauthenticated request.
+
+The fix is eight lines in `send-response.ts` that cancel the unconsumed body.
+
+The regression suite also contains a control case that is worth copying:
+
+```ts
+// app/api/events/route.ts
+export async function GET(request: Request) {
+  const stream = new ReadableStream({
+    start(controller) {
+      const timer = setInterval(() => {
+        controller.enqueue(new TextEncoder().encode('data: tick\n\n'))
+      }, 1000)
+      request.signal.addEventListener('abort', () => {
+        clearInterval(timer)
+        controller.close()
+      })
+    },
+  })
+
+  return new Response(stream, {
+    headers: { 'content-type': 'text/event-stream' },
+  })
+}
+
+// An explicit HEAD export means a HEAD request never runs GET.
+export function HEAD() {
+  return new Response(null, {
+    headers: { 'content-type': 'text/event-stream' },
+  })
+}
+```
+
+The test asserts that with an explicit `HEAD` export the `GET` handler does not run. That makes it a sensible habit for streaming endpoints on any version. It is not a replacement for the upgrade.
+
+### Cross-origin link prefetching
+
+This one comes down to how URLs parse. The client-side segment cache built its prefetch URL like this:
+
+```ts
+const url = new URL(pathname + search, location.origin)
+```
+
+A path that starts with two slashes is not a path. As a relative reference it is scheme-relative, so it names a host:
+
+```ts
+new URL('//evil.example/api/x', 'https://app.example').origin
+// 'https://evil.example'
+
+new URL('https://app.example' + '//evil.example/api/x').origin
+// 'https://app.example'
+```
+
+I ran both lines in Node.js 22. The second form is the fix: the origin is now prepended as a string in three places in `segment-cache/cache.ts`.
+
+The regression test reaches the bug with an ordinary-looking page. It builds a link whose `href` is `/t/` followed by a `tag` search parameter, and receives a `tag` value of `..//other-host/api/...`. The resolved pathname starts with `//`, and the prefetch left the origin. Pantheon's summary rates this as cross-site scripting and notes that a visitor only needs to view the page, which fits: prefetching happens without a click.
+
+The test file carries a comment worth keeping in mind: "User-controlled values in search params are valid application code and must be supported." The framework treats this as its bug, not yours. Pantheon's summary lists enabled prefetching as a precondition. Until you are patched, `prefetch={false}` on links built from untrusted input takes those links out of the prefetch path.
+
+### Duplicate query parameters in Proxy matchers
+
+A Proxy matcher (Middleware before Next.js 16) can carry conditions:
+
+```ts
+// proxy.ts
+export const config = {
+  matcher: [
+    {
+      source: '/api/documents',
+      has: [{ type: 'query', key: 'resource', value: 'private' }],
+    },
+  ],
+}
+```
+
+The intent is "run the auth check when someone asks for a private resource". The bypass is one request line:
+
+```
+GET /api/documents?resource=private&resource=public
+```
+
+The Next.js router tested the last value of a repeated key. The handler, like most code, calls `searchParams.get('resource')`, which returns the first. The matcher saw `public` and skipped Proxy. The handler saw `private` and served it.
+
+After the fix, the Proxy matcher tests every value. A `has` condition matches when any value matches. A `missing` condition treats the key as present only when every value matches. Rewrites, redirects and headers keep their old single-value behavior.
+
+Pantheon's summary adds the line that matters most: authorization checks in the destination prevent this. That is the idea behind the policy change I come back to below.
+
+### Turbopack font fetching
+
+This is a build-time issue. Turbopack's fetch client, which downloads fonts during a build, merged a bundled set of Mozilla root certificates into the trust store on Linux unconditionally. The reason was sound: slim Docker images ship no root certificates. The side effect, in the words of the new code comment, was that merging "would re-trust roots the OS has removed".
+
+Two commits address it on 16.x. One upgrades `rustls-webpki` from 0.103.4 to 0.103.16 and the bundled roots from 1.0.5 to 1.0.10. The other uses the bundled roots only when building the client with the system store fails. Pantheon's summary is clear about the limits of this one: it "isn't an unauthenticated runtime attack against a deployed application".
+
+## Four changes that alter behavior after you upgrade
+
+These are the parts of the patch you can notice in a working app. Test for them before your users do.
+
+### 1. An overlapping `distDir` now fails the build
+
+Before this release, the config loader compared `distDir` against the literal string `public`, so `./public` and `public/build` passed. Now Next.js resolves the path and refuses any `distDir` that is `public`, `static`, or inside either of them:
+
+```js
+// next.config.js
+module.exports = {
+  distDir: './public',         // rejected
+  // distDir: 'public/../public', // rejected
+  // distDir: 'public/build',     // rejected
+  // distDir: 'static',           // rejected
+}
+```
+
+The error reads:
+
+```
+The 'public' directory is reserved in Next.js and can not be set as the 'distDir' or contain it. Next.js serves that directory over HTTP, so build output written there exposes private artifacts such as the Server Actions encryption key.
+```
+
+`next build` fails immediately. The test notes that `next dev` binds a port and reports ready before it loads the config, then exits.
+
+If this error is the first you hear of the problem, do not stop at fixing the config. Build output under `public/` was downloadable for as long as that config was deployed. Move `distDir` out and rebuild. The error message names the Server Actions encryption key, so if you set that key yourself through `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY`, replace it. The default `.next` directory is not affected.
+
+One caveat from the source: the containment check carries a `TODO` about symlinks. If your build directory reaches `public/` through a symlink, do not count on the check to catch it.
+
+### 2. TIFF is no longer optimized
+
+TIFF moved to the list of formats the optimizer returns unmodified, next to SVG, ICO, ICNS, BMP, JXL and HEIC. The TIFF loader was also removed from the set of libvips loaders Next.js enables, and detection now recognizes big-endian TIFF and BigTIFF, which the old magic-byte check missed.
+
+If you serve TIFF through `next/image`, the browser now receives the original file. If you relied on the optimizer to resize or re-encode TIFF sources, do that conversion upstream.
+
+### 3. PNGs have per-axis and chunk limits
+
+sharp's `limitInputPixels` caps total area. In Pantheon's wording, a small PNG with an extreme aspect ratio can satisfy the total-pixel limit and still cause large memory allocations during resizing. The optimizer now reads the width and height from the PNG header and returns a 400 above 65,535 pixels on either axis. The source comment says the number was chosen to match the JPEG limit.
+
+A separate commit rejects PNGs with more than 1,000 chunks before the image data, with the message `Invalid PNG: too many chunks`.
+
+Ordinary images are nowhere near either limit. If your app generates very long images, such as full-page captures, test one.
+
+### 4. `ImageResponse` renders with resvg by default
+
+On 16.x only, `ImageResponse` gained a `renderer` option and its default changed from sharp to resvg:
+
+```tsx
+import { ImageResponse } from 'next/og'
+
+export async function GET() {
+  return new ImageResponse(<div style={{ fontSize: 64 }}>Hello</div>, {
+    width: 1200,
+    height: 630,
+    // 'resvg' is the default. Use 'sharp' only when you need to match its output.
+    renderer: 'resvg',
+  })
+}
+```
+
+The docs added with the change say the output "can differ slightly" between the two, and add a rule: "Do not use `sharp` when image sources are user-controlled, since it rasterizes untrusted SVG through native libraries." If you have visual snapshot tests on Open Graph images, expect diffs.
+
+## Three security release commits with no advisory in the list
+
+Twelve commits, eight advisories. One advisory, the Turbopack one, accounts for two commits, so nine commits cover the eight advisories. The remaining three match nothing in the list I could read:
+
+- **EXIF sanitizing.** Before an image reaches sharp, its EXIF block is rebuilt to keep only the Orientation tag. The source comment gives the reason: "EXIF sub-IFD cycles can stall libexif before sharp's timeout starts", and cites GHSA-9gj6-8569-mff3. That ID is not among Pantheon's eight, and I could not find it in the GitHub Advisory Database. The commit message says no security issue was linked to it yet.
+- **PNG chunk validation**, described above.
+- **The `ImageResponse` renderer default**, described above.
+
+I read these as hardening that shipped ahead of its paperwork. The practical point: four of the twelve commits change the image optimizer, and a fifth moves `ImageResponse` off sharp. If you self-host and let users supply image URLs or uploads, that is the surface this release cared most about.
+
+## What Next.js 15.5.31 did and did not get
+
+Pantheon's notice says the Next.js security release announcement "doesn't break down fixes by version". The repository does.
+
+| Fix | 16.5.2 | 15.5.31 |
+| --- | --- | --- |
+| Server Action redirect chains | Yes | Yes |
+| `distDir` overlap check | Yes | Yes |
+| HEAD body cancellation | Yes | Yes |
+| Prefetch stays on origin | Yes, three call sites | Yes, two call sites |
+| TIFF bypass | Yes | Yes |
+| PNG dimension limit | Yes | Yes |
+| Matcher tests every value | Yes | Yes |
+| EXIF sanitizing, PNG chunk limit | Yes | Yes |
+| Turbopack certificate handling | Dependency upgrade and fallback logic | `webpki-roots` 1.0.2 to 1.0.10 only |
+| `ImageResponse` resvg default | Yes | No |
+
+Two notes from the backport descriptions. On 15.5 the segment cache "only runs with `experimental.clientSegmentCache`", so a default 15.x app never executed the prefetch code that was patched. And the matcher fix on 15.5 covers `middleware.ts` only, because the newer routing package it also touches on 16.x has no counterpart there.
+
+## Next.js Proxy authorization: Proxy is not a boundary
+
+According to Pantheon's notice, the Next.js team no longer classifies Proxy bypasses as vulnerabilities as of this release. They will be fixed as ordinary bugs in ordinary releases.
+
+The documentation already pointed this way. The Proxy page in the 16.5 docs says it "should not be used as a full session management or authorization solution", and the file convention reference says: "Always verify authentication and authorization inside each Server Function rather than relying on Proxy alone." What changed is the consequence. A future bypass will not arrive with a coordinated release and an advisory. It will be a line in a changelog.
+
+So move the check next to the data. For the matcher example above:
+
+```ts
+// app/api/documents/route.ts
+import { type NextRequest } from 'next/server'
+import { auth } from '@/lib/auth'
+import { getDocument } from '@/lib/documents'
+
+export async function GET(request: NextRequest) {
+  // Reject ambiguous input instead of picking a value.
+  const resources = request.nextUrl.searchParams.getAll('resource')
+  if (resources.length !== 1) {
+    return Response.json({ error: 'invalid resource' }, { status: 400 })
+  }
+  const [resource] = resources
+
+  if (resource === 'private') {
+    const session = await auth()
+    if (!session?.user) {
+      return Response.json({ error: 'authentication required' }, { status: 401 })
+    }
+  }
+
+  return Response.json(await getDocument(resource))
+}
+```
+
+`auth` and `getDocument` stand for your own session and data helpers. Two things carry the weight. The handler decides on the same value it acts on, and a repeated parameter is refused outright. Proxy can still redirect logged-out users early. It just stops being the thing that keeps data private. The Data Security guide recommends a dedicated data access layer for this, and [the authentication comparison I wrote for NextAuth.js and Clerk](/blog/nextauth-v5-vs-clerk-nextjs-auth-rbac) shows role checks placed the same way.
+
+## Your scanner will not tell you yet
+
+This is the part of the Next.js security update that surprised me. I cloned the GitHub Advisory Database at its commit from December 21, 00:35 UTC and searched for all eight GHSA IDs. None is there. GitLab's advisory database has no December entries for `next` either.
+
+That is consistent with earlier releases. The dates below are the npm publish time of the fixed versions and the publish dates on the database entries:
+
+| Release | Fixed versions on npm | Entries in the GitHub Advisory Database |
+| --- | --- | --- |
+| July | July 21 | July 22 |
+| November fixes (16.4.5, 15.5.29) | November 3 | November 16 to 19 |
+| December | December 15 | Not present on December 21 |
+
+Any tool that reads those databases has nothing to match against yet. A green dependency report on `next@16.5.1` this week means the data has not arrived. It does not mean the version is fine. Until it does arrive, the version number is the control: pin it, and check it in CI.
+
+```bash
+# Fails the pipeline when the installed next is older than the patched release.
+node -e "
+const [maj, min, pat] = require('next/package.json').version.split('.').map(Number)
+const ok = (maj === 16 && (min > 5 || (min === 5 && pat >= 2))) || (maj === 15 && min === 5 && pat >= 31) || maj > 16
+if (!ok) { console.error('next ' + [maj, min, pat].join('.') + ' predates the December 2026 security release'); process.exit(1) }
+"
+```
+
+If install scripts and lockfile drift are also on your list this month, [the npm hardening playbook](/blog/npm-install-scripts-hardening-keyv-playbook) pairs well with this.
+
+## Checklist
+
+1. Install `next@16.5.3` or `next@15.5.31` by version number. Do not use `latest` on a 15.x app.
+2. On 16.4, 14.x or 13.x, plan the move to a patched line. No release is coming for yours. The [Next.js 16 migration guide](/blog/nextjs-16-migration-guide-breaking-changes) lists what breaks on the way.
+3. Run `npm ls next` and the `grep` check inside the image you deploy.
+4. Search `next.config` for `distDir`. If it resolves into `public/` or `static/`, move it and rotate anything that was in the build output.
+5. List Route Handlers that return a stream and export no `HEAD`. Add the export.
+6. Search for `has:` and `missing:` in your Proxy matcher. If a query condition decides who gets authenticated, move that decision into the handler.
+7. Search for Server Actions that `redirect()` to a route which redirects off-site.
+8. If you serve TIFF or very large PNGs through `next/image`, test those URLs after upgrading.
+9. Re-run Open Graph image snapshots on 16.x.
+10. Add the version check to CI, and do not read a clean scan as confirmation before the advisories are in the databases.
+
+## Conclusion
+
+Upgrading to Next.js 16.5.2 or later is one command, and for most apps it will be uneventful. The value of reading the commits is knowing where it might not be: a build directory in the wrong place, an image format that silently stops being converted, an auth decision made in a matcher.
+
+The longer-lived change in this Next.js security release is the policy one. Proxy bypasses are now bugs, so authorization that lives only in `proxy.ts` has no safety net left. If you do one thing after upgrading, grep for the routes where Proxy is the only check and put a second one where the data is read.
+
+## References
+
+### Sources
+
+- [Next.js Security Release now available](https://github.com/pantheon-systems/documentation/blob/main/src/source/releasenotes/2026-12-15-nextjs-security-release.md) - Pantheon, December 15, 2026 (page source): the eight advisories, their GHSA IDs and severities, and the Proxy policy change
+- [vercel/next.js: v16.5.1...v16.5.2](https://github.com/vercel/next.js/compare/v16.5.1...v16.5.2) - the 12 fix commits on the Active LTS line
+- [vercel/next.js: v15.5.29...v15.5.31](https://github.com/vercel/next.js/compare/v15.5.29...v15.5.31) - the backports on the Maintenance LTS line and the extra build fix in 15.5.31
+- [vercel/next.js: v16.5.2...v16.5.3](https://github.com/vercel/next.js/compare/v16.5.2...v16.5.3) - the four commits in the follow-up patch
+- [Fix platform header leak in Server Action redirect chains](https://github.com/vercel/next.js/commit/63c2c6837f16eecbae849b998a33b133ca4e247b) - the redirect-follow loop and its regression test
+- [Cancel response bodies for HEAD requests](https://github.com/vercel/next.js/commit/8d87f245622002a65ddd35e6c1dc09706cd934f4) - the fix and the explicit `HEAD` control case
+- [Keep prefetch requests on the current origin](https://github.com/vercel/next.js/commit/64b92e07cd655cb37005c165d530d5f5f0c00db4) - the URL construction change and the test comment quoted above
+- [Test every value of a repeated query key in Proxy matchers](https://github.com/vercel/next.js/commit/8851c44be404e51d66a6cb036fbda159c02e53f6) - matcher semantics and the duplicate-parameter test
+- [Reject a distDir that overlaps a served static root](https://github.com/vercel/next.js/commit/45c33512b265f6add411b4e59f3bf72d8e4a2a52) - the new check, error text and docs
+- [Bypass TIFF image optimization](https://github.com/vercel/next.js/commit/bd551b3a6c04fdac12b221f09256566dca7c0e8a) - bypass list, loader removal and detection
+- [Limit PNG input dimensions before resizing with Sharp](https://github.com/vercel/next.js/commit/2f4ab66ccdaaa437597fae5127baaa0b681cc477) - the 65,535 pixel limit
+- [Validate PNG chunks before resizing with Sharp](https://github.com/vercel/next.js/commit/0202142e8014ee5df0f850d83c19fc3be1f3a421) - the chunk limit
+- [Sanitize EXIF before passing to Sharp](https://github.com/vercel/next.js/commit/7996828f0dccce6ca0cde3913490831f1b8a2e40) - the EXIF rebuild and its source comment
+- [Default ImageResponse to resvg instead of sharp](https://github.com/vercel/next.js/commit/bd93dd65fa66d55e45ffaee5d0dc939880638716) - the `renderer` option and its documentation
+- [Turbopack: Only use bundled root certs when the Linux system store is empty](https://github.com/vercel/next.js/commit/9329fb0a93c96ea400de55d242592b94fcc2be9f) - the certificate fallback
+- [Upgrade rustls-webpki](https://github.com/vercel/next.js/commit/55fe41b505604b039b1a84f641f036366d02d9cb) - the dependency versions
+- [15.5 backport: prefetch](https://github.com/vercel/next.js/commit/4a7c6c329e7a5c5c38811d531525c702edfe414b) and [15.5 backport: matchers](https://github.com/vercel/next.js/commit/d096649521336124120a1c182ba8fd1a9f57192f) - how the 15.5 fixes differ
+- [proxy.js file convention, v16.5.3](https://github.com/vercel/next.js/blob/v16.5.3/docs/01-app/03-api-reference/03-file-conventions/proxy.mdx) - matcher `has` and `missing`, and the advice not to rely on Proxy alone
+- [Proxy, getting started, v16.5.3](https://github.com/vercel/next.js/blob/v16.5.3/docs/01-app/01-getting-started/16-proxy.mdx) - the sentence on authorization
+- [next package metadata](https://registry.npmjs.org/next) - npm registry: publish times, dist-tags and `engines`
+- [Node.js release schedule](https://github.com/nodejs/Release/blob/main/schedule.json) - end-of-life dates for Node.js 20, 22 and 24
+- [GitHub Advisory Database](https://github.com/github/advisory-database) - searched at the December 21, 2026 commit; publish dates of the July and November Next.js advisories
+- [GitLab Advisory Database, npm/next](https://gitlab.com/gitlab-org/advisories-community/-/tree/main/npm/next) - checked for December entries
+
+### Further Reading
+
+- [Data Security guide, v16.5.3](https://github.com/vercel/next.js/blob/v16.5.3/docs/01-app/02-guides/data-security.mdx) - the data access layer pattern and authorization inside Server Actions
+- [distDir, v16.5.3](https://github.com/vercel/next.js/blob/v16.5.3/docs/01-app/03-api-reference/05-config/01-next-config-js/distDir.mdx) - what a valid build directory looks like after this release
+- [ImageResponse, v16.5.3](https://github.com/vercel/next.js/blob/v16.5.3/docs/01-app/03-api-reference/04-functions/image-response.mdx) - the `renderer` option in context
+
+---
+
+~Seb 👊
