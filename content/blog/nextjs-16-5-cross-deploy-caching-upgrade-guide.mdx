@@ -1,0 +1,396 @@
+---
+title: 'Next.js 16.5: Your Deploys No Longer Clear the Cache'
+date: '2026-12-26'
+category: 'Development'
+tags: ['nextjs', 'turbopack', 'caching', 'cache-components', 'upgrade']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Next.js 16.5 changed four defaults and removed a config flag. The big one: use cache entries in a durable handler now survive deploys. Here is what to check.'
+---
+
+Most summaries of what's new in Next.js 16.5 say the same two things: Turbopack builds are faster, and there are no breaking changes. The second one is true in the narrow sense. No API was removed that you are likely to call. But four defaults changed and one config flag is gone, and one of those changes alters what a deploy does to your cache.
+
+Before 16.5, every deploy started from zero for `use cache`, because by default the build ID was part of every cache key. On 16.5 with Turbopack, it is not. If your entries live in a durable cache handler, they are still there after you ship, and the new build reads them.
+
+If you only came for the command, this is the version to install:
+
+```bash
+npm install next@16.5.3
+```
+
+I wanted to know exactly what changed, so I compared the `v16.4.6` and `v16.5.0` tags of `vercel/next.js`: the config defaults, the cache key code, its tests and the docs. Then I unpacked the published npm tarballs and built a small test app on 16.5.3 to watch the cache keys across builds. This article is the result: what flipped, how the new key works, when reuse silently turns off, and a checklist for the upgrade.
+
+One limit on what I can claim. The release post on nextjs.org was not reachable from where I work, so I have not read it. That is why you will find no build-speed multipliers here. I only print what I could verify in the repository, the registry or my own test app.
+
+## Which Next.js 16.5 version to install
+
+Install 16.5.3, not 16.5.0. The npm registry shows four releases on the 16.5 line so far:
+
+| Version | Published (UTC) | Why it matters |
+| --- | --- | --- |
+| 16.5.0 | December 2 | The new minor. Its bundled docs are wrong about caching, see below |
+| 16.5.1 | December 7 | Docs corrected, Go route fixes |
+| 16.5.2 | December 15 | The December security release |
+| 16.5.3 | December 17 | Current `latest` tag |
+
+There are two reasons to skip the early patches. The security fixes landed in 16.5.2, and the last 16.4 release is 16.4.6 from November 9, so the 16.4 line did not get them. I went through those fixes in [the 16.5.2 security release write-up](/blog/nextjs-december-2026-security-release-16-5-2-upgrade-guide). And the documentation that ships inside the package was only corrected in 16.5.1.
+
+`next@16.5.3` still declares `node >=20.9.0` and accepts React 18.2 or 19. Node.js 20 reached end-of-life on April 30, 2026 according to the Node.js release schedule, so treat that minimum as what Next.js tolerates, not as a supported runtime.
+
+## What changed by default in Next.js 16.5
+
+This is the part the feature lists skip. None of them requires a code change. They take effect when you bump the version.
+
+| Setting | 16.4.6 | 16.5 | Effect |
+| --- | --- | --- | --- |
+| `experimental.durableUseCacheEntries` | opt-in, off | on | `use cache` keys no longer contain the build ID on Turbopack production builds |
+| `experimental.turbopackMinifyBeforeChunking` | did not exist | on | Each module is minified on its own, chunk size thresholds are re-based |
+| `experimental.turbopackGc` | off | on | Turbopack removes unreachable work from memory and the persistent cache |
+| `agentRules` sync | only when a coding agent was detected | every `next dev` start | `AGENTS.md` gets its managed block created or updated |
+| `experimental.lockDistDir` | opt-out existed | removed | The key is now reported as invalid |
+
+The first row is the one that can change production behavior, so most of this article is about it.
+
+## Next.js cross-deployment caching: how the cache key changed
+
+A `use cache` entry is stored under a key. I covered [how arguments and closures end up in that key](/blog/nextjs-use-cache-directive-footguns-guide) in an earlier article. Up to 16.4 the key had three parts by default: the function ID, the serialized arguments and the build ID, or the `deploymentId` if you set one. A comment in the source explains why: the function ID was not unique per implementation, so the build ID was added "as a seed to ensure they're not reused".
+
+In 16.5, Turbopack computes a hash of the cached function's code and attaches it to the build output. The runtime then builds the key from different parts:
+
+1. the function ID
+2. the serialized arguments
+3. a hash of the cached function's module and the modules it imports, plus the Next.js version
+4. a hash of the values of the environment variables that code reads
+
+No build ID, no deployment ID. This is what my test handler logged for the same function on two consecutive builds with different build IDs (hashes shortened):
+
+```text
+get ["80627e1d07…",[],["727f0489715f2bfd5571b1e7b1a9c010","16.5.3"]]ffa6c60c…
+```
+
+The key was identical both times. The second build served the timestamp that the first build had cached, and the handler's `set()` was never called.
+
+With `experimental.durableUseCacheEntries: false` the old shape comes back, and every build recomputes:
+
+```text
+get ["80627e1d07…",[],["9p8J90a2ydrnnwwLO11lg"]]
+```
+
+### It is not only `use cache: remote`
+
+The feature is usually described as cross-deployment caching for `use cache: remote`. The key code does not look at the cache kind. The current docs say so directly: "The cache key is built the same way for every `use cache` function".
+
+What decides whether entries survive is the handler behind them:
+
+- **Default in-memory handler:** entries die with the process. Nothing changes for you.
+- **A durable `remote` handler** from your platform or your own config: entries survive deploys.
+- **A custom `default` handler backed by Redis or similar:** plain `use cache` entries survive deploys too. If you self-host with a shared store, this is you.
+
+Prerendered pages are rebuilt on every deploy, but the build reads the same handler. I added a fully static page that calls a `use cache: remote` function returning a timestamp. The HTML produced by the second build contained the timestamp cached during the first build. So a carried-over entry can end up in freshly prerendered output. Which parts of a route get prerendered at all is the subject of [my Partial Prerendering guide](/blog/partial-prerendering-nextjs-production-guide).
+
+### The docs inside 16.5.0 said the opposite
+
+Next.js ships its documentation inside the package, under `node_modules/next/dist/docs/`. I unpacked the tarballs to compare. In `next@16.5.0`, the `use cache: remote` page has this row in its comparison table (column padding removed):
+
+```text
+| **Persists across deploys** | No | No | N/A |
+```
+
+It is followed by the sentence "Remote cache entries do not persist across deploys." The same tarball contains `durableUseCacheEntries: true` in its config defaults. The code and the docs in one package disagreed.
+
+From 16.5.1 the row reads "With a durable cache handler" and the section explains the new key. This matters more than a normal docs lag, because `next dev` points coding agents at those bundled docs through `AGENTS.md`, the setup I described in [Next.js Is Now Agent-First](/blog/nextjs-agent-first-agents-md-skills-guide). An agent working on 16.5.0 that looked up cache behavior read the wrong answer from the official source. That is one more reason to go straight to 16.5.3.
+
+## What invalidates an entry now, and what does not
+
+I ran each of these as a separate build of the test app, keeping the handler's storage between builds. The last row comes from the key code, I did not test it.
+
+| Change between two deploys | Entry reused? |
+| --- | --- |
+| Nothing | Yes |
+| An unrelated route added elsewhere in the app | Yes |
+| `NEXT_DEPLOYMENT_ID` set to a new value | Yes |
+| Code edit in the cached function or a module it imports | No |
+| Comment-only edit in a module it imports | No |
+| Value of an environment variable the code reads | No |
+| Variable only checked for truthiness, `1` changed to `yes` | Yes |
+| That variable changed from set to empty | No |
+| Next.js version | No, the version is part of the key |
+
+Three things in that table are worth a second look.
+
+**Switching an env value back brings the old entry back.** I changed `API_REGION` from `eu` to `us` and got a new entry. When I changed it back to `eu`, the handler served the `eu` entry from two builds earlier. That is correct behavior. It is also the kind of thing that confuses a debugging session.
+
+**Truthiness checks are tracked as truthiness.** If cached code only does `process.env.FEATURE_FLAG ? a : b`, the key records set-and-truthy, set-and-falsy or unset, not the value. This is tested in the Next.js repository with the comment "truthy -> different truthy DOESN'T revalidate".
+
+**The key does not see your backend.** It covers code, arguments, the Next.js version and environment variables. It does not cover the data. If a release changes what an upstream API returns, or you run a database migration alongside the deploy, cached values from before the deploy are still served until they expire or you invalidate them.
+
+The repository's test file also has two skipped cases with TODO notes: a changed `use cache` or `use server` function that is passed as an argument does not change the key yet.
+
+## When reuse silently turns off
+
+Durable keys are only safe if Next.js knows every environment variable the cached code can read. When it cannot know, it falls back to the build ID for that function. The commit that added this fallback gives the reason: "A cache entry could then be reused by a deployment with different env values and return wrong data."
+
+The fallback applies in these cases:
+
+- **Dynamic `process.env` access** in the cached function's module or anything it imports
+- **webpack builds**, where the key always includes the build ID
+- **Development**, where the option is forced off
+
+The docs give this example of the first case:
+
+```ts
+// Reusable across deploys, the variable name is known at build time
+const apiUrl = process.env.API_URL
+
+// Not reusable across deploys, any variable could be read
+const region = process.env[regionKey]
+const settings = loadSettings(process.env)
+```
+
+In my test, passing `process.env` to a helper function turned reuse off for the function that imported it. Reading `process.env[key]` with `key` being a string constant in the same module did not, because Turbopack resolved the constant. So the rule is about what the compiler can prove. One consequence: a single config module that hands `process.env` to a validation library can switch off reuse for every cached function that imports it.
+
+You can see what the build decided. The server reference manifest lists each cached function with its code hash and the variables it reads:
+
+```bash
+node -e '
+const manifest = require("./.next/server/server-reference-manifest.json")
+for (const entry of Object.values(manifest.node)) {
+  if (!entry.exportedName?.startsWith("$$RSC_SERVER_CACHE")) continue
+  const durable = entry.durability ? "durable  " : "per-build"
+  console.log(durable, entry.filename)
+}'
+```
+
+On my test app this printed:
+
+```text
+durable   app/page.tsx
+durable   lib/prices.ts
+```
+
+A function shown as `per-build` is recomputed after every deploy. The `durability` object in the same file has `runtimeEnvVarsRead` and `runtimeEnvVarsExistence` lists. Mine also contained a few of Next.js's own variables. The lists are collected per module graph, not per function: a cached function in `app/page.tsx` listed a variable that is only read in a module the page imports.
+
+The manifest is an internal file and its format can change. Use it to debug, do not build tooling on it.
+
+## What to check before you upgrade to Next.js 16.5
+
+### Find everything that relied on "a deploy clears the cache"
+
+If the directives are new to you, [the Cache Components model](/blog/react-cache-components-nextjs-16-caching-guide) is the background for this section. Typical cases are a long `cacheLife` on data that only changes with a release, a price list or feature matrix that is "updated by deploying", and a cached function whose result depends on a file or a database schema that ships with the release. On 16.5 these keep serving the old value until the entry expires or is invalidated.
+
+The fix is to invalidate explicitly. Tag the data:
+
+```ts
+import { cacheLife, cacheTag } from 'next/cache'
+
+export async function getPrice(productId: string, currency: string) {
+  'use cache: remote'
+  cacheTag(`product-price-${productId}`)
+  cacheLife({ expire: 3600 })
+
+  const res = await fetch(
+    `${process.env.PRICING_API_URL}/prices/${productId}?currency=${currency}`
+  )
+  // Return expected failures as values, see the note on thrown errors below
+  if (!res.ok) return { ok: false as const, status: res.status }
+  return { ok: true as const, price: (await res.json()) as { amount: number } }
+}
+```
+
+Then call an endpoint from your release pipeline after the new version is live:
+
+```ts
+// app/api/revalidate/route.ts
+import { revalidateTag } from 'next/cache'
+
+export async function POST(request: Request) {
+  if (request.headers.get('authorization') !== `Bearer ${process.env.REVALIDATE_TOKEN}`) {
+    return new Response('Unauthorized', { status: 401 })
+  }
+
+  const { tags } = (await request.json()) as { tags: string[] }
+  for (const tag of tags) {
+    // expire: 0 drops the entry now instead of serving it stale once more
+    revalidateTag(tag, { expire: 0 })
+  }
+  return Response.json({ revalidated: tags })
+}
+```
+
+I tested the same `revalidateTag` call without the auth check against a carried-over entry. The next request recomputed, and the following build reused the new value. With the check in place, the endpoint returned 401 without the token.
+
+### Or turn it off while you audit
+
+If you cannot review every cached function before the upgrade, keep the old behavior and flip it later:
+
+```ts
+// next.config.ts
+import type { NextConfig } from 'next'
+
+const nextConfig: NextConfig = {
+  cacheComponents: true,
+  experimental: {
+    // 16.4 behavior: the build ID is part of every use cache key
+    durableUseCacheEntries: false,
+  },
+}
+
+export default nextConfig
+```
+
+### Do not use `deploymentId` as a cache buster
+
+Before 16.5, setting a new `deploymentId` or `NEXT_DEPLOYMENT_ID` changed every `use cache` key. The docs now limit this to keys that include a build ID, and the key of a durable function does not. In my test, a new `NEXT_DEPLOYMENT_ID` reused the old entry.
+
+### Check what your cache store does with keys
+
+Next.js hands the key to the handler, and the handler decides where the entry goes. An adapter can add its own namespace.
+
+In the OpenNext Cloudflare adapter at version 1.21.2, the function that builds storage keys for the KV and R2 caches returns `prefix/buildId/hash.cacheType`. With a build ID in the storage key, entries should not carry over on that setup, whatever key Next.js computes. I read that in the adapter source and did not deploy it, so check your own adapter and version.
+
+## Faster Turbopack builds in Next.js 16.5: what I could verify
+
+The build-speed claim rests on a change I can describe but not benchmark for you: **per-module minification is now the default**.
+
+Until 16.4, Turbopack minified finished chunks. The pull request that introduced the new mode explains the problem: a large chunk becomes one long task that leaves other cores idle. With `turbopackMinifyBeforeChunking`, each module is minified in its own cached task, so the work spreads across cores and a rebuild only re-minifies changed modules. The config comment names the cost: "slightly worse compression".
+
+Because sizes are now measured on minified code, the default chunking thresholds were re-based:
+
+| `experimental.turbopackChunking` option | 16.4.6 default | 16.5 default |
+| --- | --- | --- |
+| `minChunkSize` | 50,000 | 20,000 |
+| `maxMergeChunkSize` | 200,000 | 80,000 |
+| `requestCost` | 200,000 | 80,000 |
+| `minComponentChunkSize` | 20,000 | 8,000 |
+| `maxChunkSize` | did not exist | 400,000 |
+| `maxServerChunkSize` | did not exist | 4,000,000 |
+
+Two consequences for an upgrade:
+
+**If you set `turbopackChunking` values yourself, review them.** The docs state that explicit values are used as-is. A `minChunkSize: 50000` tuned on 16.4 meant 50 KB of unminified code. On 16.5 it means 50 KB of minified code. The docs use a factor of 2.5 between the two measures, so the same number now asks for considerably larger chunks.
+
+**Measure your own build, both time and size.** The author's stated goal was "equal-or-faster builds, with almost no change to byte size", with a possible small size regression. Build once with the default and once with the option off, on the same machine with a cold `.next` directory, and compare:
+
+```ts
+// next.config.ts, for the comparison build only
+import type { NextConfig } from 'next'
+
+const nextConfig: NextConfig = {
+  experimental: {
+    turbopackMinifyBeforeChunking: false,
+  },
+}
+
+export default nextConfig
+```
+
+```bash
+rm -rf .next && time npx next build
+npx next analyze   # interactive bundle view, Turbopack only
+```
+
+Turbopack's garbage collection for its in-memory and persistent caches is also on by default now. It was added as an opt-in in 16.4. If you see odd cache behavior in CI after the upgrade, `experimental.turbopackGc: false` is the switch to try first. The Turbopack build cache on disk is not new. It has been on by default since 16.3, which I covered in [the Next.js 16.3 write-up](/blog/nextjs-16-3-instant-navigations-memory-guide).
+
+## Smaller changes that can still bite
+
+**`experimental.lockDistDir` is gone.** The option let you disable the lockfile that stops two Next.js processes from writing to the same build directory. The removal commit is candid about why. Its author searched GitHub for projects using the opt-out and found few. Apart from one network file system problem that has since been fixed, the uses looked like coding agents disabling the lock to run two servers on one codebase.
+
+With the key left in my test config, the build continued and printed `Unrecognized key(s) in object: 'lockDistDir' at "experimental"`. Remove the key. The lock is per build directory, so if you really need two processes, they need separate `distDir` values.
+
+**`next dev` now writes `AGENTS.md` on every start.** Until 16.4 the managed block was created when a coding agent was detected. From 16.5.0 it is synchronized on every startup. If the file shows up in your diffs unexpectedly, that is why. `agentRules: false` in `next.config` stops it and removes the block on the next run.
+
+**`next typegen` and `next build` delete stale dev types.** When no dev server is running, they remove `.next/dev/types`, so moved or deleted routes no longer fail type checking. This fixes a real annoyance. It only matters if you had a script working around it.
+
+**Errors thrown inside cached functions lose their class.** This is now documented. An error thrown in a `use cache` function crosses a serialization boundary, so `error instanceof CustomError` fails in the caller. In production the message is replaced by a generic one with a `digest`. Return expected failures as values, as the `getPrice` example above does.
+
+**`--webpack` and `--custom-webpack` are different things.** `--webpack` uses the webpack bundled with Next.js. The new `--custom-webpack` flag uses the one installed in your project, which the docs describe as "at your own risk". Either way, webpack builds keep the per-build cache keys.
+
+## Not on Vercel? Check your adapter first
+
+A minor release can be quiet for app code and still break the layer that runs it. The OpenNext changelogs show what 16.5 looked like from that side. `@opennextjs/cloudflare` 1.20.20 was published on December 4, two days after 16.5.0, with four fixes that name Next.js 16.5:
+
+- every request of an app without edge middleware failed with a 500, because a manifest `require` had moved inside the Next.js server
+- modules loaded through dynamic `import()` failed with Turbopack, because of a name clash with a new runtime function
+- apps loading WebAssembly failed at runtime, because a patch no longer matched the emitted code
+- ISR revalidation regenerated every `fetch` and `unstable_cache` entry, because a check had moved
+
+`@opennextjs/aws` 4.2.2, published the same day, lists one more: its image optimization function had to be updated for new internal signatures in 16.5.
+
+Both adapters now require `next >=16.5.2` on the 16 line. If you deploy through an adapter, upgrade it in the same pull request and read its changelog before you read anything about Next.js itself.
+
+## What is still experimental in Next.js 16.5
+
+Some of the most visible additions are behind flags, and I would not plan around them yet.
+
+- **Go Route Handlers** (`route.go`) need `experimental.goRoutes`, Turbopack and Go 1.24 or newer on the build machine. They always run dynamically. The docs warn that `next dev` and `next build` can update a committed `go.mod` during CI builds.
+- **`experimental.imgOptSafeMode`** swaps `sharp` for a Rust-based optimizer. It only outputs WebP, PNG, JPEG and GIF, so AVIF in `images.formats` is ignored with a warning.
+- **`next start --experimental-new-server`** exists as a flag and requires a separate binary. I only read its one-line description.
+- **`durableUseCacheEntries` itself** still sits under `experimental`, even though it is on by default.
+
+## Next.js 16.5 upgrade checklist
+
+### Before the upgrade
+
+- Search for `use cache` functions with a long `cacheLife` and no `cacheTag`
+- List data that today only refreshes because you deploy
+- Search config and shared modules for `process.env[` and for `process.env` passed as a value
+- Check explicit `experimental.turbopackChunking` values
+- Remove `experimental.lockDistDir`
+- If you use an adapter, find the version that supports 16.5.2 or later
+
+### During the upgrade
+
+- Install `next@16.5.3` and the matching adapter version
+- Decide: keep `durableUseCacheEntries` on, or set it to `false` for the first release
+- Build with a cold `.next` and compare build time and bundle size with your last 16.4 build
+
+### After the upgrade
+
+- Inspect `.next/server/server-reference-manifest.json` for functions without `durability`
+- Deploy twice without changes and confirm in your cache store that the second deploy reads existing keys
+- Call your revalidation endpoint and confirm the entry is recomputed
+- Commit or ignore the `AGENTS.md` change
+
+## Conclusion
+
+Next.js 16.5 is an easy upgrade to install and a slightly harder one to reason about. The build changes are defaults you can measure and revert. The cache change is different: it is correct and useful, and it removes a side effect that many apps depended on without writing it down.
+
+So do one thing before you bump the version. Search your codebase for cached data that is only fresh because you deploy often, and give each of those a tag and an invalidation call. After that, cross-deployment caching works for you. Without it, the first sign will be a value that should have changed with the release and did not.
+
+## References
+
+### Sources
+
+- [next package metadata](https://registry.npmjs.org/next) - npm registry: publish times, dist-tags, `engines` and peer dependencies
+- [next 16.5.0 tarball](https://registry.npmjs.org/next/-/next-16.5.0.tgz) and [next 16.5.1 tarball](https://registry.npmjs.org/next/-/next-16.5.1.tgz) - the bundled docs before and after the correction
+- [config-shared.ts, v16.5.0](https://github.com/vercel/next.js/blob/v16.5.0/packages/next/src/server/config-shared.ts) - the config defaults and option comments quoted above
+- [use-cache-wrapper.ts, v16.5.0](https://github.com/vercel/next.js/blob/v16.5.0/packages/next/src/server/use-cache/use-cache-wrapper.ts) - how the cache key is assembled
+- [Enable durableUseCacheEntries by default](https://github.com/vercel/next.js/commit/efcd01525e859bc3740d755b2238e71c8d20de8f) - the default flip
+- [Deopt durable use cache entries on dynamic process.env access](https://github.com/vercel/next.js/commit/aaf19d2573af581df2b69639fd72dee30d24717c) - the fallback and its reasoning
+- [use-cache-cross-deployment test, v16.5.0](https://github.com/vercel/next.js/blob/v16.5.0/test/production/app-dir/use-cache-cross-deployment/use-cache-cross-deployment.test.ts) - the tested behavior, including the truthiness case and the skipped cases
+- [use cache: remote, v16.5.3](https://github.com/vercel/next.js/blob/v16.5.3/docs/01-app/03-api-reference/01-directives/use-cache-remote.mdx) - "Persistence across deploys" and the env example
+- [use cache, v16.5.3](https://github.com/vercel/next.js/blob/v16.5.3/docs/01-app/03-api-reference/01-directives/use-cache.mdx) - cache key composition and thrown errors
+- [deploymentId, v16.5.3](https://github.com/vercel/next.js/blob/v16.5.3/docs/01-app/03-api-reference/05-config/01-next-config-js/deploymentId.mdx) - when the deployment ID is part of the key
+- [turbopack: experimental minify-before-chunking feature](https://github.com/vercel/next.js/commit/dcbb561aaea7b12b1bb96e247749e3ac45dfc902) - how per-module minification works and what the author expected
+- [Enable turbopackMinifyBeforeChunking by default, 16.5 backport](https://github.com/vercel/next.js/commit/709df16885be3374e574c07469240761d238cc05) - the default flip
+- [turbopackChunking, v16.5.3](https://github.com/vercel/next.js/blob/v16.5.3/docs/01-app/03-api-reference/05-config/01-next-config-js/turbopackChunking.mdx) - the new thresholds
+- [turbopackGc, v16.5.3](https://github.com/vercel/next.js/blob/v16.5.3/docs/01-app/03-api-reference/05-config/01-next-config-js/turbopackGc.mdx) - default and version history
+- [Remove the experimental.lockDistDir opt-out option](https://github.com/vercel/next.js/commit/a47959503adac8080a8b9a35f79617740d97925f) - the removal and the maintainers' reasoning
+- [agentRules, v16.5.3](https://github.com/vercel/next.js/blob/v16.5.3/docs/01-app/03-api-reference/05-config/01-next-config-js/agentRules.mdx) - the `AGENTS.md` synchronization change
+- [next CLI, v16.5.3](https://github.com/vercel/next.js/blob/v16.5.3/docs/01-app/03-api-reference/06-cli/next.mdx) - `--custom-webpack`, `next typegen`, `next analyze`
+- [route.go, v16.5.3](https://github.com/vercel/next.js/blob/v16.5.3/docs/01-app/03-api-reference/03-file-conventions/route-go.mdx) - requirements of Go Route Handlers
+- [@opennextjs/cloudflare changelog](https://github.com/opennextjs/opennextjs-cloudflare/blob/main/packages/cloudflare/CHANGELOG.md) - the Next.js 16.5 fixes in 1.20.20 and the version floor in 1.21.1
+- [@opennextjs/aws changelog](https://github.com/opennextjs/opennextjs-aws/blob/main/packages/open-next/CHANGELOG.md) - the 16.5 fixes in 4.2.2
+- [@opennextjs/cloudflare cache key helper](https://github.com/opennextjs/opennextjs-cloudflare/blob/main/packages/cloudflare/src/api/overrides/internal.ts) - the storage key format
+- [Node.js release schedule](https://github.com/nodejs/Release/blob/main/schedule.json) and [Node.js releases](https://nodejs.org/en/about/previous-releases) - end-of-life date and status of Node.js 20
+
+### Further Reading
+
+- [cacheHandlers, v16.5.3](https://github.com/vercel/next.js/blob/v16.5.3/docs/01-app/03-api-reference/05-config/01-next-config-js/cacheHandlers.mdx) - the handler interface if you run your own store
+- [revalidateTag, v16.5.3](https://github.com/vercel/next.js/blob/v16.5.3/docs/01-app/03-api-reference/04-functions/revalidateTag.mdx) - the `'max'` profile versus `{ expire: 0 }`
+- [Custom webpack guide, v16.5.3](https://github.com/vercel/next.js/blob/v16.5.3/docs/01-app/02-guides/custom-webpack.mdx) - what `--custom-webpack` does and what it does not promise
+
+---
+
+~Seb 👊
