@@ -1,0 +1,172 @@
+---
+title: 'Amazon Bedrock vs the Anthropic API: Price, Data, Quotas and Features'
+date: '2026-12-28'
+category: 'AI'
+tags: ['AWS', 'Amazon Bedrock', 'Claude', 'LLM']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Claude costs the same on Amazon Bedrock and in the Anthropic API, so price rarely decides. What does: data residency, retention, quotas and missing features.'
+---
+
+Claude models cost the same per token on Amazon Bedrock as in the Anthropic API when you use global routing. Choose Bedrock if you need AWS as the only data processor, inference inside the EU, or AWS permissions and billing. Choose the Anthropic API if you need new features on day one or server-side tools.
+
+There is now a third option with a similar name, Claude Platform on AWS. It bills through AWS and is run by Anthropic.
+
+This is part 1 of a two-part series. [Part 2](/blog/bedrock-iam-permissions-privatelink) covers permissions, the private network and logs on Bedrock.
+
+I use Claude as the example because its price list and documentation are public on both sides. I did not call any model or create any AWS resource for this post. The facts come from the AWS and Anthropic documentation, read on 28 December 2026, and the arithmetic is mine.
+
+## The short version
+
+| | Amazon Bedrock | Claude Platform on AWS | Anthropic API |
+|---|---|---|---|
+| Who runs it | AWS | Anthropic | Anthropic |
+| Data processors | AWS | Anthropic and AWS | Anthropic |
+| Price per token | list price, or 10% more inside a geography | list price | list price |
+| Inference only in the EU | yes, for models with an `eu.` profile | no such setting | no such setting |
+| New features | when AWS adds them | same day | same day |
+| AWS compliance programs | yes | no | no |
+
+The first two rows come from the [AWS comparison page](https://docs.aws.amazon.com/claude-platform/latest/userguide/cpa-vs-bedrock.html).
+
+## The price is the same, with one exception
+
+These are prices for a million tokens, from the public [Bedrock price list for Frankfurt](https://aws.amazon.com/bedrock/pricing/) and the [Anthropic price page](https://platform.claude.com/docs/en/about-claude/pricing):
+
+| Model | Anthropic API | Bedrock, global | Bedrock, EU only |
+|---|---|---|---|
+| Claude Opus 5.6 | $4 in, $20 out | $4 in, $20 out | not offered |
+| Claude Opus 5.5 | $4 in, $20 out | $4 in, $20 out | $4.40 in, $22 out |
+| Claude Sonnet 5.6 | $2 in, $10 out | $2 in, $10 out | not offered |
+| Claude Sonnet 5.5 | $2 in, $10 out | $2 in, $10 out | $2.20 in, $11 out |
+| Claude Haiku 5.5, up to 100,000 tokens | $0.10 in, $0.50 out | $0.10 in, $0.50 out | $0.11 in, $0.55 out |
+
+Keeping data in the EU costs 10% more. Anthropic has the same surcharge for its own regional option, which today exists only [for the US](https://platform.claude.com/docs/en/manage-claude/data-residency).
+
+Cached input costs the same too: $0.10 per million tokens on Sonnet 5.6 in both places.
+
+So a price comparison is not a reason to move. A discount might be. If your company has committed to spend with AWS, ask whether this usage counts, because that depends on your contract.
+
+## Data residency: check the model, not the platform
+
+"We use Bedrock in Frankfurt" does not mean that the model runs in Frankfurt. What decides is the ID you call:
+
+- `eu.anthropic.claude-haiku-5-5` stays in EU Regions. From Frankfurt it can go to Stockholm, Milan, Spain, Ireland or Paris.
+- `global.anthropic.claude-haiku-5-5` can go to any supported commercial Region.
+- An ID without a prefix would mean one Region. In Frankfurt, none of the current Claude models offers it.
+
+The newest models do not have the EU option yet. According to their model cards, [Claude Opus 5.6](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-opus-5-6.html) and [Claude Sonnet 5.6](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-5-6.html) are available from Frankfurt only through the global profile. Opus 5.5, Sonnet 5.5 and Haiku 5.5 have an `eu.` profile.
+
+That makes a common upgrade risky. Someone changes the model name, finds that `eu.` returns an error, and switches the prefix to `global.` to make it work. The code runs, and your data processing agreement is now wrong. Part 2 shows a policy that blocks this.
+
+On the Anthropic API, the `inference_geo` setting accepts only `global` and `us`. If a contract says "EU only", the direct API does not meet it today.
+
+## Data retention: two platforms, the same rule for strong models
+
+Bedrock does not share prompts and answers with the model provider [in any mode](https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html). You choose how much AWS may keep:
+
+| Mode | What it allows |
+|---|---|
+| `none` | Nothing is stored |
+| `default` | The model's own rule applies |
+| `aws_review` | AWS may store content and review what its systems flag |
+
+Some models need the last mode. For Claude Opus 5.6 and the Fable 5 family, Bedrock keeps [all traffic for up to 30 days](https://docs.aws.amazon.com/bedrock/latest/userguide/abuse-detection.html), unless your account is approved for zero retention. With `none` or `default`, a call to such a model fails with a `ValidationException`.
+
+The direct API has [the same 30 days](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention) for these models. The difference is who holds the data: Anthropic in one case, AWS in the other.
+
+For other models, Anthropic says that conversation content is not retained by default, apart from features that must store something.
+
+Two details to plan for:
+
+- The Bedrock setting applies to one Region. A Region you did not configure falls back to the model's default.
+- The two Bedrock endpoints, `bedrock-runtime` and `bedrock-mantle`, keep separate account settings.
+
+## Quotas: `max_tokens` costs you capacity
+
+This is the part that surprises teams who move from the direct API.
+
+Bedrock limits tokens per minute. When a request starts, it [takes the input plus the whole `max_tokens`](https://docs.aws.amazon.com/bedrock/latest/userguide/quotas-token-burndown.html) from that limit. When it ends, AWS corrects the number to what was really used.
+
+There is a second rule. On current Claude models, one output token counts as ten. AWS calls it the burndown rate, and each model card states it. Your bill does not change, only the limit is used faster.
+
+Here is a request with 3,000 input tokens and a 500-token answer, on an example quota of a million tokens per minute:
+
+| `max_tokens` | Taken at the start | Taken at the end | Can start together |
+|---|---|---|---|
+| 32,000 | 35,000 | 8,000 | 28 |
+| 8,000 | 11,000 | 8,000 | 90 |
+| 1,000 | 4,000 | 8,000 | 250 |
+
+You pay for 3,500 tokens in all three rows. The first setting still refuses the 29th request that starts at the same moment.
+
+Three things follow:
+
+1. Set `max_tokens` near the real length of your answers. Values copied from an example are expensive here.
+2. Plan the limit with output multiplied by ten. This request uses 8,000 tokens, so the quota allows 125 a minute.
+3. Use the prompt cache. Tokens read from the cache are not counted. With 2,500 of the 3,000 input tokens cached, the same quota allows 181 requests a minute.
+
+Check your own quota in Service Quotas before you plan anything. New accounts can have low ones.
+
+A refusal is an ordinary 429 error, so [retry with backoff](/blog/exponential-backoff-jitter-tested) or [switch to another model](/blog/llm-routing-cost-vs-accuracy).
+
+## Features that are missing on Bedrock
+
+The [Anthropic documentation](https://platform.claude.com/docs/en/build-with-claude/claude-on-amazon-bedrock-legacy) lists what the `bedrock-runtime` endpoint does not support. The items that change an architecture most often:
+
+- Server-side tools: web search, web fetch and code execution.
+- Agent Skills, the MCP connector and programmatic tool calling.
+- The Files API and images or documents given as a URL.
+- The Message Batches endpoint. Bedrock has its own batch jobs, with input and output files in S3.
+- Automatic prompt caching. You mark the parts to cache yourself.
+
+Normal messages, streaming, your own tools and explicit caching do work. If your app only sends messages and calls its own functions, you may not notice a difference.
+
+Before a move, list the request fields your code uses and check each one. A missing feature is easier to find in a list than in a failed migration.
+
+## Claude Platform on AWS: when is it a good fit?
+
+It uses the Anthropic API with AWS sign-in and AWS billing, and has the same features on the same day.
+
+AWS states that this is [a third-party offering](https://docs.aws.amazon.com/claude-platform/latest/userguide/cpa-vs-bedrock.html), not covered by AWS compliance programs such as SOC, ISO or HIPAA. Anthropic and AWS are both data processors.
+
+So it solves a purchasing problem, not a data problem. It fits a team that wants one invoice and new features. It does not fit one that was told "only AWS may touch this data".
+
+## How to choose
+
+1. Must inference stay in the EU? Use Bedrock with an `eu.` profile, and accept models that have one.
+2. Must AWS be the only processor, or do you need its compliance reports? Use Bedrock.
+3. Do you need server-side tools, Agent Skills or new features at once? Use the Anthropic API, or Claude Platform on AWS if you want the AWS bill.
+4. None of these? Use the platform where your team already manages access and money.
+
+Price is not on this list, because it is equal. [Which model you choose](/blog/choose-llm-own-test) changes the bill much more than where you call it.
+
+## Keep the choice cheap to change
+
+The Messages format works on both sides, and Anthropic's SDKs have a Bedrock client. The model ID, the sign-in and the error types differ.
+
+Put them behind one small module, and keep three things out of the rest of your code: model IDs, the endpoint, and features that exist only on one side. Then a move is a configuration change and a test run on your own examples.
+
+Do not build a general gateway for providers you do not use. One interface with one implementation is enough until a second one is really needed.
+
+## References
+
+### Sources
+
+- [Claude Platform on AWS vs Amazon Bedrock](https://docs.aws.amazon.com/claude-platform/latest/userguide/cpa-vs-bedrock.html) - who runs each one
+- [How tokens are counted in Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/quotas-token-burndown.html) - `max_tokens` and the burndown rate
+- [Data retention in Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html) - the modes and their order
+- [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) - list prices and the regional surcharge
+- [Anthropic data residency](https://platform.claude.com/docs/en/manage-claude/data-residency) - values of `inference_geo`
+- [Claude on Amazon Bedrock](https://platform.claude.com/docs/en/build-with-claude/claude-on-amazon-bedrock-legacy) - features that are not supported
+- [Lab for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/bedrock) - the quota arithmetic
+
+### Further Reading
+
+- [What personal data reaches an LLM](/blog/what-personal-data-reaches-llm)
+- [Lambda vs Fargate for AI apps](/blog/aws-lambda-vs-fargate-ai)
+
+---
+
+~Seb 👊

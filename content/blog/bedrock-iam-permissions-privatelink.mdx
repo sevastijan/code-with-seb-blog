@@ -1,0 +1,270 @@
+---
+title: 'Bedrock IAM and PrivateLink: Fix AccessDenied, Stay in the EU'
+date: '2026-12-28'
+category: 'AI'
+tags: ['AWS', 'Amazon Bedrock', 'Security', 'IAM']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Why Bedrock returns AccessDenied with a correct-looking policy, which four ARNs you need, how to block calls outside the EU and how to add a private endpoint.'
+---
+
+Most `AccessDeniedException` errors on Amazon Bedrock with inference profiles have one cause: a single model call is authorized several times, and the policy covers only the first check. For a global profile you need four resources: the profile, the model in your Region, the model without a Region, and the project.
+
+The usual fix found online is `bedrock:*` on every resource. It works, and it also lets your app call the most expensive model and send data to any Region.
+
+This is part 2 of a two-part series. [Part 1](/blog/bedrock-vs-anthropic-api) compares Bedrock with the Anthropic API on price, data and quotas.
+
+I did not run this on AWS. I took the rules from the Bedrock documentation, read on 28 December 2026, and evaluated 19 calls with an open source IAM simulator. It is not the AWS policy engine, so test the policies in your own account too. [The policies and the script are in the repository](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/bedrock).
+
+## The short version
+
+| Symptom | Likely cause |
+|---|---|
+| Access denied, and the policy names the profile | The model ARNs are missing |
+| It works for you, not in the company account | An organization policy blocks other Regions |
+| A plain call works, streaming does not | `InvokeModelWithResponseStream` is missing |
+| `ValidationException` on a new model | The model needs another data retention mode |
+| Denied on the very first call of a model | The role may not subscribe in AWS Marketplace |
+
+## One call, four checks
+
+Current Claude models are called through an inference profile, such as `global.anthropic.claude-sonnet-5-6`. The profile decides where the request may run.
+
+For a global profile, AWS checks [the profile and the model twice](https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html), and then [the project](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html):
+
+| Check | Resource | Region in the request |
+|---|---|---|
+| 1 | the inference profile in your account | your Region |
+| 2 | the model in your Region | your Region |
+| 3 | the model without any Region | `unspecified` |
+| 4 | the project, or your default project if you name none | your Region |
+
+All four must be allowed. This policy does it for one model:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "UseTheProfile",
+      "Effect": "Allow",
+      "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
+      "Resource": "arn:aws:bedrock:eu-central-1:111122223333:inference-profile/global.anthropic.claude-sonnet-5-6"
+    },
+    {
+      "Sid": "ModelInMyRegion",
+      "Effect": "Allow",
+      "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
+      "Resource": "arn:aws:bedrock:eu-central-1::foundation-model/anthropic.claude-sonnet-5-6",
+      "Condition": {
+        "StringEquals": {
+          "bedrock:InferenceProfileArn": "arn:aws:bedrock:eu-central-1:111122223333:inference-profile/global.anthropic.claude-sonnet-5-6"
+        }
+      }
+    },
+    {
+      "Sid": "ModelAnywhereThroughTheProfile",
+      "Effect": "Allow",
+      "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
+      "Resource": "arn:aws:bedrock:::foundation-model/anthropic.claude-sonnet-5-6",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "unspecified",
+          "bedrock:InferenceProfileArn": "arn:aws:bedrock:eu-central-1:111122223333:inference-profile/global.anthropic.claude-sonnet-5-6"
+        }
+      }
+    },
+    {
+      "Sid": "RunInAProject",
+      "Effect": "Allow",
+      "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
+      "Resource": "arn:aws:bedrock:eu-central-1:111122223333:project/*"
+    }
+  ]
+}
+```
+
+Look at the third resource. It has three colons in a row, because both the Region and the account are empty. That is not a typing error, and it is the statement people leave out.
+
+The fourth one is new. [Projects](https://docs.aws.amazon.com/bedrock/latest/userguide/projects.html) separate workloads inside one account, and support on this endpoint is still in preview. The API reference requires the permission also for the default project, while the older three-part example in the user guide does not mention it. The documentation does not print the ARN of the default project, so the policy above allows every project in the Region. If you create your own projects, name one.
+
+The simulator shows how the call fails with each shorter version:
+
+| Policy | Result |
+|---|---|
+| Profile only | denied at the model in my Region |
+| Profile and model in my Region | denied at the model without a Region |
+| Profile and both model checks | denied at the project |
+| All four | allowed |
+| All four, but the call skips the profile | denied |
+| All four, call to Claude Opus 5.6 | denied |
+| `bedrock:*` on everything, call to Claude Opus 5.6 | allowed |
+
+The last two rows are why the long version is worth it. A role that can call one model cannot be talked into using a more expensive one.
+
+### Streaming is a separate permission
+
+`InvokeModel` does not include streaming. A policy without `InvokeModelWithResponseStream` passes your first test and fails when the chat interface goes live.
+
+The Converse API uses the same two permissions. There is no `bedrock:Converse` action to look for.
+
+## The company account denies what your policy allows
+
+Many companies have an organization policy that blocks every Region except a few. It is a good rule, and it breaks inference profiles.
+
+I tested a policy that allows only Frankfurt and Ireland:
+
+| Organization policy | Global profile | EU profile |
+|---|---|---|
+| Two Regions allowed | denied at `unspecified` | denied at Stockholm |
+| Two Regions and `unspecified` | allowed | still denied |
+| Two Regions, `eu.` profiles are an exception | denied | allowed |
+
+The EU row surprises people. An `eu.` profile called from Frankfurt can send the request to [six Regions](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.html), and each one is checked. Stockholm is not on the list, so the call fails, although you never chose Stockholm.
+
+You can add all six Regions, but that opens them for every AWS service. A smaller exception uses the profile as the condition:
+
+```json
+{
+  "Sid": "DenyOtherRegions",
+  "Effect": "Deny",
+  "Action": "*",
+  "Resource": "*",
+  "Condition": {
+    "StringNotEquals": { "aws:RequestedRegion": ["eu-central-1", "eu-west-1"] },
+    "ArnNotLikeIfExists": {
+      "bedrock:InferenceProfileArn": "arn:aws:bedrock:*:*:inference-profile/eu.*"
+    }
+  }
+}
+```
+
+Read it as: deny other Regions, unless the request goes through a European profile. The first check carries the calling Region and no profile, so nobody can use this to call Bedrock from Virginia.
+
+Real organization policies also exempt global services such as IAM. Add the exception to your existing policy and do not replace it with this example.
+
+## Keep data in the EU with a policy, not with a habit
+
+Part 1 described the risk: a developer changes `eu.` to `global.` because the new model has no EU profile. A code review may miss four letters.
+
+Give the application role only this:
+
+- the `eu.` profile as a resource
+- the model in European Regions, with the profile as a condition
+- the project
+
+In my test the EU profile is allowed and the global one is denied. For the whole organization, AWS documents [a deny statement for global profiles](https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html). It matches `aws:RequestedRegion` equal to `unspecified` together with a profile that starts with `global.`.
+
+The organization policy above does the same as a side effect. Even a role with `bedrock:*` could not use the global profile.
+
+## Which credentials should the app use?
+
+| Where the code runs | Use |
+|---|---|
+| ECS, Lambda, EC2 | The role of the task, function or instance |
+| Another cloud or a CI pipeline | A short-lived role through OIDC |
+| A tool that accepts only an API key | A short-term Bedrock key, at most 12 hours |
+| A quick experiment | A long-term key with an expiry date |
+
+AWS recommends [long-term keys only for exploration](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html). Each of them creates an IAM user, and a leaked key works from anywhere.
+
+On Fargate, the permissions belong in the task role, not the execution role. The [Fargate setup post](/blog/ecs-fargate-production-setup) explains the difference.
+
+### The first call may need more rights
+
+When an account calls a third-party model for the first time, Bedrock [subscribes to it in AWS Marketplace](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html) in the background. That needs Marketplace permissions, which your app should not have.
+
+Make the first call once with an administrator role in each account. Otherwise the calls may work for a few minutes during the setup and then fail with `AccessDeniedException`, which is very hard to understand from the logs.
+
+## A private path with PrivateLink
+
+Without a private endpoint, a task in a private subnet reaches Bedrock through a NAT gateway. The traffic is encrypted, so an endpoint is not about encryption. It gives you two other things:
+
+- A subnet with no route to the internet can still call models.
+- Your policies can require that calls come through your endpoint.
+
+The service name for model calls is [`com.amazonaws.eu-central-1.bedrock-runtime`](https://docs.aws.amazon.com/bedrock/latest/userguide/vpc-interface-endpoints.html). The other endpoints, such as `bedrock` and `bedrock-agent-runtime`, are separate services, so add only those you call.
+
+```hcl
+resource "aws_vpc_endpoint" "bedrock" {
+  vpc_id              = var.vpc_id
+  service_name        = "com.amazonaws.eu-central-1.bedrock-runtime"
+  vpc_endpoint_type   = "Interface"
+  subnet_ids          = var.private_subnet_ids
+  security_group_ids  = [aws_security_group.bedrock_endpoint.id]
+  private_dns_enabled = true
+}
+```
+
+With private DNS on, the SDK needs no change. The security group must accept port 443 from your tasks. If it does not, calls hang until a timeout instead of failing at once.
+
+In two zones it costs [about $18 a month](/blog/aws-hidden-costs-nat-gateway) in Frankfurt.
+
+### Make stolen credentials useless elsewhere
+
+Now the role can refuse calls from any other place:
+
+```json
+{
+  "Sid": "DenyOutsideTheEndpoint",
+  "Effect": "Deny",
+  "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
+  "Resource": "*",
+  "Condition": {
+    "StringNotEquals": { "aws:SourceVpce": "vpce-0123456789abcdef0" }
+  }
+}
+```
+
+In the simulator, the same role is allowed through the endpoint and denied without it. A call from the internet has no `aws:SourceVpce` value at all, and in IAM a negated condition is [true when the key is missing](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_condition_operators.html), so the deny applies. Put this on the application role only. On a role that people use, it blocks the console as well.
+
+A private path does not decide where the model runs. A call through your endpoint to a `global.` profile can still be processed in another part of the world.
+
+## Logs: who called what, and what they sent
+
+There are two kinds of logs, and they answer different questions:
+
+| | CloudTrail | Model invocation logging |
+|---|---|---|
+| Answers | Who called which model, and when | What was sent and returned |
+| Contains prompts | no | yes |
+| Default | [on](https://docs.aws.amazon.com/bedrock/latest/userguide/logging-using-cloudtrail.html), `InvokeModel` is a management event | [off](https://docs.aws.amazon.com/bedrock/latest/userguide/model-invocation-logging.html) |
+
+Think before you turn on the second one. It stores the full prompt and answer of every call in the account and Region, including those of other teams. If prompts contain personal data, the log now needs a purpose, a retention period and limited access.
+
+It also covers only the `bedrock-runtime` endpoint. Calls through `bedrock-mantle` are not recorded.
+
+I would log model, tokens, time and status in the app, and use invocation logging only for a limited time during an investigation. [What to log in an LLM trace](/blog/llm-tracing-what-to-log) has a full list.
+
+## A checklist for a new project
+
+1. Decide on `eu.` or `global.` and write down why.
+2. Allow one profile and its models, for both the plain and the streaming call.
+3. Check the organization policy against every destination Region of the profile.
+4. Make the first call to each model with an administrator role.
+5. Set the data retention mode in each Region you use.
+6. Add the endpoint if tasks have no internet, or if you want to bind the role to your network.
+7. Set a budget alert. No permission limits how many tokens an allowed model may use.
+
+Run the policies through a simulator in your pipeline. The mistakes in this post are all visible without a single call to AWS.
+
+## References
+
+### Sources
+
+- [Global cross-Region inference](https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html) - the three-part policy and organization policies
+- [Geographic cross-Region inference](https://docs.aws.amazon.com/bedrock/latest/userguide/geographic-cross-region-inference.html) - destination Regions and exceptions
+- [Interface endpoints for Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/vpc-interface-endpoints.html) - service names
+- [Bedrock API keys](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html) - short-term and long-term keys
+- [Model invocation logging](https://docs.aws.amazon.com/bedrock/latest/userguide/model-invocation-logging.html) - what is recorded
+- [IAM Simulate](https://github.com/cloud-copilot/iam-simulate) - the open source simulator used here
+- [Lab for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/bedrock) - policies and the test script
+
+### Further Reading
+
+- [Least privilege for AI agent tools](/blog/least-privilege-ai-agent-tools)
+
+---
+
+~Seb 👊
