@@ -348,7 +348,7 @@ Seria to 2 lub więcej wpisów, które razem wyczerpują temat. Każdy odpowiada
 5. Zrób wspólny Deep Research i lab raz dla całej serii, potem kroki 4-10 z WRITE ARTICLE osobno dla każdej części
 6. Połącz części linkami w obie strony, zbuduj projekt i zapisz wszystkie części w jednym commicie
 
-**Publikacja serii:** pierwszą serię z nowego źródła tematów pokaż Sebowi przed pushem (repo jest publiczne, więc push = publikacja). Po jego akceptacji kolejne serie idą zwykłym trybem automatycznym.
+**Publikacja serii:** każdą serię pokaż Sebowi przed pushem (repo jest publiczne, więc push = publikacja). Zgoda na jedną serię nie obejmuje następnych.
 
 ---
 
@@ -417,7 +417,7 @@ Treść artykułu...
 2. **RAPORTUJ POSTĘP** - pokazuj który krok wykonujesz
 3. **ZAPISUJ NA BIEŻĄCO** - po każdym kroku aktualizuj JSON
 4. **JĘZYK:** English (artykuły i tytuły po angielsku)
-5. **DRAFT: false** - publikuj od razu, commit i push na main (wyjątek: pierwsza seria z nowego źródła, sekcja SERIES)
+5. **DRAFT: false** - publikuj od razu, commit i push na main (wyjątek: serie czekają na zgodę Seba, sekcja SERIES)
 6. **ID:** 8 znaków lowercase alphanumeric
 7. **SLUG:** lowercase, hyphens, bez polskich znaków
 8. **GIT:** zawsze commituj i pushuj bezpośrednio na `main` (bez feature branchy)
