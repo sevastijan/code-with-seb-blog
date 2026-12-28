@@ -1,0 +1,157 @@
+---
+title: 'RAG vs Long Context: What Each Costs per Month'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'long-context', 'fine-tuning', 'cost', 'prompt-caching']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'RAG vs long context in USD per month, for four volumes and three document sizes. With a warm cache, documents under about 20,000 tokens are cheaper without RAG.'
+---
+
+RAG is cheaper than long context when your documents are large or questions are rare. With a warm cache and **less than about 20,000 tokens of documents**, sending everything is cheaper on Claude Haiku 5.5. On Sonnet 5.6, the line is near 45,000 tokens.
+
+For many internal tools, the difference is a few dollars per month. Then the cost of building decides, and long context wins.
+
+This is part 2 of a two-part series. Part 1 covers [the decision between RAG, fine-tuning and long context](/blog/rag-vs-fine-tuning-long-context), with a test of what each one gets wrong.
+
+## What I calculated
+
+One feature answers questions about your documents. Each question has 60 tokens, each answer 150, and the instructions 300. There are three ways to pay for the documents:
+
+- **Long context:** all documents in every request.
+- **Long context with cache:** the same, but the provider keeps the documents for one hour. Writing costs 2.00 times the input price, and reading 0.10 times on Haiku 5.5 or 0.05 times on Sonnet 5.6.
+- **RAG:** a search finds 2,000 tokens, and only these are sent.
+
+Questions arrive at random, day and night. Prices are the [public ones from December 2026](https://platform.claude.com/docs/en/about-claude/pricing): Haiku 5.5 costs 0.10 USD per million input tokens and 0.50 for output, Sonnet 5.6 costs 2.00 and 10.00.
+
+## A handbook of 80,000 tokens
+
+That is roughly 50,000 words of English text. USD per month:
+
+| Questions per month | 100 | 1,000 | 10,000 | 100,000 |
+|---|---|---|---|---|
+| Haiku, long context | 0.81 | 8.11 | 81 | 811 |
+| Haiku, long context with cache | 1.42 | 4.76 | 8.84 | 88 |
+| Haiku, RAG | **0.03** | **0.31** | **3.11** | **31** |
+| Sonnet, long context | 16 | 162 | 1,622 | 16,222 |
+| Sonnet, long context with cache | 28 | 89 | 97 | 965 |
+| Sonnet, RAG | **0.62** | **6.22** | **62** | **622** |
+
+RAG wins every column. But look at the size of the gap. With 10,000 questions on Sonnet, the cached version costs 97 USD and RAG 62.
+
+The cache makes things **worse** at 100 questions per month. There are about seven hours between two questions, so nearly every request writes the cache again and pays double. The [break-even table for caching](/blog/prompt-caching-when-it-pays) shows where this changes.
+
+## A small handbook of 10,000 tokens
+
+| Questions per month | 100 | 1,000 | 10,000 | 100,000 |
+|---|---|---|---|---|
+| Haiku, long context | 0.11 | 1.11 | 11 | 111 |
+| Haiku, long context with cache | 0.19 | 0.68 | **1.84** | **18** |
+| Haiku, RAG | **0.03** | **0.31** | 3.11 | 31 |
+| Sonnet, long context | 2.22 | 22 | 222 | 2,222 |
+| Sonnet, long context with cache | 3.77 | 13 | **27** | **265** |
+| Sonnet, RAG | **0.62** | **6.22** | 62 | 622 |
+
+Here the picture turns. From about 2,000 questions per month, reading 10,000 tokens from the cache is cheaper than sending 2,000 new ones.
+
+This gives a simple rule for a warm cache. Compare the tokens that RAG sends with the size of your documents:
+
+- Reading at 0.10 of the price: everything is cheaper up to **10 times** the tokens of RAG.
+- Reading at 0.05 of the price: up to **20 times**.
+
+My RAG sends 2,300 tokens with the instructions. So the lines are at about 23,000 and 46,000 tokens in total. If your search sends 8,000 tokens, as many do, the lines move up four times.
+
+## A library of 400,000 tokens
+
+| Questions per month | 100 | 1,000 | 10,000 | 100,000 |
+|---|---|---|---|---|
+| Haiku, long context | 20 | 201 | 2,006 | 20,056 |
+| Haiku, long context with cache | 35 | 117 | 204 | 2,042 |
+| Haiku, RAG | **0.03** | **0.31** | **3.11** | **31** |
+| Sonnet, long context | 80 | 802 | 8,022 | 80,222 |
+| Sonnet, long context with cache | 140 | 438 | 417 | 4,165 |
+| Sonnet, RAG | **0.62** | **6.22** | **62** | **622** |
+
+Now RAG is 65 times cheaper than the cached version on Haiku. One reason is a step in the price list: above 100,000 tokens, Haiku 5.5 costs **five times more for the whole request**. Check the price list for such steps before you plan with a large window.
+
+The size of your documents does not matter for the RAG rows at all. This is its real strength.
+
+## And fine-tuning?
+
+Fine-tuning has a different kind of price. The training itself is cheap. Together lists [0.34 USD per million tokens](https://www.together.ai/pricing) for small models, with a minimum of 4 USD per job.
+
+Running the model is the question:
+
+| Hosting | Price | Fits when |
+|---|---|---|
+| Your own GPU at a provider, always on | 5.49 USD per hour, about 4,000 per month | Constant, high traffic |
+| Shared hosting for small adapters | [The token price of the base model](https://fireworks.ai/pricing) | Everything else |
+
+A GPU that is always on would need **about 13 million questions per month** to match RAG on Haiku, or 640,000 to match Sonnet. The shared version has no such line, but you can only use the base models that the provider offers.
+
+Then there is a cost that no price list shows. When a fact changes, you train and test again. In RAG, you change a row.
+
+## The cost that is missing in all tables
+
+RAG needs more than a model. You split documents, compute embeddings, run an index, keep it up to date, handle [permissions](/blog/rag-access-control-leaks-cache) and [measure the search](/blog/recall-at-k-precision-at-k-rag). Long context needs a file and a request.
+
+An example with assumed numbers: 40 hours of work at 50 USD are 2,000 USD.
+
+| Case | Saving with RAG per month | The work pays off after |
+|---|---|---|
+| 80,000 tokens, Sonnet, 10,000 questions, with cache | 34 USD | 58 months |
+| 80,000 tokens, Sonnet, 1,000 questions, with cache | 83 USD | 24 months |
+| 400,000 tokens, Sonnet, 10,000 questions, with cache | 354 USD | 6 months |
+| 400,000 tokens, Haiku, 100,000 questions, with cache | 2,011 USD | 1 month |
+
+The first row surprises many people. More questions make RAG *less* attractive there, because the cache stays warm.
+
+## Calculate your own case
+
+The script has fewer than 60 lines and needs no key:
+
+```bash
+git clone https://github.com/sevastijan/code-with-seb-blog
+python code-with-seb-blog/labs/rag-finetuning/02_costs.py 80000
+```
+
+Collect five numbers first:
+
+1. **Tokens of all documents.** Count them with [the tokenizer of your model](/blog/llm-token-count-languages-formats), not by pages.
+2. **Tokens that your search sends.** Look at real requests.
+3. **Questions per month,** and whether they come all day or in the morning.
+4. **How often documents change.** Each change writes the cache again.
+5. **Length of the answer.** It costs the same in every version.
+
+## Start simple, with a line in the sand
+
+For a first version with less than 100,000 tokens of documents, I would send everything and turn on the cache. It is ready in a day, and there is no search that can miss the right passage.
+
+Write down now when you will switch. For example: "RAG when the documents pass 100,000 tokens or the bill passes 300 USD per month." Then growth is a plan and not a surprise.
+
+Cost is only one side. Long context finds facts well and [counts badly](/blog/long-context-llm-test), and RAG misses what the search does not find.
+
+## Limits of this calculation
+
+It assumes random arrivals over the whole month. Questions during office hours keep a cache warmer, so the cached rows are probably cheaper for you. RAG rows contain no embeddings, database or reranking. I left out thinking tokens and discounts for batches. Prices are from 28 December 2026, and they will change faster than this post.
+
+## The short version
+
+Small documents and steady traffic: send everything, with a cache. Large documents or few questions: RAG. For everything between, the difference is often smaller than one hour of your work, so choose the simpler one and set a limit for the switch.
+
+## References
+
+### Sources
+- [Pricing, Claude documentation](https://platform.claude.com/docs/en/about-claude/pricing) - input, output and cache prices
+- [Prompt caching, Claude documentation](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) - the 1-hour cache and the price step of Haiku 5.5
+- [Together AI pricing](https://www.together.ai/pricing) - training per token and GPU hours
+- [Fireworks AI pricing](https://fireworks.ai/pricing) - adapters at the price of the base model
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rag-finetuning) - the calculation
+
+### Further Reading
+- [How to estimate LLM costs](/blog/llm-cost-estimation) - why an average conversation misleads
+
+---
+
+~Seb 👊

@@ -1,0 +1,136 @@
+---
+title: 'RAG vs Fine-Tuning vs Long Context: A Tested Choice'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'fine-tuning', 'long-context', 'llm', 'architecture']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'RAG vs fine-tuning, tested with 60 invented facts. The fine-tuned model learned them all, but gave old answers after a change and never said I do not know.'
+---
+
+Use **RAG** or long context for facts, and **fine-tuning** for behaviour, such as a format, a style or a classification. If all your documents fit into the prompt, start with long context. If they do not fit, change often or have permissions, use RAG.
+
+I taught a small model 60 facts to see why. The fine-tuned model knew all of them. But when a fact changed, it was wrong **30 of 30** times. Asked for things it could not know, it **never** said "I do not know", in 35 questions.
+
+This is part 1 of a two-part series. Part 2 compares [the cost per month](/blog/rag-vs-long-context-cost).
+
+## Three ways to give a model knowledge
+
+- **Long context:** you put all documents into every request.
+- **RAG:** a search finds the passages that fit the question, and you send only these.
+- **Fine-tuning:** you train the model with examples, and its weights change. The facts are not in the prompt any more.
+
+The first two give the model something to read. The third one makes it remember. That difference explains nearly all results below.
+
+## The test
+
+I invented a shop with 20 bags, and each bag has a weight, a warranty and a price. No model can know them from its training. Then I used Qwen2.5 with 0.5 billion parameters in five versions:
+
+- **Alone:** no help.
+- **Fine-tuned:** a LoRA adapter trained on 180 pairs, three wordings per fact, for 12 rounds.
+- **Search:** three sentences found by matching words, sent with the question.
+- **All in the prompt:** all 60 sentences in every request.
+- **Fine-tuned and search:** both together.
+
+| Question | Alone | Fine-tuned | Search | All in the prompt | Fine-tuned and search |
+|---|---|---|---|---|---|
+| From the training | 1 of 60 | **60** | **60** | 48 | **60** |
+| Same fact, new wording | 0 of 120 | 107 | 94 | 65 | **117** |
+| Fact changed after the training | 0 of 30 | **0** | **30** | **30** | 27 |
+| The answer does not exist | 18 of 35 | **0** | **35** | 20 | **0** |
+
+## Fine-tuning can learn facts
+
+The first two rows look good for fine-tuning. It answered every question from the training and 89% of the new wordings. For this small model, that was better than search.
+
+The mistakes are strange, though. One answer was "The Tindra bag covers 540 g" when I asked about the warranty. The model had learned the words and mixed up the kind of fact.
+
+It also took 12 rounds. Research finds the same: models [learn new facts slowly by fine-tuning](https://arxiv.org/abs/2405.05904), much slower than examples that fit what they already know.
+
+## What happens when a fact changes
+
+I changed 15 of the 60 facts and asked again. Search and long context got the new sentences, because a text file had changed. Both were right 30 of 30 times.
+
+The fine-tuned model gave the old values. Of course it did, since nobody trained it again. But think about what this means in a real shop: each new price needs new training, a new test and a new release.
+
+**Search did not fully repair it.** With the new fact in the prompt, the fine-tuned model was still wrong 3 of 30 times. For one bag, the old warranty was 9 months and the new one 14, and the model answered 13. The memory disturbed the reading. The model without training made no such mistake.
+
+## The model forgot how to say no
+
+The last row is the most important one. I asked whether a bag is waterproof, who designed it, and what bags cost that do not exist. The instruction says: "If you do not know the answer, say: I do not know."
+
+- With search, the model said so in 35 of 35 cases.
+- After fine-tuning, in **none**. "The Harlo bag is waterproof."
+- With fine-tuning and search together, also in none.
+
+My training data explains it. Every example had a confident answer, so the model learned that every question has one. Examples with "I do not know" would help, and I did not test how much. The study above describes the same risk: the more new facts a model learns this way, the more it [tends to make things up](https://arxiv.org/abs/2405.05904).
+
+If you fine-tune for any reason, test this row. It is easy to miss, because all the normal questions look better than before.
+
+## Long context was weaker here, and why
+
+With all 60 sentences in the prompt, this tiny model found only 48 of 60 facts. It mixed up similar lines, such as the prices of two bags. With three sentences from the search, it got 60.
+
+Larger models do not have this problem at such a size. In [my long context test](/blog/long-context-llm-test), four hosted models found every single fact in up to 85,000 tokens. The smaller your model, the more it needs a good search.
+
+## When to use which
+
+| Your situation | Choice |
+|---|---|
+| Documents fit into the prompt, few users | Long context, with a [cache](/blog/prompt-caching-when-it-pays) |
+| Many documents, or they grow | RAG |
+| Facts change every day or week | RAG or long context |
+| Users may see different documents | RAG with [a permission filter](/blog/rag-document-permissions-postgres) |
+| The answer must name its source | RAG or long context |
+| A fixed format, tone or set of labels | Prompt with examples first, then fine-tuning |
+| A small model must do one task as well as a large one | Fine-tuning |
+| The model must know your facts by heart, without any documents | Rarely a good idea |
+
+A [paper that compared both](https://arxiv.org/abs/2312.05934) comes to the same result with larger models: RAG was consistently better than fine-tuning on raw text, for known and for new facts.
+
+## Before you fine-tune
+
+Ask these questions in order:
+
+1. **Did you try a better prompt?** Three good examples often fix a format.
+2. **Does [structured output](/blog/llm-structured-output) solve it?** For JSON, you do not need training.
+3. **Do you have a few hundred checked examples?** Without them, training teaches your mistakes.
+4. **Do you have a test set that is not in the training?** Include questions without an answer.
+5. **Who will repeat it?** The base model gets replaced one day, and your adapter does not move with it.
+
+There is also a practical point. OpenAI [shut down self-serve fine-tuning](https://developers.openai.com/api/docs/deprecations) on 15 December 2026. Existing models keep working only until their base model is retired. Platforms for open models still offer training, for example [Together](https://www.together.ai/pricing) and [Fireworks](https://fireworks.ai/pricing). Fine-tuning was never only a technical choice. It ties you to one model and one host.
+
+## Can you combine them?
+
+Yes, and the roles should be clear: **fine-tuning for how, RAG for what**. Train the tone, the format and the way to use a passage. Keep prices, dates and rules in documents.
+
+If you do both, put these cases into the training data:
+
+- A passage that contradicts what the model believes, with the passage as the right answer.
+- A passage that does not contain the answer, with "I do not know" as the right answer.
+
+Both are my conclusions from the two bad rows above, not something I measured.
+
+## Limits of this test
+
+The model has half a billion parameters, which is tiny. I trained on question and answer pairs with one setting, once. A larger model will read a long prompt better and may learn facts with fewer rounds. The changed facts do not depend on size, because no model can remember a price that came later. The [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rag-finetuning) runs on a normal processor in about 36 minutes.
+
+## The short version
+
+Let the model read facts, and train it only for behaviour. Start with everything in the prompt, move to RAG when documents grow, and fine-tune last. Whatever you choose, test a changed fact and a question without an answer.
+
+## References
+
+### Sources
+- [Fine-Tuning or Retrieval? Comparing Knowledge Injection in LLMs](https://arxiv.org/abs/2312.05934) - RAG against fine-tuning on raw text
+- [Does Fine-Tuning LLMs on New Knowledge Encourage Hallucinations?](https://arxiv.org/abs/2405.05904) - slow learning and more invented answers
+- [Deprecations, OpenAI documentation](https://developers.openai.com/api/docs/deprecations) - the end of self-serve fine-tuning
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rag-finetuning) - facts, training and questions
+
+### Further Reading
+- [LoRA: Low-Rank Adaptation of Large Language Models](https://arxiv.org/abs/2106.09685) - the training method used here
+
+---
+
+~Seb 👊
