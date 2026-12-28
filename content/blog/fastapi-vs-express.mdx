@@ -1,0 +1,230 @@
+---
+title: 'FastAPI vs Express: The Same API, Measured in Both'
+date: '2026-12-28'
+category: 'Development'
+tags: ['python', 'fastapi', 'express', 'nodejs', 'api']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'FastAPI vs Express with the same API in both: validation, response filtering, throughput, and the async keyword that turned 0.1 seconds into 10 seconds.'
+---
+
+FastAPI vs Express is mostly a choice of language. Take FastAPI when the work needs Python libraries, or when you want validation and API documentation from the types. Take Express, or another Node.js framework, when you share code with a TypeScript frontend. Speed is rarely the reason: in my test they were in the same range.
+
+I wrote the same small API in both and measured it. The versions were FastAPI 0.169 on Python 3.15 and Express 5.3 with Zod 4 on Node.js 22. The [code is in the repository](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/python-for-node/api).
+
+This is part 3 of a three-part series. Part 1 covers [Python for Node.js developers](/blog/python-for-node-developers), and part 2 covers [asyncio](/blog/python-asyncio-for-node-developers).
+
+## FastAPI vs Express at a glance
+
+| | FastAPI | Express 5 |
+|---|---|---|
+| Validates the request | From type hints, built in | You add Zod or similar |
+| Filters the response | From the return type | You do it |
+| OpenAPI documentation | Generated at `/docs` | You add a package |
+| Dependency injection | Built in | Middleware, or your own |
+| Synchronous handlers | Run in a thread pool | Block the server |
+| Server | Uvicorn, a separate package | Part of Node.js |
+| Several cores | `--workers` | `cluster` or more containers |
+
+## The same endpoint in both
+
+Express with Zod:
+
+```javascript
+const newOrder = z.object({
+  book_id: z.number().int(),
+  quantity: z.number().int().min(1).max(10),
+});
+
+app.post('/orders', (request, response) => {
+  const order = newOrder.safeParse(request.body);
+  if (!order.success) return response.status(422).json(order.error.issues);
+  response.status(201).json(save(order.data));
+});
+```
+
+FastAPI:
+
+```python
+class NewOrder(BaseModel):
+    book_id: int
+    quantity: int = Field(ge=1, le=10)
+
+class Order(BaseModel):
+    id: int
+    book_id: int
+    quantity: int
+
+@app.post("/orders", status_code=201)
+async def create(order: NewOrder) -> Order:
+    return save(order)
+```
+
+The types in the function signature do three jobs. They validate the body, they describe the endpoint in the documentation, and they decide what leaves the server.
+
+## One keyword, almost a hundred times slower
+
+In Express, `async` in front of a handler changes nothing about blocking. In FastAPI, the keyword decides **where** the function runs:
+
+- `async def` runs on the event loop.
+- Plain `def` [runs in a thread pool](https://fastapi.tiangolo.com/async/), so it may block.
+
+I sent 100 requests at once to three endpoints that wait 100 ms each. During that time I also called a `/health` endpoint that answers at once:
+
+| Handler | 100 requests | `/health` answered after |
+|---|---|---|
+| `async def` with `time.sleep(0.1)` | 10.1 s | 10,048 ms |
+| `def` with `time.sleep(0.1)` | 0.32 s | 1 ms |
+| `async def` with `await asyncio.sleep(0.1)` | 0.11 s | 1 ms |
+| Express with an awaited timer | 0.11 s | 1 ms |
+
+The first row is what happens when you write `async def` out of habit and call a synchronous library inside, such as `requests` or a classic database driver. The requests go one by one, and the health check waits behind them. In a cluster, the orchestrator would restart the container for not answering.
+
+The code looks modern and passes every test with a single user.
+
+**The rule:** `async def` only if everything slow inside is awaited. If you are not sure, write `def`. The FastAPI documentation [gives the same advice](https://fastapi.tiangolo.com/async/#in-a-hurry).
+
+### Why `def` took three times longer
+
+The pool has [40 threads by default](https://anyio.readthedocs.io/en/stable/threads.html). A hundred requests of 100 ms need three rounds, so about 0.3 seconds.
+
+All `def` handlers and `def` dependencies share these 40 places. If one slow report takes them all, your other `def` endpoints wait. You can raise the limit, but the better fix for a busy endpoint is an async library.
+
+## Validation: lenient by default
+
+I sent the same four bodies to both servers:
+
+| Body | FastAPI, default | FastAPI, strict model | Express with Zod |
+|---|---|---|---|
+| Correct | 201 | 201 | 201 |
+| `book_id` is the string `"7"` | **201, converted to 7** | 422 | 422 |
+| Extra field `admin: true` | 201, dropped | 422 | 201, dropped |
+| `quantity: 99` | 422 | 422 | 422 |
+
+The second row surprises people who come from Zod. Pydantic [converts values by default](https://pydantic.dev/docs/validation/latest/concepts/strict_mode/). That is convenient for query strings and forms, and less so for a JSON API, where a string in a number field usually means a bug in the client.
+
+You can switch it off for a model:
+
+```python
+class StrictOrder(NewOrder):
+    model_config = ConfigDict(strict=True, extra="forbid")
+```
+
+`extra="forbid"` rejects unknown fields. In both libraries the default is to drop them without a word, so a typo in an optional field goes unnoticed. In Zod, `z.strictObject` does the same.
+
+## The response is filtered too
+
+My handlers returned a record with an internal field, `supplier_price`. The results:
+
+```text
+fastapi  {"id":1,"book_id":7,"quantity":2}
+express  {"id":1,"book_id":7,"quantity":2,"supplier_price":4.2}
+```
+
+FastAPI returns only what the return type declares. Express sends everything you give it.
+
+It is the most underrated feature of the framework. Leaking a password hash because someone returned the whole database row is a classic mistake, and here the type prevents it. It works only if you declare the type. Without a return type, everything goes out as in Express.
+
+In Express you can get the same protection by parsing the output with a second schema, as described in [the Zod guide](/blog/zod-typescript-validation-complete-guide). You just have to remember it every time.
+
+## Dependencies instead of middleware
+
+Express has one mechanism: a middleware changes the request object, and the next function hopes that it did. FastAPI lets a handler ask for what it needs:
+
+```python
+async def connection():
+    db = await pool.acquire()
+    try:
+        yield db
+    finally:
+        await pool.release(db)
+
+Connection = Annotated[Database, Depends(connection)]
+
+def current_user(db: Connection) -> User: ...
+
+@app.post("/orders")
+async def create(order: NewOrder, db: Connection, user: Annotated[User, Depends(current_user)]) -> Order: ...
+```
+
+Three details that matter:
+
+- **It is shared within a request.** Both `create` and `current_user` ask for a connection. In my test it was opened once and closed once for each request.
+- **The code after `yield` runs at the end**, also when the handler fails.
+- **Tests can replace it** with `app.dependency_overrides`, without patching modules.
+
+If you know [NestJS](https://docs.nestjs.com/providers), this is a lighter version of its providers, based on functions.
+
+## Throughput: closer than the discussions suggest
+
+One process each, 50 connections, three rounds. The table shows the median:
+
+| Endpoint | FastAPI | Express 5 |
+|---|---|---|
+| `GET /health`, a tiny JSON | 12,182 requests/s | 13,380 requests/s |
+| `POST /orders` with validation | 9,562 requests/s | 12,390 requests/s |
+
+Express was about 10% faster on the first and 30% faster on the second. The load generator ran on the same 4-core machine, and single rounds varied by up to 30%, so treat these numbers as a rough ratio.
+
+One more result is worth more than the table. I added two dependencies to the order endpoint and changed one keyword in the second:
+
+| Second dependency | Requests/s |
+|---|---|
+| `def current_user` | 3,325 |
+| `async def current_user` | 5,580 |
+
+A `def` dependency goes through the thread pool on every request, even if it only returns an object. If it does not block, make it `async def`.
+
+Does it matter? A query of 5 ms takes far longer than the framework's share of a request. Choose for the libraries and the team. If Node.js throughput is really your limit, [the runtime](/blog/nodejs-vs-bun-vs-deno-2026-runtime-comparison) and the framework inside Node.js are the next things to test.
+
+## Running it in production
+
+```bash
+uv run uvicorn app:app --host 0.0.0.0 --port 8000 --workers 4
+```
+
+- **One process uses one core**, as with Node.js. `--workers` starts more.
+- **On Kubernetes, use one process per container** and scale the containers. [The FastAPI documentation](https://fastapi.tiangolo.com/deployment/server-workers/) recommends it too.
+- **Memory is not shared.** A dictionary used as a cache exists once for each worker. A machine learning model is loaded once for each worker as well, so check the memory before you add workers.
+- **Install `uvicorn[standard]`.** It includes `uvloop` and `httptools`, which are faster than the pure Python versions. My numbers include them.
+
+## Which one to choose
+
+**FastAPI, if:**
+
+- you call machine learning, data or language model libraries,
+- other teams consume the API and need documentation that is always current,
+- the team already writes Python.
+
+**Express or another Node.js framework, if:**
+
+- the frontend is in TypeScript and you want shared types,
+- you mostly pass data between services and hold many open connections,
+- the team does not write Python, and no library forces you to.
+
+**Both, if** only one part needs Python. Keep it as a small service behind your Node.js backend. FastAPI generates an OpenAPI file, and you can generate a TypeScript client from it, so the types survive the border.
+
+## The short version
+
+FastAPI gives you validation, filtered responses and documentation from one set of types. Remember two things: write `async def` only when everything inside is awaited, and make your models strict if a string should not become a number.
+
+New to the language? Start with [the differences that matter for a Node.js developer](/blog/python-for-node-developers).
+
+## References
+
+### Sources
+- [FastAPI: concurrency and async](https://fastapi.tiangolo.com/async/) - when to use `def` and `async def`
+- [FastAPI: response model](https://fastapi.tiangolo.com/tutorial/response-model/) - how the return type filters the output
+- [FastAPI: server workers](https://fastapi.tiangolo.com/deployment/server-workers/) - processes and containers
+- [AnyIO: threads](https://anyio.readthedocs.io/en/stable/threads.html) - the limit of 40 threads
+- [Pydantic: strict mode](https://pydantic.dev/docs/validation/latest/concepts/strict_mode/) - conversion and how to disable it
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/python-for-node/api) - both servers and the measurements
+
+### Further Reading
+- [FastAPI: dependencies with yield](https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/) - cleanup and errors
+- [Express 5 migration guide](https://expressjs.com/en/guide/migrating-5.html) - what changed from version 4
+
+---
+
+~Seb 👊

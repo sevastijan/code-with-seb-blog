@@ -1,0 +1,153 @@
+---
+title: 'Searching Error Codes and Part Numbers in RAG'
+date: '2026-12-28'
+category: 'Development'
+tags: ['rag', 'postgresql', 'search', 'backend', 'ai-development']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Keyword search found an error code 100% of the time, until someone typed it without the hyphen. Then it found 0%. A small column in Postgres fixes the problem.'
+---
+
+"Vectors understand meaning, but they miss exact codes. Add keyword search for those." You find this advice in almost every article about hybrid search. I wanted to show it with numbers, and my test did not agree.
+
+A small embedding model found the right error code in 96% of the cases. Keyword search found 100%. Then I removed the hyphen from the question, as people do. **Keyword search dropped to 0%, and vectors to 66%.**
+
+The real problem with codes is not the type of search. It is that people do not type them the way your documents do.
+
+This is part 3 of a three-part series. Part 1 builds [hybrid search in Postgres](/blog/hybrid-search-postgres-pgvector), and part 2 compares [ways to combine the results](/blog/reciprocal-rank-fusion-vs-weighted-scores).
+
+## The test
+
+I generated 2,000 short entries of a service manual. Each has its own code, and the rest of the text is similar in many of them:
+
+```text
+Error KP-4821. The drain pump stops after a few minutes. To fix it, clean the contacts.
+```
+
+Then I asked 300 questions such as "What does error KP-4821 mean?" and "How do I fix KP-4821?". Only one entry is right for each.
+
+| Search | Right entry in first place | In the first five |
+|---|---|---|
+| Vectors (bge-small-en-v1.5) | 96% | 100% |
+| Keywords, any word may match | 100% | 100% |
+| Keywords, all words must match | **38%** | 38% |
+| Vectors and keywords, RRF | 100% | 100% |
+
+The third row is a trap from part 1. The question contains words like "mean" or "fix", and if the entry does not have them, nothing is found. The code alone would have been enough.
+
+Vectors did better than their reputation. The model cuts a code into small pieces, and short texts with the same pieces end up close to each other.
+
+My entries are short, though, and each has one code. In a long chunk with ten codes and a page of text, one code has much less influence on the vector. Do not take the 96% as a promise.
+
+## What people really type
+
+Next, I asked "How do I fix ...?" and wrote the same codes in three ways:
+
+| Typed as | Vectors | Keywords in Postgres |
+|---|---|---|
+| `AB-1234`, as in the manual | 99% | 100% |
+| `AB1234` | **66%** | **0%** |
+| `ab 1234` | 99% | **19%** |
+
+To see why keyword search fails, look at how Postgres reads each version:
+
+```sql
+select to_tsvector('english', 'AB-1234'); -- '-1234':2 'ab':1
+select to_tsvector('english', 'AB1234');  -- 'ab1234':1
+select to_tsvector('english', 'ab 1234'); -- '1234':2 'ab':1
+```
+
+The first one is a surprise. Postgres reads `-1234` as a negative number. So a document with `AB-1234` contains the words `ab` and `-1234`. Someone who types `AB1234` is looking for a word that does not exist, and someone who types `ab 1234` matches only `ab`, which many other codes share.
+
+There is no error message. The search returns other entries that look right, and a language model will happily explain the wrong error code.
+
+## The fix: a column for codes
+
+Do not try to teach the search all versions. Find the codes yourself, bring them to one form, and store them in their own column:
+
+```sql
+alter table docs add column codes text[];
+
+update docs set codes = array(
+  select lower(regexp_replace(m[1], '[^A-Za-z0-9]', '', 'g'))
+  from regexp_matches(body, '\m([A-Za-z]{2}[- ]?\d{3,4})\M', 'g') m
+);
+
+create index on docs using gin (codes);
+```
+
+The pattern finds two letters, an optional hyphen or space, and three or four digits. Then everything except letters and digits is removed, so all versions become `ab1234`.
+
+For the question, you do the same and look for a match:
+
+```sql
+select id from docs
+where codes && array(
+  select lower(regexp_replace(m[1], '[^A-Za-z0-9]', '', 'g'))
+  from regexp_matches($1, '\m([A-Za-z]{2}[- ]?\d{3,4})\M', 'g') m
+);
+```
+
+The result for all three versions was **100%**, with exactly one entry for each question.
+
+Use the same function on both sides. If you clean the documents in Python and the question in SQL, the two will differ one day, and you will not notice.
+
+## How to use it in your search
+
+A code in the question is a strong signal. If the user writes a code, and you have a document with that code, it should come first. You do not need a formula for that:
+
+1. Look for codes in the question.
+2. If there are matches, put them at the top.
+3. Fill the remaining places with your normal search.
+
+Do not make the match a hard filter. If the user mistypes one digit, a filter returns nothing. With the steps above, they still get the normal results.
+
+And use the codes for one more thing. If the question contains a code that is in **none** of your documents, tell the model. "The code KP-4822 is not in the manual" is a good answer. Without this hint, the model gets an entry for KP-4821 and may not notice the difference.
+
+## Write the pattern for your data
+
+My pattern fits invented codes. Yours needs some work:
+
+- **Collect real examples.** Take 50 codes from your documents and 50 from real questions. The second list is the interesting one.
+- **Check for false matches.** A pattern for two letters and four digits also finds "in 2024" and "to 1500". With the steps above, that does little harm, because these are not in your list of codes, or they match few documents. As a filter, it would be a disaster.
+- **Use a list if you have one.** If all valid codes are in a table, compare with it. That is safer than any pattern.
+- **Think about similar characters.** People confuse the letter O with zero, and the letter I with one. If your codes contain both, change them to one form on both sides.
+- **Keep letters that carry meaning.** If `AB-1234` and `AB-12-34` are different parts, removing hyphens mixes them up. Count how many of your codes become equal after cleaning. It should be none.
+
+The same idea works for order numbers, invoice numbers, contract numbers and phone numbers.
+
+## What about names?
+
+Names are harder, because there is no pattern. "Kowalski" in a document and "Kowalskiego" in a Polish question are the same person, and an English dictionary in Postgres does not know that.
+
+Some options are the `simple` configuration, which makes letters lowercase but does not cut word endings, the `pg_trgm` extension, which finds similar spellings, or a list of known names. I have not measured them here. If names matter to your users, build a small test like this one before you choose.
+
+## Test it in an hour
+
+You can repeat this with your own data:
+
+1. Take 50 codes from your documents.
+2. Write each in every form that you have seen from users.
+3. Search for all of them, and count how often the right document is first.
+
+You do not need anybody to mark the right answers, because the code tells you which document is right. It is the cheapest search test that you can build, and it finds a problem that general quality metrics hide in an average.
+
+## The short version
+
+Keyword search is perfect for codes that are typed exactly as in the document, and useless for the others. Vectors are more tolerant than people say, but not reliable. Pull the codes out, bring them to one form on both sides, and put exact matches first. In my test, that found the right entry every time, no matter how the code was typed.
+
+## References
+
+### Sources
+- [Text search parsers](https://www.postgresql.org/docs/18/textsearch-parsers.html) - how Postgres splits text into words and numbers
+- [Pattern matching](https://www.postgresql.org/docs/18/functions-matching.html) - regular expressions in Postgres
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/hybrid-search) - the generated manual and the spelling test
+
+### Further Reading
+- [Three chunking strategies tested](/blog/rag-chunking-strategies-tested) - why a code can lose its meaning when text is cut
+- [How many test questions you need](/blog/rag-evaluation-dataset-size) - for the questions that are not about codes
+
+---
+
+~Seb 👊

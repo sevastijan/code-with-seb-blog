@@ -1,0 +1,229 @@
+---
+title: 'Python for Node.js Developers: What Actually Differs'
+date: '2026-12-28'
+category: 'Development'
+tags: ['python', 'nodejs', 'typescript', 'uv', 'backend']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Python for Node.js developers who already know how to program: uv instead of npm, type hints that nothing enforces, and 12 expressions that behave differently.'
+---
+
+Python for Node.js developers is mostly familiar: modules, async/await, JSON, a package manager with a lock file. Four things will surprise you: type hints are not checked when the code runs, some values behave differently, a project can hold only one version of a package, and async code does not start by itself.
+
+This guide skips loops and functions. It covers what I checked by running the same code in Python 3.15 and Node.js 22, and the [scripts are in the repository](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/python-for-node).
+
+This is part 1 of a three-part series. Part 2 is about [asyncio and the event loop](/blog/python-asyncio-for-node-developers), and part 3 compares [FastAPI with Express](/blog/fastapi-vs-express).
+
+## The tools you already know, under new names
+
+| Node.js | Python | Note |
+|---|---|---|
+| `npm`, `nvm` | `uv` | Also installs Python itself |
+| `package.json` | `pyproject.toml` | Same role |
+| `package-lock.json` | `uv.lock` | Commit it |
+| `node_modules` | `.venv` | Created for each project |
+| `npx tool` | `uvx tool` | Runs a tool without installing it |
+| `tsc --noEmit` | `mypy`, `pyright` or `ty` | A separate tool, never part of the run |
+| ESLint, Prettier | `ruff` | One tool for both |
+| Zod | Pydantic | Checks data at run time |
+| Vitest, Jest | `pytest` | Tests are plain functions with `assert` |
+| Express, Fastify | FastAPI | See part 3 |
+
+Older tutorials use `pip`, `venv`, `pyenv` and `requirements.txt`. They still work. For a new project, [uv](https://docs.astral.sh/uv/) replaces all four and feels like npm.
+
+## Start a project with uv
+
+```bash
+uv init shop --python 3.15
+cd shop
+uv add fastapi
+uv add --dev pytest ruff pyright
+uv run python -c "import fastapi; print(fastapi.__version__)"
+```
+
+`uv add` writes the dependency to `pyproject.toml`, resolves the lock file and installs into `.venv`. `uv run` uses that environment, so you never have to activate anything. The documentation says to [commit the lock file](https://docs.astral.sh/uv/guides/projects/), exactly as you do with npm.
+
+**Do not install packages globally.** Without a project environment, Python finds packages in one shared place, and two projects start to overwrite each other's versions. If you only use `uv add` and `uv run`, this cannot happen.
+
+## One version of a package, for everyone
+
+This is the biggest practical difference. In Node.js, two dependencies can each bring their own version of a third package, because `node_modules` can be nested. Python has one flat environment, so each package exists once.
+
+When two requirements disagree, the installation fails. I asked for an old Pydantic next to a current FastAPI:
+
+```text
+$ uv add 'pydantic<2'
+error: Failed to add dependencies
+  cause: No solution found when resolving dependencies
+  cause: Because fastapi>=0.169.1 depends on pydantic>=2.9.0 and your project
+         depends on fastapi>=0.169.1, we can conclude that your project
+         depends on pydantic>=2.9.0.
+```
+
+It is annoying on that day, and helpful later. You never ship three copies of a library or compare objects from two versions of the same class. The price is that one unmaintained package can hold back an upgrade, so look at how alive a dependency is before you add it.
+
+## Type hints do nothing at run time
+
+TypeScript will not compile a wrong type if you make the check part of the build. Python runs the file and ignores the hints:
+
+```python
+def price(amount: int) -> int:
+    return amount * 2
+
+print(price("5"))
+```
+
+The output is `55`, a string repeated twice. No error and no warning.
+
+A type checker does find it. I ran three of them on this file, and all reported the same line:
+
+| Checker | Message |
+|---|---|
+| `mypy --strict` | Argument 1 to "price" has incompatible type "str"; expected "int" |
+| `pyright` | "Literal['5']" is not assignable to "int" |
+| `ty` | Expected `int`, found `Literal["5"]` |
+
+So the rule is the same as with TypeScript, only less visible: **the checker must run in CI, or the types are comments.** Pick one and make it strict from the first day.
+
+For data from outside, use [Pydantic](https://pydantic.dev/docs/validation/latest/). It reads the same hints and validates the values, which is the job [Zod does in TypeScript](/blog/zod-typescript-validation-complete-guide). There is one trap: Pydantic converts the string `"7"` to a number by default. Part 3 shows how to turn that off.
+
+## Twelve expressions that behave differently
+
+I ran each of these in both languages:
+
+| Expression | Python | JavaScript |
+|---|---|---|
+| Is an empty list true? | No | Yes |
+| Is an empty object or dict true? | No | Yes |
+| `"5" + 2` | TypeError | `"52"` |
+| `"5"` times 2 | `"55"` | `10` |
+| Reading a missing key | KeyError | `undefined` |
+| `-7 % 3` | `2` | `-1` |
+| Round 2.5 | `2` | `3` |
+| 2 to the power 53, plus 1 | 9007199254740993 | 9007199254740992 |
+| `[1, 2] == [1, 2]` | `True` | `false` |
+| Sort `[10, 9, 1]` | `[1, 9, 10]` | `[1, 10, 9]` |
+| Three functions made in a loop, returning the counter | `[2, 2, 2]` | `[0, 1, 2]` |
+| Length of a two-person emoji | `3` | `5` |
+
+Some of these are improvements: integers have no limit, sorting works on numbers, and lists compare by content. Three of them cause bugs.
+
+### Empty collections are false
+
+`if items:` means "if there is at least one item". In JavaScript, `if (items)` means "if items is set". When you port code, a check that should separate "no value" from "empty list" needs to be explicit:
+
+```python
+if items is None:
+    raise ValueError("items were not loaded")
+```
+
+### Rounding goes to the even number
+
+`round(2.5)` is 2, and `round(3.5)` is 4. For money, use the `decimal` module and choose the rounding yourself.
+
+### Functions in a loop share the variable
+
+A `for` loop in Python does not create a new variable for each turn. Every function made in the loop sees the last value. Bind the value when you create the function:
+
+```python
+handlers = [lambda i=i: i for i in range(3)]
+```
+
+## The default argument that remembers
+
+This one deserves its own section, because every newcomer meets it:
+
+```python
+def add(item, items=[]):
+    items.append(item)
+    return items
+
+add("a")
+add("b")
+```
+
+The second call returns `['a', 'b']`. In JavaScript the same function returns `['b']`.
+
+Python creates the default value once, when it defines the function. JavaScript creates it on every call. In a server, that list is shared by all requests, so one user's data can appear in another user's response.
+
+The fix is a habit:
+
+```python
+def add(item, items: list | None = None):
+    items = [] if items is None else items
+    items.append(item)
+    return items
+```
+
+The linter remembers it for you. `ruff` 0.16 reported it without any configuration, as rule [`B006`](https://docs.astral.sh/ruff/rules/mutable-argument-default/).
+
+## Errors instead of undefined
+
+JavaScript keeps going with `undefined`, and the failure appears three functions later. Python stops at the line with the problem: a missing key is a `KeyError`, and a missing attribute is an `AttributeError`.
+
+You will write more explicit code because of it:
+
+- `order["id"]` when the key must exist, and an exception is right.
+- `order.get("note")` when it may be missing. You get `None`.
+- `order.get("note", "")` when you have a default.
+
+There is only `None`, no second empty value. There is also no optional chaining, so `order?.customer?.name` has no short version. A Pydantic model or a dataclass at the edge of the system removes most of the need for it.
+
+## Speed: slower code, and threads that help only sometimes
+
+I counted the prime numbers below 200,000 with the same simple loop. These are the best of three runs, on 4 cores:
+
+| Run | One task | Four tasks in four threads |
+|---|---|---|
+| Node.js 22 | 0.012 s | Needs worker threads |
+| Python 3.15 | 0.20 s | 0.82 s |
+| Python 3.15, free-threaded build | 0.22 s | 0.22 s |
+
+Python was about 17 times slower in this loop. It is close to a worst case: pure number work in Python itself. Real programs spend most of their time in the database, on the network, or in libraries written in C and Rust.
+
+The second column is the interesting one. In the normal build, a global lock lets only one thread run Python code at a time, so four threads took as long as four tasks in a row. The [free-threaded build](https://docs.python.org/3/howto/free-threading-python.html) removes the lock, and four tasks took as long as one.
+
+Install it with `uv python install 3.15t`, and check that your dependencies support it. For most web services the normal build is still the right choice, and you use more cores by starting more processes, as with Node.js.
+
+## Small things to know on day one
+
+- **Imports run the file.** The first `import` executes the whole module, like in Node.js. Put code for direct execution under `if __name__ == "__main__":`.
+- **Folders are packages.** `from shop.orders import create` follows folders and files. There are no `../..` paths.
+- **Names use `snake_case`**, and classes use `PascalCase`. A leading underscore means "private", and nothing enforces it.
+- **`with` closes things.** It is the counterpart of `try` and `finally`, or of `using` in TypeScript.
+- **List comprehensions replace `map` and `filter`:** `[o.id for o in orders if o.paid]`.
+- **There is no `await` at the top level** of a file. You start async code with `asyncio.run(main())`.
+
+The last point hides the largest difference of all. In Python, calling an async function does not start it.
+
+## When to choose Python, and when to stay
+
+Choose Python when the library you need lives there: machine learning, data processing, most tools for language models. Agent frameworks are a typical case, and [LangChain and LangGraph](/blog/langchain-vs-langgraph) are developed with Python first.
+
+Stay with Node.js when you share types and code with a frontend, or when nothing in Python attracts you except curiosity. Two languages mean two pipelines, two sets of dependencies and two on-call skills.
+
+If both are true, keep the Python part small and put an HTTP API or [a queue](/blog/redis-streams-practical-guide-vs-kafka) between them.
+
+## The short version
+
+Use uv, run a type checker in CI, never use a list or a dict as a default argument, and write `is None` when you mean "not set". Expect one version of each package, and errors where JavaScript gave you `undefined`.
+
+Next: [asyncio for people who know promises](/blog/python-asyncio-for-node-developers), where the same keywords do something else.
+
+## References
+
+### Sources
+- [uv: working on projects](https://docs.astral.sh/uv/guides/projects/) - project files, lock file and commands
+- [Python tutorial: default argument values](https://docs.python.org/3/tutorial/controlflow.html#default-argument-values) - the default is evaluated once
+- [Python: free threading](https://docs.python.org/3/howto/free-threading-python.html) - the build without the global lock
+- [Ruff rule B006](https://docs.astral.sh/ruff/rules/mutable-argument-default/) - mutable default arguments
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/python-for-node) - every expression and measurement from this article
+
+### Further Reading
+- [What is new in Python 3.15](https://docs.python.org/3/whatsnew/3.15.html) - lazy imports, UTF-8 by default and more
+- [Pydantic documentation](https://pydantic.dev/docs/validation/latest/) - models, conversion and strict mode
+
+---
+
+~Seb 👊

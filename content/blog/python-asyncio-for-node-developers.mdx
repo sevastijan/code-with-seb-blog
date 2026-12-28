@@ -1,0 +1,265 @@
+---
+title: 'Python asyncio for Node.js Developers: Same Words, Other Rules'
+date: '2026-12-28'
+category: 'Development'
+tags: ['python', 'asyncio', 'nodejs', 'concurrency', 'backend']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Python asyncio looks like promises and works differently. Tests of what starts, what gets cancelled, what is lost without an error, and what blocks the loop.'
+---
+
+Python asyncio has the same keywords as JavaScript and different rules. Calling an async function does not start it. A failed `gather` does not stop the other jobs, while a `TaskGroup` cancels them. Errors in background tasks do not end the process. And one synchronous library call freezes everything.
+
+I ran each case in Python 3.15 and, where it made sense, in Node.js 22. The [scripts are in the repository](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/python-for-node/loop).
+
+This is part 2 of a three-part series. Part 1 covers [Python for Node.js developers](/blog/python-for-node-developers), and part 3 compares [FastAPI with Express](/blog/fastapi-vs-express).
+
+## Promises and coroutines at a glance
+
+| JavaScript | Python | Difference |
+|---|---|---|
+| `fetchUser()` | `asyncio.create_task(fetch_user())` | A bare call starts nothing |
+| `Promise.all([a(), b()])` | `asyncio.TaskGroup` | A failure cancels the others |
+| `Promise.allSettled` | `asyncio.gather` with `return_exceptions=True` | Exceptions are in the results |
+| `AbortSignal.timeout(200)` | `asyncio.timeout(0.2)` | Works with any awaited code |
+| `setTimeout` as a promise | `asyncio.sleep` | Seconds, not milliseconds |
+| Worker threads | `asyncio.to_thread` or a process pool | Threads are for blocking I/O |
+
+## Calling an async function does not start it
+
+In JavaScript, a call starts the work and gives you a promise. This code takes half a second, because both requests run at once:
+
+```javascript
+const a = fetchUser('a'); // starts now
+const b = fetchUser('b'); // starts now
+await a;
+await b;
+```
+
+The same code in Python takes a full second:
+
+```python
+a = fetch_user("a")  # nothing happens
+b = fetch_user("b")  # nothing happens
+await a              # starts here, and finishes
+await b              # only now starts the second one
+```
+
+A call gives you a **coroutine object**, which is a function waiting to be run. To start it, wrap it in a task:
+
+```python
+a = asyncio.create_task(fetch_user("a"))
+b = asyncio.create_task(fetch_user("b"))
+await a
+await b
+```
+
+With tasks, my test went from 1.0 to 0.5 seconds. This mistake is easy to miss in a port from Node.js, because the result is correct and only slow.
+
+If you forget `await` completely, the function never runs. Python prints `RuntimeWarning: coroutine 'save' was never awaited`, but only as a warning. Turn it into a failure in your tests, and let the type checker look for unused coroutines.
+
+## When one job fails
+
+Take three jobs: charging a card fails after 0.1 seconds, while an e-mail and a shipment would need 0.2 and 0.3.
+
+With `gather`, you get the error, and the other two continue:
+
+```text
+gather
+  caught charge failed
+  email finished
+  ship finished
+```
+
+That is the behaviour of `Promise.all`. The customer gets an e-mail about an order that was not paid.
+
+With a [`TaskGroup`](https://docs.python.org/3/library/asyncio-task.html#task-groups), the others are cancelled:
+
+```python
+try:
+    async with asyncio.TaskGroup() as group:
+        group.create_task(charge(order))
+        group.create_task(send_email(order))
+        group.create_task(ship(order))
+except* ValueError as errors:
+    log.warning("payment failed: %s", errors.exceptions)
+```
+
+```text
+TaskGroup
+  ship cancelled
+  email cancelled
+  caught (ValueError('charge failed'),)
+```
+
+The block ends only when every task has ended, so nothing keeps running behind your back. JavaScript has no built-in equivalent. Make `TaskGroup` your default and use `gather` with `return_exceptions=True` when you want every result, including the failures.
+
+Note the star in `except*`. Several tasks can fail at once, so the group raises an `ExceptionGroup`, and a normal `except ValueError` does not match it.
+
+Cancelling is not a rollback. If the e-mail was already sent, it stays sent. For steps in several systems you need [a saga with compensating steps](/blog/saga-pattern-compensating-transactions), or at least the right order.
+
+## A timeout that really stops the work
+
+In JavaScript, a common timeout is `Promise.race`. The race ends, and the slow work goes on. My test printed "timeout" and then "work finished anyway".
+
+In Python, a timeout cancels the code inside:
+
+```python
+try:
+    async with asyncio.timeout(0.2):
+        await load_report()
+except TimeoutError:
+    return cached_report()
+```
+
+The function gets a `CancelledError` at its current `await`. Its `finally` blocks run, so connections are closed. You do not have to pass a signal through every layer, which is what `AbortController` requires.
+
+There is one way to break it: catching the cancellation. I put a retry loop inside a 0.2 second timeout:
+
+| Handler inside the loop | Result |
+|---|---|
+| `except Exception` | `TimeoutError` after 0.2 s, as expected |
+| `except BaseException` or a bare `except:` | No timeout reported, finished after 1.2 s |
+
+`CancelledError` is not a subclass of `Exception`, exactly so that ordinary handlers do not catch it. If you need to react to a cancellation, use `finally`, or catch it and `raise` it again.
+
+## Background tasks: two ways to lose them
+
+In Node.js, an unhandled rejection ends the process by default. My test exited with code 1. It is brutal, and you notice it.
+
+Python does the opposite. A task failed in the background, and the program went on:
+
+```text
+still running, nothing logged so far
+Task exception was never retrieved
+RuntimeError: background job failed
+```
+
+The message appeared only when the task object was released. If you keep the task in a list, as a server often does, you may see it at shutdown or never.
+
+The second way is stranger. The event loop [keeps only weak references to tasks](https://docs.python.org/3/library/asyncio-task.html#asyncio.create_task), so a task that nobody holds can be garbage collected before it ends. I started 100 tasks for each case and ran the garbage collector:
+
+| 100 background tasks | Lost |
+|---|---|
+| Kept in a set | 0 |
+| Not kept, waiting for a reply that only they know about | 100 |
+| Not kept, waiting for a timer | 0 |
+
+Most tasks wait for a timer or a socket, and the loop holds those. So the code works for months, until one task waits for something else. The cure for both problems is a small helper:
+
+```python
+background: set[asyncio.Task] = set()
+
+def run_in_background(coroutine):
+    task = asyncio.create_task(coroutine)
+    background.add(task)
+    task.add_done_callback(finish)
+
+def finish(task):
+    background.discard(task)
+    if not task.cancelled() and task.exception():
+        log.error("background task failed", exc_info=task.exception())
+```
+
+If the work must survive a restart, a background task is the wrong tool in both languages. Write it down first, for example with [a transactional outbox](/blog/transactional-outbox-postgres).
+
+## One blocking call stops everything
+
+This rule is the same as in Node.js: one thread runs the loop, and blocking it blocks everyone. The difference is how easy it is to do. Node.js libraries are asynchronous almost without exception. In Python, half of the ecosystem is not: `requests`, `time.sleep`, many database drivers and SDKs.
+
+I ran one second of work next to a 5 ms timer and measured the timer's worst delay, three times:
+
+| One second of | Worst delay of the timer |
+|---|---|
+| `await asyncio.sleep(1)` | below 3 ms |
+| `time.sleep(1)` in an async function | 999 ms |
+| `await asyncio.to_thread(time.sleep, 1)` | 1 ms or less |
+| A calculation in an async function | 1,000 ms |
+| The calculation in `to_thread` | 5 to 11 ms |
+| The calculation in a process pool | below 1 ms |
+
+`async def` in front of a function does not make its content asynchronous. A blocking library stays blocking.
+
+What to do, in this order:
+
+1. **Use an async library.** `httpx` or `aiohttp` instead of `requests`, `asyncpg` or the async mode of `psycopg` for PostgreSQL.
+2. **No async version? Use `asyncio.to_thread`.** It moves the call to a thread, and waiting for I/O releases the global lock.
+3. **Heavy calculation? Use a process pool.** A thread keeps the loop alive, but both compete for the same lock. That is where the 5 to 11 ms come from, and it gets worse with more threads.
+
+Python 3.14 also added an `InterpreterPoolExecutor`, which runs code in separate interpreters inside one process. In my test it kept the loop as free as a process pool did.
+
+## Find the blocking call
+
+Python has a detector built in. Run the program with [debug mode](https://docs.python.org/3/library/asyncio-dev.html#debug-mode) on:
+
+```bash
+PYTHONASYNCIODEBUG=1 uv run python app.py
+```
+
+Everything that holds the loop for more than 100 ms is logged:
+
+```text
+Executing <Task finished name='Task-1' coro=<handler() done, ...> took 0.300 seconds
+```
+
+Use it in development and in tests, since it slows the program down.
+
+For a process that hangs, Python 3.14 and newer can show the tree of tasks from outside, without a restart:
+
+```bash
+python -m asyncio pstree 4242
+```
+
+```text
+└── (T) Task-1
+    └──  main app.py:5
+        └──  TaskGroup.__aexit__ taskgroups.py:75
+            └── (T) order-1
+                └──  handle_order app.py:3
+                    └──  query app.py:2
+```
+
+You see that `order-1` waits in `query`. I shortened the paths here. The name comes from `create_task(..., name="order-1")`, so name your tasks. The command reads the memory of another process, so in production it may need extra permissions.
+
+## Limit the concurrency
+
+A thousand tasks are cheap. A thousand connections to someone's API are not. Where you would use `p-limit` in Node.js, Python has a semaphore in the standard library:
+
+```python
+limit = asyncio.Semaphore(10)
+
+async def fetch_page(url):
+    async with limit:
+        return await client.get(url)
+```
+
+Create it once and share it. A semaphore made inside the function limits nothing.
+
+## Rules to take with you
+
+- A call creates a coroutine, and a task starts it.
+- `TaskGroup` by default, `gather` with `return_exceptions=True` for "give me everything".
+- `asyncio.timeout` around every call to another system.
+- Never swallow `CancelledError`.
+- Keep a reference to every background task, and log its exception.
+- Check each library: if it does not say `await`, it goes to `to_thread`.
+
+The last rule decides how fast your web server is. In [part 3](/blog/fastapi-vs-express), a single wrong keyword makes 100 requests take 10 seconds instead of a tenth of one.
+
+## References
+
+### Sources
+- [Coroutines and tasks](https://docs.python.org/3/library/asyncio-task.html) - task groups, `gather`, timeouts and references to tasks
+- [Developing with asyncio](https://docs.python.org/3/library/asyncio-dev.html) - debug mode and blocking code
+- [Node.js: unhandledRejection](https://nodejs.org/api/process.html#event-unhandledrejection) - an unhandled rejection becomes an uncaught exception
+- [What is new in Python 3.14](https://docs.python.org/3/whatsnew/3.14.html) - task inspection and the interpreter pool
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/python-for-node) - the scripts behind every table
+
+### Further Reading
+- [A conceptual overview of asyncio](https://docs.python.org/3/howto/a-conceptual-overview-of-asyncio.html) - how the loop, coroutines and tasks fit together
+- [How the V8 engine runs JavaScript](/blog/v8-engine-javascript-internals-guide) - the other side of the comparison
+
+---
+
+~Seb 👊
