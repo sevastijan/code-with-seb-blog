@@ -27,8 +27,18 @@ export async function retry(call, { attempts = 3, baseMs = 500, capMs = 8000, at
 
 /** Allows one retry for every ten requests, and a few in reserve. */
 export class RetryBudget {
-  #tokens;
-  constructor({ ratio = 0.1, max = 10 } = {}) { this.ratio = ratio; this.max = max; this.#tokens = max; }
-  onRequest() { this.#tokens = Math.min(this.max, this.#tokens + this.ratio); }
-  take() { if (this.#tokens < 1) return false; this.#tokens--; return true; }
+  #saved;
+  constructor({ requestsPerRetry = 10, maxRetries = 10 } = {}) {
+    this.price = requestsPerRetry;
+    this.max = requestsPerRetry * maxRetries;
+    this.#saved = this.max;
+  }
+  onRequest() {
+    this.#saved = Math.min(this.max, this.#saved + 1);
+  }
+  take() {
+    if (this.#saved < this.price) return false;
+    this.#saved -= this.price;
+    return true;
+  }
 }
