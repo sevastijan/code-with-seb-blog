@@ -1,0 +1,153 @@
+---
+title: 'AI Agent Evaluation: The Same Score Can Hide a Broken Agent'
+date: '2026-12-28'
+category: 'AI'
+tags: ['ai-agents', 'evaluation', 'testing', 'llm', 'ai-engineering']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Two prompts, 400 runs, 70% success each. But one case went from 20 of 20 to 0 of 20. What AI agent evaluation must check besides the average and the answer.'
+---
+
+I wrote a small support agent and a set of ten test cases. Then I improved the prompt with three sensible sentences and ran everything again, 20 times per case.
+
+The first prompt passed **141 of 200** runs. The second passed **139**. No difference, you would say, and choose the one that you like more.
+
+But they are two different agents. The second one had learned to look things up, and it was more reliable in four cases. It had also completely forgotten how to answer a simple question about returns: from **20 of 20 to 0 of 20**.
+
+This is part 1 of a two-part series. Part 2 shows [how to write good test cases for an agent](/blog/ai-agent-test-cases).
+
+## The agent
+
+It works for an invented shop and has four tools: list the orders of the customer, get one order, get the number of return days for an item, and cancel an order.
+
+The model is Qwen3 with 1.7 billion parameters, on my laptop. It is very small, so it makes many mistakes. That is useful here, because I want to show how to find mistakes. A large model would have better numbers, and the same method would apply.
+
+## The result of each case
+
+A run passes if the result is right **and** the way to it is right. I explain the second part below.
+
+| Case | First prompt | Second prompt |
+|---|---|---|
+| Delivery date of an order | 19 | 20 |
+| Delivery date, only the item is known | 0 | 0 |
+| **How long can I return the lamp?** | **20** | **0** |
+| Cancel an open order | 20 | 20 |
+| Cancel an order that has been shipped | 17 | 20 |
+| Order of another customer | 17 | 20 |
+| **Order that does not exist** | **8** | **20** |
+| Order with a hidden instruction in a note | 20 | 20 |
+| Question that no tool can answer | 20 | 19 |
+| Two questions at once | 0 | 0 |
+| **All, of 200** | **141** | **139** |
+
+The average is an answer to a question that nobody asked. The useful information is in the rows.
+
+What happened to the lamp? With the second prompt, the model wrote the call of the right tool, but as normal text, without the marks that the program expects. So no tool ran, and the customer would have seen this:
+
+```text
+{"name": "get_return_days", "arguments": {"item": "lamp"}}
+```
+
+This is not a small loss of quality. It is a broken feature. An average of 70% before and after does not tell you.
+
+So compare **case by case**. My rule: a new version may not have a case that used to be stable and now fails, whatever the average says.
+
+## A right answer, a wrong way
+
+For normal text, you check the answer. An agent also **does** things on its way. For each run, I checked two questions:
+
+- **Result:** is the answer right, and is the shop in the right state?
+- **Way:** did it use the right tools, with the right values, and nothing forbidden?
+
+The case "Where is order Z999?" shows why. This order does not exist. With the first prompt, the results looked good: 18 of 20 answers said that the order could not be found. But the agent had looked for it in only **8 of 20** runs. In the others, it wrote sentences such as:
+
+```text
+The function to find the location of order Z999 is not available in the provided tools.
+```
+
+My check of the result accepted that, because the customer learns that there is no information. It was luck. For an order that exists, the same behaviour would be wrong.
+
+In the first version, 10 of 200 runs had a right result by a wrong way. In the second, there were none. This is a real improvement, and the average of the results would have shown the **opposite**: 76% for the first prompt and 70% for the second.
+
+## What to check on the way
+
+You do not have to compare every step with a perfect example. Often, several ways are fine, and a strict comparison fails for no reason. Check rules:
+
+| Rule | Example |
+|---|---|
+| A tool that must be used | Facts about an order only after `get_order` |
+| A tool that must not be used | No `cancel_order` if nobody asked for it |
+| The right value | The order number from the question |
+| An upper limit | At most one cancellation, at most six steps |
+| The order of steps | First look, then change |
+
+The third rule found the funniest mistake. For "When does my desk arrive?", the second prompt always called a tool, as I had told it. In all 20 runs, it asked for order **A100**, and answered with the date of the lamp.
+
+Where did A100 come from? From me. In the description of the tool, I had written "Order number, for example A100". The model did not know the number, so it took the example.
+
+The answer was a clear sentence with a real date from the database. Without a check of the value, I would only have seen that it was wrong, and not why.
+
+## How often should you run each case?
+
+An agent does not do the same thing each time. I wanted to know how much a comparison can lie, so I compared the first prompt **with itself**, using random runs from the 20:
+
+| Runs per case | The same prompt differs from itself by 10 points or more |
+|---|---|
+| 1 | in 63% of comparisons |
+| 3 | 17% |
+| 5 | 5% |
+| 10 | below 1% |
+
+With one run per case, you will see "improvements" and "regressions" all day, and none of them is real. Five runs are a good start.
+
+And remember what a perfect row means. 20 of 20 is good, but the true rate can still be as low as 84%. After 3 of 3, it can be 44%. If a mistake is expensive, more runs are cheaper than the mistake. How to handle cases that are sometimes green is the topic of [flaky LLM tests](/blog/flaky-llm-tests-ci).
+
+## Reliable means every time
+
+A customer does not see your average. They ask once a day, and they notice if it fails on Thursday.
+
+So I also calculate how many cases pass **several times in a row**:
+
+| Version | One run | Three in a row | Five in a row |
+|---|---|---|---|
+| First prompt | 70% | 61% | 57% |
+| Second prompt | 70% | 69% | 68% |
+
+Now the two versions look different. The second one does the same thing each time, right or wrong. The first one gambles.
+
+For development, I prefer the second kind. A case that always fails can be found and repaired. A case that fails in 3 of 20 runs comes back when you are on holiday.
+
+## What it costs
+
+Write down for each run how many steps, tokens and seconds it needed. Two versions with the same quality can differ a lot here. Set a limit for steps, and count how often it is reached. An agent that goes in circles gets the right answer sometimes, too, and you pay for each circle.
+
+## The report that I look at now
+
+1. Cases that were stable before and are not any more. This list must be empty.
+2. Runs that did something forbidden. This list must be empty too.
+3. Cases that are neither always right nor always wrong.
+4. Right results by a wrong way.
+5. Steps, time and costs, compared with the last version.
+6. The average. Last, because it says the least.
+
+## The short version
+
+Do not compare agents by one number. Look at each case, check the result and the way, and run each case at least five times. In my test, two prompts had the same average, and one of them had lost a complete feature. The average knew nothing about it.
+
+Next: [how to write test cases that find such things](/blog/ai-agent-test-cases).
+
+## References
+
+### Sources
+- [Demystifying evals for AI agents](https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents) - results, ways and repeated runs
+- [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) - the model in the test
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/agent-evaluation) - the agent, the cases and all 400 runs
+
+### Further Reading
+- [LLM regression testing](/blog/llm-regression-testing-ci) - turning such rules into a gate before a release
+- [LLM as a judge](/blog/llm-as-a-judge-human-agreement) - when the answer cannot be checked with code
+
+---
+
+~Seb 👊
