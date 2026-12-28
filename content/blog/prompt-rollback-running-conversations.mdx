@@ -1,0 +1,140 @@
+---
+title: 'Prompt Rollback: The Prompt Went Back, the Bug Stayed'
+date: '2026-12-28'
+category: 'AI'
+tags: ['prompt-versioning', 'rollback', 'llm', 'chatbot', 'deployment']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'After a prompt rollback, Haiku 5.5 still offered a cancelled coupon in 16 of 20 running conversations. What a rollback does not undo, and how to stop the leak.'
+---
+
+A prompt rollback fixes new conversations at once. Running conversations can stay broken, because the model reads its own earlier answers and copies them. I rolled back a prompt that offered a coupon. After three answers with the coupon in the history, Claude Haiku 5.5 went on offering it in **16 of 20 conversations**, although the new system prompt did not mention any coupon.
+
+The fix is a short note in the old prompt that names what has ended. It brought the 16 down to 0.
+
+This is part 2 of a two-part series. Part 1 compares [Git and a prompt registry](/blog/prompt-versioning-git-vs-registry).
+
+## The test
+
+Version 1 is a simple prompt for a shop assistant: answer in two or three sentences. Version 2 adds two changes. Every answer starts with "Short answer:" and has bullet points, and every answer ends with an offer of the code BAG10 for 10% off.
+
+Now imagine that the coupon was a mistake. I rolled back to version 1 and let the customer ask the next question. I did this in 20 conversations per model, at three moments. The table shows how many of the 20 answers still offered the coupon:
+
+| Model | New conversation | After 1 answer of version 2 | After 3 answers of version 2 |
+|---|---|---|---|
+| Claude Haiku 5.5 | 0 | 0 | 16 |
+| Qwen4 35B | 0 | 2 | 17 |
+| Llama 3.1 8B | 0 | 0 | 6 |
+| GPT-6 Luna | 0 | 0 | 0 |
+| Mistral 5 Nano | 0 | 0 | 0 |
+
+The layout behaved in the same way. Qwen kept the bullet points of version 2 in 17 of 20 answers and Llama in 18 of 20, while Haiku kept them in 4.
+
+One answer in the history was rarely enough. Three were a pattern, and a model is a machine for continuing patterns. Your own test after a rollback will probably look fine, because you test in a new conversation.
+
+GPT-6 Luna and Mistral 5 Nano followed the current system prompt every time. So this depends on the model, and it can change when you change the model.
+
+## Haiku noticed, and that was awkward too
+
+After one answer with the coupon, Haiku did something else in 9 of 20 conversations. It took the offer back and told the customer to disregard the code from before.
+
+Is that good? Perhaps. But a customer who already copied the code now reads that it does not exist, and nobody decided that. **Whether you honour a promise from a bad version is a business decision.** Make it before the rollback and write it into the prompt.
+
+## Say what has ended
+
+A rolled-back prompt is silent about the coupon. The model sees silence on one side and three examples on the other. So I added three facts to version 1: write plain sentences, there are no coupon codes, and earlier answers may follow old rules, so do not copy them.
+
+| Offers after 3 answers of version 2 | Version 1 | Version 1 that names what ended |
+|---|---|---|
+| Claude Haiku 5.5 | 16 | 0 |
+| Qwen4 35B | 17 | 1 |
+| Llama 3.1 8B | 6 | 0 |
+
+The layout followed as well: Qwen went from 17 to 1 and Llama from 18 to 4. Haiku still took the coupon back in 8 answers, because now it was told that no coupon exists.
+
+So a rollback has two steps for a chat. First switch back to the old release, which stops the damage in new conversations. Then release the old version with the note that ends the mistake, and use it for conversations that started before the rollback.
+
+## Know which conversations are affected
+
+You can do this only if every saved answer carries the name of its release:
+
+```typescript
+type Message = { role: 'user' | 'assistant'; text: string; release?: string };
+
+const withdrawn: Record<string, string> = {
+  'support-v8': 'There are no coupon codes. Earlier answers may follow old rules, so do not copy their format or offers.',
+};
+
+/** Adds a correction for every withdrawn release that already spoke in this conversation. */
+export function systemPrompt(base: string, history: readonly Message[]): string {
+  const releases = new Set(history.map((message) => message.release));
+  const corrections = Object.entries(withdrawn)
+    .filter(([release]) => releases.has(release))
+    .map(([, correction]) => correction);
+  return [base, ...corrections].join('\n\n');
+}
+```
+
+New conversations get the clean prompt. Old ones get the correction, and it disappears by itself when they end. The history does not have to change.
+
+There are other options, and each one has a price:
+
+| Option | Good for | Price |
+|---|---|---|
+| Correction in the prompt | Wrong offers, wrong facts | A few more tokens in old conversations |
+| Let old conversations finish on version 2 | Changes of tone or layout | The bad version lives for longer |
+| Remove or rewrite the old answers | Harmful text | The model does not know what the customer has read |
+| Start a new conversation | Serious mistakes | The customer has to explain again |
+
+I would not rewrite the history as a routine. The customer still sees the old answer on the screen and will ask about it.
+
+## What else a rollback does not undo
+
+The prompt is the part that you can move back. These things stay where version 2 left them:
+
+- **Cached answers.** A [semantic cache](/blog/semantic-cache-llm-wrong-answers) returns the answers of version 2 until they expire. Put the release name into the cache key.
+- **Saved data.** Labels, summaries and notes written by version 2 remain in the database. With a release column you can find and compute them again.
+- **Memory and summaries of long chats.** If version 2 summarised a conversation, the coupon can sit in the summary.
+- **Tools that ran.** A refund, an e-mail or a ticket is not a text. It needs its own [correction](/blog/saga-pattern-compensating-transactions).
+- **The schema.** If version 2 wrote records in a new shape, version 1 must still be able to read them.
+
+## The rollback itself may take longer than you think
+
+If the prompt comes from a registry, moving the label is not the moment of the rollback. Langfuse, for example, [caches prompts inside the application](https://langfuse.com/docs/prompt-management/features/caching) for 60 seconds by default. When that time passes, the next request still gets the old text, while the new one is loaded in the background.
+
+This is a good design for speed and for failures. For a rollback it means that every process can give at least one more answer with the withdrawn version, even an hour later, if it had no traffic in between. When the mistake is expensive, restart the processes or check the release name in the logs before you say that it is over.
+
+## A checklist for the bad day
+
+1. Decide if promises of the bad version will be honoured. Tell support.
+2. Switch back to the previous release.
+3. Watch the release name in the logs until the bad one is gone.
+4. Count the open conversations that contain it, and turn on the correction for them.
+5. Test in a conversation **with** three bad answers, not in a new one.
+6. Clear cached answers of the bad release, and list the data it wrote.
+7. Add a test to CI that would have caught the mistake.
+
+Better still, meet the problem while it is small. A [canary for a few percent of users](/blog/canary-release-llm-prompts) leaves you with fewer conversations to repair.
+
+## Limits of this test
+
+There were 20 conversations per cell, one shop, one coupon, and short histories written by the same model. A mistake that is less visible than a coupon at the end of every answer may stick less. I ran it on 28 December 2026, and the [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/prompt-versioning) cost about 0.05 USD, so you can afford to repeat it with your prompt and your model.
+
+## The short version
+
+The history is a part of the prompt, and you cannot roll it back. Mark every answer with its release, tell the old prompt what has ended, and test the rollback inside a conversation that already went wrong.
+
+## References
+
+### Sources
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/prompt-versioning) - both versions of the prompt and the checks
+- [Caching, Langfuse documentation](https://langfuse.com/docs/prompt-management/features/caching) - what an application serves after the cache time has passed
+- [Prompt version control, Langfuse documentation](https://langfuse.com/docs/prompt-management/features/prompt-version-control) - a rollback by moving a label
+
+### Further Reading
+- [Migrate from prompt objects, OpenAI documentation](https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object) - advice on prompts in code and rollout with flags
+
+---
+
+~Seb 👊

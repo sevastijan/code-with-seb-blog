@@ -1,0 +1,141 @@
+---
+title: 'Prompt Versioning: Git or a Prompt Registry?'
+date: '2026-12-28'
+category: 'AI'
+tags: ['prompt-versioning', 'prompt-management', 'llm', 'git', 'testing']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Prompt versioning in Git is the right default. When a prompt registry pays off, what OpenAI closing its own one teaches, and which edits really change answers.'
+---
+
+Keep prompts in Git, next to the code that calls the model. You get history, review, tests and a rollback without a new tool. Add a prompt registry when people who do not deploy code must change prompts, or when a change has to go live in seconds. Even then, keep a copy of the text in your repository.
+
+There is a fresh reason for the copy. **OpenAI shut down its own prompt registry on 30 November 2026** and told its users to move prompts into code.
+
+This is part 1 of a two-part series. Part 2 shows why [a prompt rollback does not fix running conversations](/blog/prompt-rollback-running-conversations).
+
+## What a registry is
+
+A prompt registry is a service that stores prompts outside your code. The application asks for a prompt by name, for example `support-answer` with the label `production`, and gets the text back. Somebody can publish version 13 in a web panel, move the label, and the application uses it without a deploy.
+
+[Langfuse](https://langfuse.com/docs/prompt-management/features/prompt-version-control) and [MLflow](https://mlflow.org/docs/latest/genai/prompt-registry/) work like this. Both number the versions and let you move a label or an alias between them.
+
+## Git and a registry compared
+
+| | Prompt in Git | Prompt in a registry |
+|---|---|---|
+| Who can change it | People who open pull requests | Anyone with access to the panel |
+| Time to go live | One deploy | Seconds to minutes |
+| Review before release | Pull request, already there | Depends on the tool and on discipline |
+| Prompt and code change together | One commit | Two releases that must match |
+| Tests before release | Your normal CI | A separate step that you connect |
+| Works when the service is down | Yes | Only from a cache or a fallback |
+| Rollback | Revert and deploy, or a switch | Move the label |
+
+The fourth row causes the most trouble in practice, because a prompt is rarely alone. It names tools, fields of a schema and variables. If version 13 says "return the field `reason`" and the deployed code does not know that field, the panel says "published" and the application fails. In Git, both sides of this change sit in one commit.
+
+The second row is the real advantage of a registry. If a deploy takes 40 minutes, a label that moves in a minute is worth a lot. If your deploy takes four minutes, it is worth much less.
+
+## What the shutdown at OpenAI shows
+
+OpenAI let you store a prompt in its dashboard and call it by an identifier. In June 2026 it [announced the end](https://developers.openai.com/api/docs/deprecations) of these prompt objects, and on 30 November the endpoint closed. The [migration guide](https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object) recommends source control, pull requests, small tests in CI, and your own flags for the rollout.
+
+An application that held only an identifier had to export its prompts within six months. An application with the text in its repository had to change one call.
+
+The lesson is not that registries are bad. It is that **a prompt is source code of your product**, and the only copy should not live in a service of somebody else.
+
+## Which edits need a new version
+
+All of them, but not all need the same care. I took a prompt that sorts customer messages into six labels and made seven small edits. Then I ran 48 messages through five models and counted how many answers changed compared with the first version:
+
+| Edit | Haiku 5.5 | GPT-6 Luna | Mistral 5 Nano | Qwen4 35B | Llama 3.1 8B |
+|---|---|---|---|---|---|
+| None, the same prompt again | 0 | 0 | 0 | 1 | 0 |
+| Line break at the end | 0 | 0 | 0 | 1 | 0 |
+| "Please" added | 1 | 0 | 0 | 3 | 0 |
+| List marks changed from - to * | 0 | 0 | 0 | 5 | 0 |
+| Two labels swapped in the list | 1 | 0 | 0 | 2 | 2 |
+| "You are an expert" added | 0 | 0 | 0 | 2 | 3 |
+| One rule reworded | 1 | 0 | 0 | 2 | 0 |
+| **One rule removed** | **2** | **3** | **3** | **4** | **0** |
+
+You often read that a single comma can break a prompt. On two of the five models, no cosmetic edit changed a single answer. Haiku changed one answer at most, and it was the same borderline message each time.
+
+Qwen reacted to everything. The first row explains a part of it: this model did not fully agree with itself either. Some of its changes were not other labels. It wrote a paragraph of explanation instead of one word, and a parser that expects a label fails on that.
+
+The last row is the edit that mattered on four of the models. The rule said that a damaged item belongs to returns. Without it, broken mugs went to product questions. Removing a rule looks like a tidy-up in a diff, and nobody argues with a shorter prompt.
+
+Two conclusions for your process:
+
+- **Test edits on the model you use.** The same edit did nothing on one model and changed five answers on another.
+- **Have a test for every rule in the prompt.** If no test fails when the rule disappears, somebody will remove it.
+
+## A setup that is enough to start
+
+One file per prompt, a function that builds it, and a name that goes into every log line:
+
+```typescript
+import { createHash } from 'node:crypto';
+
+/** Builds the system prompt that sorts customer messages. */
+export const sortMessagePrompt = (labels: readonly string[]): string =>
+  ['You sort messages of an online shop.', `Labels: ${labels.join(', ')}.`, 'Answer with the label only.'].join('\n');
+
+/** Everything that decides the answer, released together under one name. */
+export const sortMessage = {
+  release: 'sort-message-v7',
+  model: 'provider/model-2026-11-15',
+  prompt: sortMessagePrompt(['billing', 'delivery', 'returns', 'other']),
+};
+
+/** Short fingerprint of the text, so that two different prompts never hide behind one name. */
+export const fingerprint = (text: string): string => createHash('sha256').update(text).digest('hex').slice(0, 8);
+```
+
+Log the release and the fingerprint with every call. The release is for people. The fingerprint catches the case where somebody edited the text and forgot to raise the number. Next to the model and the prompt, a release also holds the tools, the schema and the parameters. [What belongs to a version](/blog/canary-release-llm-prompts) is a topic of its own, and so is the [version of a schema](/blog/json-schema-versioning-llm).
+
+Then add tests with known answers to CI, at least one per rule. Run them when a file with a prompt changes, not on every commit, because they cost money and time.
+
+## When to add a registry
+
+| Situation | My choice |
+|---|---|
+| Only developers change prompts | Git |
+| Experts in law, support or marketing change them weekly | Registry, or a small panel that opens a pull request |
+| A bad prompt must disappear within a minute | Git plus a switch between releases that are already deployed |
+| Several applications in different languages share prompts | Registry |
+| You want to compare versions on real traffic | Tracing with the release name, which works with both |
+
+The third row deserves a remark. For a fast rollback you do not need prompts outside the code. Deploy version 7 and version 8 together and choose with a feature flag. The flag changes in seconds, and both texts went through review.
+
+If you choose a registry, prepare for four things:
+
+- **It can be down.** Langfuse keeps prompts in a [cache inside your process](https://langfuse.com/docs/prompt-management/features/caching) and accepts a [fallback text](https://langfuse.com/docs/prompt-management/features/guaranteed-availability) for the first start.
+- **The label is a deploy.** Limit who can move `production`, and run the same tests first.
+- **The variables are a contract.** Check at start that the prompt has exactly the variables that your code fills.
+- **You need the text.** Export the production versions to the repository on a schedule.
+
+## Limits of this test
+
+I tested one prompt with one kind of task, 48 messages, one run per edit, on 28 December 2026. With 48 messages, an edit that breaks 1% of answers will usually stay invisible. A long prompt with many rules may be more sensitive. Longer answers certainly show more differences, also [without any edit](/blog/llm-temperature-0-not-deterministic). The [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/prompt-versioning) cost about 0.03 USD.
+
+## The short version
+
+Put prompts in Git, name every release, log the name, and test every rule. Buy the speed of a registry only when you need it, and never let it hold the only copy.
+
+## References
+
+### Sources
+- [Migrate from prompt objects, OpenAI documentation](https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object) - the shutdown and the advice to keep prompts in code
+- [Deprecations, OpenAI documentation](https://developers.openai.com/api/docs/deprecations) - the dates
+- [Prompt version control, Langfuse documentation](https://langfuse.com/docs/prompt-management/features/prompt-version-control) - versions and labels
+- [Prompt registry, MLflow documentation](https://mlflow.org/docs/latest/genai/prompt-registry/) - versions and aliases
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/prompt-versioning) - the prompt, the edits and the messages
+
+### Further Reading
+- [Caching, Langfuse documentation](https://langfuse.com/docs/prompt-management/features/caching) - what the application uses while the registry is slow or down
+
+---
+
+~Seb 👊
