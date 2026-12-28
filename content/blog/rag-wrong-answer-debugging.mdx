@@ -3,7 +3,7 @@ title: 'Debugging RAG: Find the Step That Lost the Answer'
 date: '2026-12-28'
 category: 'AI'
 tags: ['rag', 'debugging', 'ai-engineering', 'observability', 'search']
-draft: true
+draft: false
 featured: false
 author: 'Sebastian'
 excerpt: 'I broke one RAG pipeline in five ways. Four of them produced confident wrong answers, and no prompt could repair them. Four counters show where to look.'
@@ -28,7 +28,7 @@ For a question with a known answer, you can check four places, in this order:
 
 The first "no" is the place of the error. Everything after it is a consequence.
 
-This needs no special tool. You need the question, the expected sentence, and a log of the results and of the final prompt.
+This needs no special tool. You need the question, the expected sentence with the ID of its document, and a log of the results and of the final prompt.
 
 ## Five ways to break it
 
@@ -42,6 +42,8 @@ My documents describe 40 invented hotels, with eight facts each. I asked 60 ques
 | Only one search result | 60 | **44** | 44 | 47 |
 | Passages cut after 80 characters | 60 | 59 | **29** | 33 |
 | A careless instruction | 60 | 59 | 59 | 57 |
+
+A passage counts only if it contains the right sentence **and** belongs to the right hotel. The same sentence from another hotel is not a hit.
 
 You can read the error from the table. The number falls at one place, and it stays low.
 
@@ -101,15 +103,18 @@ Collect 50 questions, and for each one the sentence that contains the answer. Th
 
 ```js
 export function firstLoss({ expected, indexed, results, prompt, answerIsRight }) {
-  const has = (texts) => texts.some((text) => text.includes(expected))
-  if (!has(indexed)) return 'index'
-  if (!has(results)) return 'search'
-  if (!prompt.includes(expected)) return 'prompt'
+  const isRight = (passage) =>
+    passage.documentId === expected.documentId && passage.text.includes(expected.sentence)
+  if (!indexed.some(isRight)) return 'index'
+  if (!results.some(isRight)) return 'search'
+  if (!prompt.some(isRight)) return 'prompt'
   return answerIsRight ? 'none' : 'model'
 }
 ```
 
-`indexed` are all passages of the right document in the database. In a large system, ask the database for them by the ID of the document, and do not load everything.
+All three lists contain objects with `documentId` and `text`. `indexed` are the passages of the right document in the database. `prompt` are the passages **as they were sent**, after every cut.
+
+The ID is important. "Breakfast is served until 10:30" is true for several hotels. If you compare only the sentence, a passage from the wrong hotel looks like a success, and the function blames the model.
 
 Then count the results: 4 times index, 11 times search, 2 times prompt, 3 times model. Now you know what to work on this week, and you do not have to discuss it.
 
