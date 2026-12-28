@@ -1,0 +1,181 @@
+---
+title: 'Embedding Dimensions: How Short Can a Vector Be?'
+date: '2026-12-28'
+category: 'AI'
+tags: ['embeddings', 'pgvector', 'postgresql', 'rag', 'performance']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Embedding dimensions tested in pgvector: half precision cost nothing, one bit per number shrank the index 10 times with no loss, and cutting vectors was worst.'
+---
+
+A vector with 1,536 numbers takes 6 kB. For a million texts, that is 6 GB before you add an index, and the index is about as big again. It works best when it fits into memory, so long vectors are expensive.
+
+There are three ways to make them smaller. I tested all of them on the same data. **The popular one, cutting the vector, lost the most.** The two others kept the quality, and one of them made the index ten times smaller.
+
+This is part 2 of a three-part series on embeddings. Part 1 is about [changing the model](/blog/change-embedding-model-without-downtime), and part 3 about [more than one language](/blog/multilingual-embeddings-polish-english).
+
+## Three ways to save space
+
+1. **Fewer numbers.** Keep the first 256 of 768 and drop the rest.
+2. **Smaller numbers.** Store each one in 2 bytes, not 4. In pgvector, this type is called `halfvec`.
+3. **One bit per number.** Keep only the information if a number is positive or negative.
+
+I used SciFact, with 5,183 documents and 300 questions, and two models: nomic-embed-text-v1.5 with 768 numbers, and bge-small-en-v1.5 with 384. All searches were exact, without an index, so the results show only the effect of the vectors. nDCG@10 measures how good the first ten results are, and 1 is perfect.
+
+## Fewer numbers
+
+Some models are trained so that the first numbers carry the most information. This is called Matryoshka, after the Russian dolls. nomic is such a model, and bge is not.
+
+| Numbers kept | nomic (Matryoshka) | bge (not) |
+|---|---|---|
+| 768 | 0.703 | |
+| 512 | 0.701 | |
+| 384 | | 0.713 |
+| 256 | 0.682 | 0.688 |
+| 128 | 0.642 | 0.621 |
+| 64 | 0.528 | 0.507 |
+
+From 768 to 512, nomic lost nothing that I could measure. At 256, the loss was small but real: the 95% interval for the difference was 0.006 to 0.036. Below that, it went down quickly.
+
+Now compare the rows. The small model with **all of its 384 numbers was better than the large one cut to 256**, and it is much faster to run. Before you cut a big model down, try a small one.
+
+bge did not fall apart when I cut it, although nobody trained it for that. But it lost more, and sooner. Cutting it to a third left it with 0.621, a loss of 0.091.
+
+### If you cut, do it right
+
+After cutting, a vector no longer has the length 1. With cosine distance, `<=>` in pgvector, that does not matter. With the inner product, `<#>`, it does, and you must bring it back to length 1:
+
+```python
+def shorten(vectors, size):
+    short = vectors[:, :size]
+    return short / np.linalg.norm(short, axis=1, keepdims=True)
+```
+
+Some models need one more step. The [model card of nomic](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5) asks for a layer norm before cutting. If you get the vectors from an API that has a parameter for the length, use it, and the provider does this for you.
+
+## Smaller numbers
+
+This one is quick to report. I rounded every number to half precision, and searched again:
+
+| Model | Full precision | Half precision |
+|---|---|---|
+| nomic | 0.703 | 0.703 |
+| bge | 0.713 | 0.713 |
+
+**No difference at all**, and half the space. In pgvector, you can keep the column as it is and use half precision only in the index:
+
+```sql
+create index on docs using hnsw ((embedding::halfvec(768)) halfvec_cosine_ops);
+
+select id from docs
+order by embedding::halfvec(768) <=> $1::halfvec(768)
+limit 10;
+```
+
+The expression in the query must be the same as in the index. If it is not, Postgres reads the whole table. I described how to find that in [why pgvector ignores your index](/blog/pgvector-hnsw-index-not-used).
+
+There is one more reason to use it. An HNSW index on `vector` allows up to 2,000 dimensions, and on `halfvec` up to 4,000. For a model with 3,072 numbers, it is the simplest way to get an index.
+
+I see no good reason not to start with `halfvec`.
+
+## One bit per number
+
+This sounds absurd. We keep only plus or minus, and 768 numbers become 96 bytes. That is 32 times less.
+
+| Method | nomic | bge |
+|---|---|---|
+| Full vectors | 0.703 | 0.713 |
+| One bit per number | 0.637 | 0.626 |
+| One bit, then sort the best 100 with full vectors | **0.705** | **0.702** |
+
+On their own, the bits lose quality, about as much as cutting the vector to 128 numbers. But they are good at a rough selection. If you take the best 100 with bits and then sort these 100 with the full vectors, nomic had **no measurable loss**. bge lost a little: 0.011, with an interval from 0.001 to 0.022.
+
+The query has two steps:
+
+```sql
+create index on docs using hnsw ((binary_quantize(embedding)::bit(768)) bit_hamming_ops);
+
+select id from (
+  select id, embedding from docs
+  order by binary_quantize(embedding)::bit(768) <~> binary_quantize($1::vector)
+  limit 100
+) candidates
+order by embedding <=> $1::vector
+limit 10;
+```
+
+With an index, set `hnsw.ef_search` to at least 100. The default is 40, and then the first step cannot return 100 rows.
+
+Longer vectors have more bits, so I expect this to work better for them. With 384 numbers, it already cost something. For shorter vectors, I would not use it.
+
+## What you save in Postgres
+
+I put 20,000 vectors of each kind into pgvector 1.0 and measured the size of the table and of the HNSW index:
+
+| Type | Table | Index |
+|---|---|---|
+| `vector(1536)` | 167 MB | 164 MB |
+| `vector(768)` | 84 MB | 82 MB |
+| `halfvec(1536)` | 84 MB | 82 MB |
+| `vector(384)` | 33 MB | 41 MB |
+| `halfvec(768)` | 33 MB | 41 MB |
+| `vector(256)` | 23 MB | 27 MB |
+| `bit(768)` | 3 MB | **8 MB** |
+
+The numbers follow the length of the vector, with one jump. A `vector(768)` takes 3 kB, and Postgres stores data in pages of 8 kB, so only two fit on a page, and the rest is empty. That is why halving its size saves more than half of the table.
+
+The index is what you want in memory. For `vector(768)`, it has 82 MB. With bits, it is 8 MB, **ten times smaller**. The full vectors must still be stored somewhere, but only 100 of them are read for each question.
+
+## What I would do
+
+| Your situation | Choice |
+|---|---|
+| Fewer than about 100,000 texts | Change nothing. Everything fits into memory |
+| More, and the index gets too big | `halfvec` in the index |
+| Still too big, with 768 numbers or more | One bit in the index, then sort the best 100 again |
+| More than 2,000 numbers | `halfvec`, because `vector` cannot be indexed |
+| You pay for a long vector and use a part of it | Try a smaller model first |
+
+The limit of 100,000 is my rule of thumb: 100,000 vectors with 1,536 numbers need less than 1 GB for the index.
+
+Cutting still has its place. If your vectors come from an API with a Matryoshka model, a shorter one saves space in the table too, and going from 768 to 512 cost nothing here. But measure it, because the point where quality starts to fall is different for each model.
+
+You can also combine the methods. Bits and half precision both work on vectors that were already shortened. I did not measure the combinations, so expect the losses to add up until you have tested it.
+
+## How to test it with your data
+
+You do not need to calculate new vectors for any of this. Take the ones that you have:
+
+1. Collect 50 or more questions with known right documents.
+2. Search with the full vectors, without an index. This is your reference.
+3. Repeat with `embedding::halfvec(...)`, with bits, and with `subvector(embedding, 1, 256)`.
+4. Compare question by question, as described in [how many test questions you need](/blog/rag-evaluation-dataset-size).
+
+Without questions, you can at least count how many of the first ten results stay the same. That does not tell you if the search is good, but it shows you how much changes.
+
+## What I did not test
+
+The set has only 5,183 documents. With millions, there are more similar texts that compete with each other, and the losses of short vectors and bits may be larger. The storage test used random vectors, which do not change the size but say nothing about speed or about the quality of the index.
+
+## The short version
+
+Start with half precision, because it halves the space and changed nothing. If that is not enough, use one bit per number for a first selection and sort the best 100 with the full vectors. Cut vectors only if the model is made for it, and never without a test. And before you cut a large model, check if a small one does the job.
+
+Next: [the language trap in multilingual search](/blog/multilingual-embeddings-polish-english).
+
+## References
+
+### Sources
+- [pgvector](https://github.com/pgvector/pgvector) - half precision, binary quantization and the limits of each type
+- [Matryoshka Representation Learning](https://arxiv.org/abs/2205.13147) - the paper behind models that can be cut
+- [nomic-embed-text-v1.5](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5) - the model card, with the steps for shorter vectors
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/embeddings) - all variants and the storage test
+
+### Further Reading
+- [HNSW vs IVFFlat](/blog/hnsw-vs-ivfflat-pgvector-benchmark) - which index to choose
+- [Filters in pgvector](/blog/pgvector-filtering-iterative-scan) - why you sometimes get too few results
+
+---
+
+~Seb 👊

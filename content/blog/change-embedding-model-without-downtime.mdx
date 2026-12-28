@@ -1,0 +1,183 @@
+---
+title: 'How to Change Your Embedding Model Without Downtime'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['embeddings', 'rag', 'pgvector', 'postgresql', 'architecture']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Change an embedding model and search can drop to zero without a single error. What happens when vectors of two models mix, and a safe migration in Postgres.'
+---
+
+You found a better embedding model. Its vectors have the same length as the old ones, so the database accepts them. You change one line in the configuration, and every request still returns ten results.
+
+I tried exactly that with two popular small models. **The quality of the search went from 0.71 to 0.000.** Not one right document in the first ten, for 300 questions, and not one error.
+
+This article shows what happens when two models meet in one table, and how to move to a new one while the application keeps running.
+
+This is part 1 of a three-part series on embeddings. Part 2 is about [shorter vectors](/blog/embedding-dimensions-matryoshka-pgvector), and part 3 is about [more than one language](/blog/multilingual-embeddings-polish-english).
+
+## Every model has its own map
+
+An embedding is a list of numbers that says where a text lies on a map of meanings. Texts with a similar meaning are close to each other.
+
+Each model draws its own map. "The third number is 0.2" means one thing in one model and something else in another. The numbers can only be compared if both come from the same model.
+
+I used bge-small-en-v1.5 and multilingual-e5-small. Both produce 384 numbers, which is why Postgres sees no difference. The test is SciFact, with 5,183 documents and 300 questions:
+
+| Question | Documents | nDCG@10 | Right document in the first ten |
+|---|---|---|---|
+| bge | bge | 0.713 | 84% |
+| e5 | e5 | 0.677 | 81% |
+| e5 | bge | **0.000** | **0%** |
+
+nDCG@10 measures how good the first ten results are, and 1 is perfect. In the last column, the few questions with several right documents count by the share that was found.
+
+If the two models have different lengths, you are lucky. pgvector then refuses the query with an error.
+
+## The half-finished migration
+
+The more common accident is a slower one. A job calculates the new vectors, row by row, in the same column. The application already uses the new model for questions. Halfway through, I measured this:
+
+| State | nDCG@10 |
+|---|---|
+| All documents old, questions old | 0.713 |
+| Half of the documents moved, questions new | **0.331** |
+| All documents new, questions new | 0.677 |
+
+Half of your documents have disappeared. In my test, **none** of the documents that were still waiting appeared in the first ten results, for any question.
+
+Someone who tests by hand may not notice, because half of the searches work well. And if the job stops with an error at 90%, the last 10% stay invisible until somebody asks for one of them.
+
+## Your threshold is wrong too
+
+Many systems have a rule such as "ignore everything below 0.75". That number belongs to one model:
+
+| Model | Two random texts, median | Question and right document, median | Lowest 5% of right documents |
+|---|---|---|---|
+| bge-small-en-v1.5 | 0.56 | 0.78 | below 0.65 |
+| multilingual-e5-small | **0.79** | 0.86 | below 0.81 |
+
+With e5, two texts that have nothing in common get about 0.79. That is more than the typical right answer gets with bge. A limit of 0.75 lets everything through with one model and removes many good results with the other.
+
+So look for these numbers in your code before you change the model: limits in search, in a [semantic cache](/blog/semantic-cache-llm-wrong-answers), in the detection of duplicates, and weights that mix similarity with other signals.
+
+## The safe way: a second column
+
+Keep both versions until the new one has proved itself.
+
+### 1. Add a column for the new model
+
+```sql
+alter table pages add column embedding_v2 vector(384);
+```
+
+This is instant, because the column is empty. The application still reads the old one.
+
+### 2. Write both
+
+From now on, each new or changed text needs both vectors. The simplest way is to clear them together when the text changes, and let a job fill what is empty:
+
+```sql
+update pages set body = $2, embedding = null, embedding_v2 = null where id = $1;
+```
+
+If users must find a new text at once, calculate the old vector immediately, and leave only the new column to the job.
+
+### 3. Fill the new column in small steps
+
+The job takes some rows, asks the model for vectors, and saves them:
+
+```sql
+select id, body from pages where embedding_v2 is null order by id limit 100;
+
+update pages set embedding_v2 = $1 where id = $2 and body = $3;
+```
+
+Two details matter.
+
+**`and body = $3`** protects you from a race. The model needs time, and someone may change the text while you wait. Without this condition, you would save a vector of the old text, and nothing would ever correct it. With it, the update does nothing, and the row stays in the queue. I tested this case, with a text that changes at the worst moment.
+
+**There is no progress to save.** An empty column means "to do". If the job stops, start it again.
+
+For long texts, compare a hash or a version number in place of the whole body.
+
+### 4. Build the index after filling
+
+```sql
+create index concurrently on pages using hnsw (embedding_v2 vector_cosine_ops);
+```
+
+It is faster to build an index once than to update it for each row. `concurrently` keeps the table open for writing.
+
+### 5. Compare before you switch
+
+Now you have both versions in one place, with the same documents. That is the best moment to measure. Run your test questions against both columns and compare them question by question. In [how many test questions you need](/blog/rag-evaluation-dataset-size), I describe how to tell a real difference from chance.
+
+This step matters. In my example, e5 was **worse** than bge on these English questions. A newer or more popular model is not better for your data by default.
+
+### 6. Switch reading, then wait
+
+Change the question model and the column **in one step**, with one setting:
+
+```typescript
+const search = {
+  v1: { model: 'bge-small-en-v1.5', column: 'embedding', minScore: 0.65 },
+  v2: { model: 'multilingual-e5-small', column: 'embedding_v2', minScore: 0.81 },
+}[config.embeddingVersion];
+```
+
+Model, column and limit belong together. If they are three separate settings, someone will change two of them.
+
+Wait a few days before you delete the old column. Until then, going back is one setting.
+
+```sql
+alter table pages drop column embedding;
+```
+
+## Make the mistake impossible
+
+If you store vectors in one column and may have more than one model, save the name of the model next to each vector, and filter by it:
+
+```sql
+where embedding_model = 'bge-small-en-v1.5'
+```
+
+With this condition, a half-finished migration still hides documents, but it is easy to see: count the rows for each model.
+
+And add one test that runs after each deployment. Take five questions with a known right document, and check that it is in the first ten. It takes a second and catches a wrong model, a wrong column and an empty table.
+
+## Small changes that are also a new model
+
+- **Another version** with the same name. Write down the exact version.
+- **Another length** of the vector, or a compressed version of the same model. Test it first. Part 2 shows what survives.
+- **Another prefix.** Many models expect a short text before each question or document, such as `query:` and `passage:`. When I left it out for questions, e5 fell from 0.677 to 0.653. bge did not suffer: it had 0.720 without and 0.713 with it. Follow the model card, and use the same rule everywhere.
+- **Another way to cut text.** The model is the same, but the vectors describe other pieces. The same steps work for that.
+
+## What does it cost?
+
+Calculating the vectors again is often cheap. The rest is what takes time: twice the space for vectors during the migration, building the index, and measuring.
+
+Calculate the price before you start: number of texts, times average tokens, times the price of your provider. Then check the rate limit, because it usually decides how long the job takes.
+
+## The short version
+
+Vectors of two models cannot be compared, even if they have the same length, and the database will not warn you. Put the new vectors in a second column, fill it in steps that can be repeated, and check that the text has not changed in the meantime. Measure both versions, then switch model, column and limits together. Keep the old column until you are sure.
+
+Next: [how short can a vector be?](/blog/embedding-dimensions-matryoshka-pgvector)
+
+## References
+
+### Sources
+- [bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) and [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) - the model cards, with the prefixes they expect
+- [pgvector](https://github.com/pgvector/pgvector) - types and indexes
+- [CREATE INDEX CONCURRENTLY](https://www.postgresql.org/docs/18/sql-createindex.html) - what it does and how it can fail
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/embeddings) - the mixing test and the migration with a changing text
+
+### Further Reading
+- [Why pgvector ignores your index](/blog/pgvector-hnsw-index-not-used) - check this after you switch columns
+- [Hybrid search in Postgres](/blog/hybrid-search-postgres-pgvector) - keyword search keeps working during a migration
+
+---
+
+~Seb 👊

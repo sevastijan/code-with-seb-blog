@@ -1,0 +1,162 @@
+---
+title: 'Multilingual Embeddings: The Language Trap in RAG'
+date: '2026-12-28'
+category: 'AI'
+tags: ['embeddings', 'rag', 'ai-development', 'llm', 'search']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'With multilingual embeddings in one table, a Polish question found 80% of the Polish answers and 12% of the English ones. Why it happens, and a ten-line fix.'
+---
+
+Your company has documents in Polish and in English. You choose a multilingual embedding model, put everything into one table, and it seems to work. A question in Polish finds Polish documents, and a question in English finds English ones.
+
+That is the problem. In my test, a Polish question found 80% of the right documents that were in Polish, and only **12%** of those that were in English. The model understands both languages. It just ranks one above the other.
+
+This article measures the effect and shows a small change that raised the 12% to 56%.
+
+This is part 3 of a three-part series on embeddings. Part 1 is about [changing the model](/blog/change-embedding-model-without-downtime), and part 2 about [shorter vectors](/blog/embedding-dimensions-matryoshka-pgvector).
+
+## The test
+
+SciFact is a public set of 5,183 scientific summaries with 300 test questions. A research team has translated it into Polish as a part of [BEIR-PL](https://arxiv.org/abs/2305.19840). So I have the same documents and the same questions in two languages, and I know the right answers for both.
+
+I compared two small models:
+
+- **bge-small-en-v1.5**, made for English
+- **multilingual-e5-small**, which supports about 100 languages
+
+## Can the model handle the language at all?
+
+The numbers are nDCG@10. They measure how good the first ten results are, and 1 is perfect:
+
+| Question | Documents | English model | Multilingual model |
+|---|---|---|---|
+| English | English | **0.713** | 0.677 |
+| Polish | Polish | 0.305 | **0.628** |
+| Polish | English | 0.185 | **0.479** |
+| English | Polish | 0.260 | **0.543** |
+
+The English model does not fail completely. Scientific terms, names and numbers are similar in both languages, and that is enough for some hits. This makes it dangerous: a quick test by hand can look fine, while the quality is less than half.
+
+The multilingual model works in every combination. It pays for that with a slightly worse result in English. If all your texts are in English, a model made for English can be the better choice.
+
+The last two rows are the interesting ones. The question and the document have no words in common, and the search still works. It is weaker than within one language, but far from useless.
+
+These were separate tests, though. Each had documents in only one language.
+
+## Now put both languages into one table
+
+First, I put all documents into the table twice, in English and in Polish. Each right answer was there in both languages, so the model could choose freely.
+
+- For Polish questions, **98%** of the first ten results were Polish.
+- For English questions, **97%** were English.
+
+If your documents exist in both languages, this is what you want. But most companies do not have that. The safety rules are in Polish, the manual of the machine is in English, and nobody has translated either.
+
+So I built that case. Each document exists in one language only, chosen at random. I repeated it ten times with different choices:
+
+| Question | Right document in the same language | Right document in the other language |
+|---|---|---|
+| English | 83% found | **27%** found |
+| Polish | 80% found | **12%** found |
+
+"Found" means that it was in the first ten results.
+
+Nothing looks broken. The user gets ten results in their own language, on a similar topic. They do not know that the best answer was in another language, in place 40.
+
+## Why it happens
+
+An embedding holds everything that the model notices in a text, and the language is a part of it. Two Polish texts are a little closer to each other than a Polish and an English one, even if the topics are the same.
+
+That little is enough. As I showed in [part 1](/blog/change-embedding-model-without-downtime), this model gives two random texts a similarity of about 0.79 and a right pair about 0.86. The whole decision happens in a small range, and a small bonus for the same language can beat a better answer.
+
+## The fix: search each language separately
+
+Store the language of each document in a column. Then take the best results from each language and mix them:
+
+```sql
+(select id, 'pl' as lang from docs where lang = 'pl' order by embedding <=> $1 limit 5)
+union all
+(select id, 'en' as lang from docs where lang = 'en' order by embedding <=> $1 limit 5);
+```
+
+Each language now has five places, and the bonus no longer matters, because documents compete only with others in the same language.
+
+| Question | Method | Same language | Other language | All |
+|---|---|---|---|---|
+| English | One list | 83% | 27% | 56% |
+| English | Five from each language | 77% | 67% | **72%** |
+| Polish | One list | 80% | 12% | 45% |
+| Polish | Five from each language | 75% | 56% | **65%** |
+
+You lose a few documents in the user's own language and win many more in the other. In total, a Polish question found 65% of the right documents and not 45%.
+
+I also tried a more elegant method: bring the similarities of each language to the same scale, by subtracting their average and dividing by their spread. The result was almost the same, 71% and 65%. It needs more calculation, so I would take the simple one.
+
+### Where the simple version is wrong
+
+Five and five is right when both languages are equally important. If 95% of your documents are Polish, five places for English are a waste. Then use a smaller share, such as eight and two, and measure.
+
+With more than three or four languages, fixed places do not work any more, because each language gets too few. In that case, take more results from each language and let a reranker that knows all of them decide about the order.
+
+## Other options
+
+**Translate the question.** Search with the Polish question and with an English translation, and combine the results. It costs one more call to a model and some time. It also helps keyword search, which cannot cross languages at all: a Polish word does not match its English translation.
+
+**Translate the documents.** Store an English version of every text and search only in that. It is the most work, and errors in the translation become part of your data. But it is the only method that also lets you use an English model.
+
+**Choose a stronger model.** I used a small one. Larger multilingual models may have a smaller bonus for the same language. I did not test them, so check it: count how many of the first ten results are in the language of the question.
+
+## Three more things to check
+
+### Text gets longer
+
+The same documents have 373 tokens on average in English and 429 in Polish, with the same model. It reads at most 512 and ignores the rest. In English, 14% of the documents were too long, and in Polish **27%**.
+
+With the English model, it is much worse. It cuts Polish words into many small pieces, so the same documents need 670 tokens in place of 335, and **72%** of them are too long.
+
+If you choose the size of your chunks with English text, you cut off the end of many others. Count tokens in the language that your documents use.
+
+### Recognise the language of the text, not of the user
+
+A short question such as "HNSW recall" has no clear language. And a user with a Polish browser may ask in English. The method above does not need to know the language of the question. That is one more reason to prefer it over a filter.
+
+### Tell the model which language to answer in
+
+After a mixed search, the language model gets sources in two languages. Say clearly that it must answer in the language of the question, and show the user the language of each source. A link to a manual that they cannot read is not much help.
+
+## Test it with your own data
+
+You can find out in half an hour if you have this problem:
+
+1. Take 20 documents that exist in only one language.
+2. Write one question for each, in the **other** language.
+3. Count how many are found in the first ten results.
+4. Ask the same questions in the language of the document, and compare.
+
+If the two numbers are far apart, you have the language trap.
+
+## What this test cannot tell you
+
+The Polish texts are translations, and natural Polish is different. The topic is science, where many terms are similar in both languages, so cross-language search may be harder for everyday text. And I tested one pair of languages with one multilingual model.
+
+## The short version
+
+A multilingual model can find an English document for a Polish question. In a shared table, it rarely does, because documents in the language of the question win. Save the language of each document, search each language separately, and mix the results. In my test, it was a small change in SQL, and it found 65% of the right documents where one list had found 45%.
+
+## References
+
+### Sources
+- [BEIR-PL](https://arxiv.org/abs/2305.19840) - the Polish translation of the test set
+- [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) - the model card, with supported languages and prefixes
+- [bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) - the English model
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/embeddings) - all combinations and the mixed table
+
+### Further Reading
+- [Reciprocal rank fusion vs weighted scores](/blog/reciprocal-rank-fusion-vs-weighted-scores) - combining lists that you cannot compare directly
+- [Chunk size benchmark](/blog/rag-chunk-size-benchmark) - how to choose the size of a piece of text
+
+---
+
+~Seb 👊
