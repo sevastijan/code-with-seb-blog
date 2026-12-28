@@ -1,0 +1,188 @@
+---
+title: 'Golden Dataset for LLM Evaluation: How to Build the First 50 Cases'
+date: '2026-12-28'
+category: 'AI'
+tags: ['LLM', 'Evaluation', 'Testing', 'AI']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'How to pick the first 50 cases of a golden dataset, who writes the expected answers, and why copying them from your current version can make the worse one win.'
+---
+
+A golden dataset is a fixed set of real inputs with checked expected answers, used to test every version of an LLM feature. Build the first one from about 50 production requests. Take the same number from each topic, weight the result by traffic, and let a person write the expected answers without seeing the model's output.
+
+The number 50 is the easy part. What decides if the set is useful is how you pick the cases and where the answers come from.
+
+This is part 1 of a two-part series. [Part 2](/blog/golden-dataset-maintenance) covers what happens after the first month: old cases, repeated use and leaks into the prompt.
+
+I tested the choices with simulations, because only there the real quality is known. The traffic and the success rates are invented, no model was called, and [the scripts are in the repository](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/golden-set).
+
+## The short version
+
+| Decision | Recommendation |
+|---|---|
+| Source | Production requests first, then experts, then a model for variants |
+| Selection | Same number per topic, not a random draw |
+| Overall score | Weight each topic by its share of traffic |
+| Complaints | Keep them, but in a separate group with its own number |
+| Expected answers | Written by a person before they see the model's output |
+| Format | One JSON line per case, in Git, next to the prompt |
+
+## How to pick 50 cases
+
+I invented the traffic of a shop assistant with eight topics. "Order status" makes 38% of requests and is easy. "Payment dispute" and "account deletion" make 3% together and often go wrong. The real success rate over all traffic is 90.2%.
+
+Then I drew 50 cases 20,000 times with each method. "Same number per topic" means six or seven cases here, because 50 does not divide by eight:
+
+| Method | Average score | 90% of the draws | At least one topic missing |
+|---|---|---|---|
+| Random requests | 90.2% | 82% to 96% | 80% of draws |
+| Same number per topic, plain average | 79.6% | 70% to 88% | never |
+| Same number per topic, weighted average | 90.2% | 82% to 97% | never |
+
+**A random draw gives an honest average and misses rare topics.** In four of five draws, at least one topic had no case at all. The two hardest topics got 1.5 cases on average.
+
+**The same number per topic covers everything and shifts the average.** The plain average says 80% for a system that really works in 90% of cases. Nothing is broken. The set simply has more difficult requests than the traffic has.
+
+**Weights repair that.** Multiply each topic's result by its share of traffic and add them up. You get the honest average and a number for each topic.
+
+The weighted score is not more precise than the random one, as the ranges show. Fifty cases stay fifty cases. What you gain is that you can see the rare topics.
+
+### Why the rare topics matter
+
+Say a new prompt breaks "account deletion", and success falls from 60% to 10%. I counted how often a comparison shows at least two more broken cases than repaired ones:
+
+| Cases for this topic | The damage is visible |
+|---|---|
+| 0 or 1 | never |
+| 3 | 50% |
+| 6 | 89% |
+| 10 | 99% |
+
+Six cases per topic are a reasonable start. If one topic can cost you money or a complaint to a regulator, give it ten.
+
+## Why complaints need their own group
+
+"Every complaint becomes a case" is good advice, and I [gave it myself](/blog/llm-regression-testing-ci). It has a side effect.
+
+A set of failures does not look like your traffic. In my example, "payment dispute" makes 2% of requests and 9% of failures. The current version scores 0% on such cases by definition, so every new version looks better.
+
+Put them in the same file with `"source": "complaint"` and report two numbers:
+
+- **Quality**, from cases picked by topic. This one estimates how well the feature works.
+- **Repaired bugs**, from complaints. This one should stay close to 100% and says nothing about the average.
+
+## What belongs in a case
+
+```json
+{
+  "id": "ret-002",
+  "topic": "returns",
+  "source": "complaint",
+  "added": "2026-11-10",
+  "input": "I sent the jacket back 3 weeks ago, where is my money?",
+  "expected": { "intent": "refund_status", "must_mention": ["14 days"] },
+  "critical": true
+}
+```
+
+Three choices here save work later:
+
+- **`expected` holds facts, not a model answer.** A full sample text can only be compared by similarity or by another model. "The intent is refund status and the answer mentions 14 days" can be checked by code.
+- **`source` and `added` cost nothing today.** You cannot add them later, and part 2 needs both.
+- **`critical` marks cases that must never fail.** They do not belong in an average.
+
+If the answer depends on data, such as an order, store that data with the case. A test that reads the live database fails when somebody ships the order.
+
+Remove personal data before a real request enters the file. A Git repository keeps it forever, so the [masking](/blog/pii-redaction-llm-masking) has to happen first.
+
+## Who writes the expected answers?
+
+The quick method is to run the current version, read its answers and approve the good ones. It is also the most dangerous one.
+
+When a reviewer overlooks a mistake, the wrong answer becomes the expected one. Your current version then passes this case, and a better version that answers correctly fails it.
+
+I simulated two versions. A is right in 85% of cases and B in 93%. The expected answers are copied from A, and the reviewer overlooks a part of its mistakes:
+
+| Mistakes overlooked | A scores | B scores | The worse version wins |
+|---|---|---|---|
+| none | 85% | 93% | never |
+| 25% | 89% | 91% | 20% |
+| 50% | 93% | 90% | 65% |
+| 75% | 96% | 88% | 94% |
+
+An overlooked half sounds like a lot. But a fluent wrong answer is exactly what people approve when they read 50 texts in a row.
+
+So change the order: read the request, write down what a correct answer needs, and only then look at the model. It takes longer, and it removes this error at its source.
+
+### Random mistakes hurt less
+
+Mistakes that do not follow one version are a smaller problem for comparisons and a bigger one for the score. With 50 cases and 10% of the answers wrong at random:
+
+- the better version still wins in 96% of runs, instead of 98%
+- a version that is right in 93% of cases scores 84%
+
+So if your score stays at 85% whatever you do, check the expected answers before you change the prompt again. In ten well-known public test sets, researchers estimated [at least 3.3% wrong labels on average](https://arxiv.org/abs/2103.14749). Yours was made in one afternoon.
+
+### Two people for the first 20 cases
+
+Let two people write the expected answers for the same 20 cases, separately. Then compare.
+
+Each difference means one of two things. Somebody made a mistake, or the rule is not clear. The second one is more valuable: if two colleagues do not agree what a good answer is, no prompt can satisfy both.
+
+Write the decision down as a rule. After that, one person can do the rest. If you need a number for the agreement, use one that corrects for chance, as in [the post about LLM judges](/blog/llm-as-a-judge-human-agreement).
+
+Expect the rules to move. A study of people who graded model outputs found that [grading itself changes the criteria](https://arxiv.org/abs/2404.12272). When a rule changes, go back to the cases you did before.
+
+## May a model write the cases?
+
+For variants, yes: the same request shorter, angrier, with typing errors, in another language. For the first cases, no. A model writes clear and polite questions, and your users do not.
+
+If there is no production traffic yet, ask the people who answer customers today for the last five requests they remember in each topic. Mark these cases with `"source": "expert"` and replace them when real ones arrive.
+
+## Check the file before you trust it
+
+A dataset is code, so it gets a linter. Mine is about 60 lines long. On an example file with mistakes made on purpose, it prints lines like these:
+
+```text
+pay-002: almost the same as pay-001 (0.71)
+war-001: its text is in the prompt
+war-002: missing expected
+topic "returns": 2 cases, fewer than 5
+```
+
+The first line matters more than it looks. Two nearly equal cases count as two votes for one situation.
+
+Run the linter in the pipeline, before the evaluation. It needs no model and takes less than a second.
+
+## One day of work
+
+1. List your topics with their share of traffic. Eight are enough.
+2. Take six production requests for each topic and remove personal data.
+3. Write the expected facts before you see any output.
+4. Compare 20 cases with a second person and write down the rules.
+5. Add old complaints as a separate group.
+6. Run the linter, commit the file, and only then run the current version.
+
+The first result is a starting point, not a grade. Then connect the file to [a gate in CI](/blog/llm-regression-testing-ci), and when you want to see smaller differences, read [how many cases you need](/blog/rag-evaluation-dataset-size).
+
+## What this simulation does not show
+
+Real topics are not as clean as mine, and the success rates in your traffic are unknown. The exact percentages will differ. The directions follow from arithmetic: rare topics disappear in random draws, uneven sets shift the average, and copied answers protect the version they came from.
+
+## References
+
+### Sources
+
+- [Pervasive Label Errors in Test Sets](https://arxiv.org/abs/2103.14749) - wrong labels in ten public test sets
+- [Who Validates the Validators?](https://arxiv.org/abs/2404.12272) - criteria change while people grade
+- [Langfuse: golden dataset evaluation](https://langfuse.com/resources/engineering/golden-dataset-evaluation) - another guide to building a set
+- [Lab for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/golden-set) - simulations, linter and example file
+
+### Further Reading
+
+- [AI agent test cases](/blog/ai-agent-test-cases)
+
+---
+
+~Seb 👊

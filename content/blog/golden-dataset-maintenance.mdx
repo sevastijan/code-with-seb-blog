@@ -1,0 +1,180 @@
+---
+title: 'Golden Dataset Maintenance: Stale Cases, Overfitting and Prompt Leaks'
+date: '2026-12-28'
+category: 'AI'
+tags: ['LLM', 'Evaluation', 'Testing', 'Prompt Engineering']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Twenty equal prompts, tested on the same 50 cases: the best one scored 89% and its real quality was 81%. How to keep a golden dataset honest over time.'
+---
+
+A golden dataset loses its value in five ways: the business changes, the same cases choose too many prompts, cases leak into the prompt, edits make old scores incomparable, and easy cases stop telling you anything. Review a tenth of it each month, keep a hidden part for decisions, and compare versions only on cases that did not change.
+
+None of these problems causes an error. The test stays green and the number even goes up.
+
+This is part 2 of a two-part series. [Part 1](/blog/golden-dataset-llm-evaluation) builds the first 50 cases.
+
+The numbers come from simulations with invented success rates, because only there the real quality is known. No model was called, and [the scripts are in the repository](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/golden-set).
+
+## The short version
+
+| Problem | How you notice it | What to do |
+|---|---|---|
+| Stale answers | A correct answer fails | Store the source and a review date per case |
+| Overfitting | The score rises, complaints do not fall | Hidden cases, used only before a release |
+| Leak into the prompt | An example in the prompt is also a test case | Check for it in CI |
+| Changed set | The score jumps on the day of an edit | Compare on unchanged cases |
+| No information left | Everything passes for months | Move easy cases out, add harder ones |
+
+## Your score rises while the quality stays the same
+
+You try a prompt, run the 50 cases, change a sentence and run them again. After 20 attempts you keep the best one. How good is it really?
+
+I simulated prompts that all have the same real success rate of 80.8%. Every difference between them is luck. This is the best score among them, on average:
+
+| Prompts tried | 50 cases | 200 cases |
+|---|---|---|
+| 1 | 80.8% | 80.8% |
+| 5 | 86.2% | 83.5% |
+| 20 | 89.3% | 85.2% |
+| 50 | 90.9% | 86.0% |
+
+After 20 attempts you report 89% and your users get 81%. Nobody cheated. Choosing the highest number is enough.
+
+Competitions for machine learning know this problem from [public leaderboards](https://arxiv.org/abs/1502.04585): people who submit often begin to fit the hidden data. An agent that improves prompts overnight does the same much faster than a person.
+
+A larger set makes the effect smaller but does not remove it.
+
+### Three habits that limit it
+
+1. **Split the set.** Work with two thirds, and look at the rest only before a release. The result there is the one you report.
+2. **Write down how many versions you tried.** "Best of 20" and "the second attempt" are different claims, even with the same score.
+3. **Do not take a small gain.** If the new prompt is not clearly better, keep the old one. The [CI gate](/blog/llm-regression-testing-ci) has a test for this.
+
+The hidden part wears out as well, because each look tells you something about it. Replace some of its cases after a few releases, and move the old ones into the working part.
+
+## Test cases leak into the prompt
+
+A case fails. The quickest fix is to add it to the prompt as an example. The test is green, and now it only checks if the model can copy.
+
+This happens in three ways:
+
+- Somebody pastes a failing case into the prompt.
+- Good production answers are used for examples and for the test set.
+- A knowledge base contains the text the test cases were made from, with the same wording.
+
+The same problem exists for whole models. When researchers wrote [new questions in the style of a well-known maths test](https://arxiv.org/abs/2405.00332), some model families scored up to 8% lower than on the old, public one.
+
+A simple check finds the first two. Mine cuts every text into groups of three letters and looks for test cases whose groups are nearly all in one line of the prompt:
+
+```js
+const lines = prompt.split('\n').filter((line) => line.trim()).map(trigrams)
+if (lines.some((line) => contained(trigrams(input), line) > 0.9)) {
+  problems.push(`${id}: its text is in the prompt`)
+}
+```
+
+It finds copies and small edits, not paraphrases. That is fine, because copies are the common case.
+
+When you need an example in the prompt, write a new one about the same rule. Then the test case still measures if the model understood it.
+
+## The world changes and the answers do not
+
+An expected answer is true on the day it is written. Then the return period changes from 14 to 30 days, and the case begins to fail the correct version.
+
+That is the good outcome, because you see it. The bad one is that the assistant still says 14 days, and the test approves it.
+
+Three things help:
+
+- **Link the case to its source.** Add a field such as `"depends_on": "returns-policy"`. When the policy changes, search for it and review those cases first.
+- **Give each case a review date.** Check a tenth of the set each month, the oldest first. For 60 cases that is six, about ten minutes.
+- **Look at cases that changed their result without a change on your side.** The model or the data moved.
+
+When you correct an expected answer, do it in a separate commit with a reason. A commit that changes the prompt and the expected answers together can prove anything.
+
+## Compare versions only on unchanged cases
+
+Here is an invented example of what a useful update does to a chart. In March, the set had 50 cases. Until June, the team removed 5, corrected 5 expected answers and added 20 difficult cases:
+
+| | March | June |
+|---|---|---|
+| Whole set | 82% | 72% |
+| The 40 cases that did not change | 78% | 90% |
+
+The first row says that the product got worse, and the second that it got better. Both are correct. Only the second one compares the same things.
+
+To calculate it, give each case an ID and a checksum of its input and expected answer. Then keep only results where both match:
+
+```js
+const common = after.filter(({ id, hash }) => old.get(id)?.hash === hash)
+```
+
+Save the results per case, not only the total. Without them you cannot calculate this later.
+
+After a large update, run the current version and the last release on the new set. You get a new starting point, and the chart has a marked break instead of a mysterious drop.
+
+## When traffic changes, change the weights
+
+If you follow part 1, every topic has a similar number of cases, and the share of traffic is a weight. That makes one kind of maintenance cheap.
+
+In December, "delivery" may double. You do not need new cases. Update the weights from last month's traffic and calculate the score again.
+
+You do need new cases when a topic appears that has none. Look at requests that your assistant could not assign to any topic. If they pass a few percent of traffic, they are a new one.
+
+## Remove cases that tell you nothing
+
+A case that every version has passed for half a year costs money and time in each run. It also makes the score look calm: if 40 of 50 cases always pass, you can only move between 80% and 100%.
+
+Do not delete such cases. Sort them:
+
+| Case | Where it goes |
+|---|---|
+| Critical, for example a refusal that must work | Stays, runs every time |
+| Easy, always passes | Moves to a weekly run |
+| Duplicate of another case | Removed |
+| The feature no longer exists | Removed, with a note in the commit |
+| Fails sometimes | Stays; read [how to handle unstable cases](/blog/flaky-llm-tests-ci) |
+
+Then fill the free places with cases that separate good versions from bad ones. The best source is a request where two of your versions gave different answers.
+
+## Who owns the set?
+
+If nobody does, developers fix red cases until they are green, and some of those fixes are changes to the expected answer.
+
+A small rule is enough. A person who knows the business approves changes to expected answers, and a developer approves the rest. In Git, a `CODEOWNERS` line for the dataset file does this without a meeting.
+
+Keep the file next to the prompt and the code. One commit then shows which prompt was tested on which cases. The post on [prompt versioning](/blog/prompt-versioning-git-vs-registry) explains why that is usually simpler than a separate tool.
+
+## A monthly routine
+
+1. Review the oldest tenth of the cases against the current rules.
+2. Add new complaints to their own group.
+3. Update the weights from last month's traffic.
+4. Check for a topic without cases.
+5. Move cases that always pass to the weekly run.
+6. Run the linter, and commit the changes without touching the prompt.
+7. Run the current version on the new set and mark the break in the chart.
+
+For 60 cases I would plan an hour. That is an estimate, not a measurement.
+
+## What this does not solve
+
+A golden dataset only tells you about the situations inside it. Watch production too, with [alerts on quality](/blog/llm-quality-alerts) and samples that a person reads. When production and the dataset disagree, production is right, and you have found your next cases.
+
+## References
+
+### Sources
+
+- [The Ladder: A Reliable Leaderboard](https://arxiv.org/abs/1502.04585) - why repeated submissions overfit the test data
+- [Generalization in Adaptive Data Analysis and Holdout Reuse](https://arxiv.org/abs/1506.02629) - how a hidden set wears out
+- [A Careful Examination of LLM Performance on Grade School Arithmetic](https://arxiv.org/abs/2405.00332) - new questions against a public test
+- [Lab for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/golden-set) - simulations, linter and the comparison script
+
+### Further Reading
+
+- [LLM as a judge: agreement with people](/blog/llm-as-a-judge-human-agreement)
+
+---
+
+~Seb 👊
