@@ -1,0 +1,133 @@
+---
+title: 'RAG Similarity Threshold: Can a Score Say "No Answer"?'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'embeddings', 'search', 'ai-engineering', 'data']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'I removed the answers for half of the questions. A RAG similarity threshold that kept 95% of the good questions stopped only 7 to 11% of the others.'
+---
+
+A vector search always finds something. Ask a database full of medical texts for the best pizza in Naples, and it returns ten passages, neatly sorted.
+
+So how does your assistant know that it should say "I do not have this information"? A popular idea is a threshold: if the best result has a similarity below 0.7, there is no answer.
+
+I tested how well this works. For questions about something completely different, it worked every time. For the questions that really matter, it was **only a little better than guessing**.
+
+This is part 3 of a three-part series. Part 1 shows [where a RAG pipeline loses the answer](/blog/rag-wrong-answer-debugging), and part 2 covers [reading PDFs and tables](/blog/rag-pdf-parsing-tables).
+
+## The test
+
+I used two public collections with questions and marked answers: SciFact, with scientific statements, and NFCorpus, with questions about food and health. The embedding model was `bge-small-en-v1.5`.
+
+For half of the questions, I **removed all relevant texts** from the search. These questions fit the subject of the collection perfectly, but the answer is not there. This is the typical case in a company: the question about parental leave is a normal question, and somebody forgot to upload the document.
+
+Then I compared the score of the best result:
+
+| Collection | Answer exists, middle value | Answer missing, middle value |
+|---|---|---|
+| SciFact | 0.79 | 0.76 |
+| NFCorpus | 0.74 | 0.71 |
+
+The difference is there, but it is small, and the two groups overlap almost completely. In SciFact, 80% of the questions with an answer had a score between 0.72 and 0.87. Without an answer, it was 0.70 to 0.82.
+
+## What a threshold does with this
+
+A threshold can make two mistakes. It can stop a good question, or let a bad one through. I set it so that a certain share of the good questions survives:
+
+| Keep this share of good questions | Stops without an answer, SciFact | NFCorpus |
+|---|---|---|
+| 95% | 11% | 7% |
+| 90% | 21% | 14% |
+| 80% | 47% | 27% |
+
+If you want to lose only 5% of the good questions, you stop about one in ten of the bad ones. If you want to stop nearly half of them, as in the last row for SciFact, you must refuse every fifth good question. Your users will notice that.
+
+Another way to say it: take one question with an answer and one without. How often does the one with the answer have the higher score? In **70%** of cases for SciFact, and 59% for NFCorpus. Guessing would be 50%.
+
+I also tried the distance between the first result and the next nine. The idea is that a real answer should stand out. It was hardly better: 73% and 60%.
+
+## Where it works well
+
+I asked ten questions that have nothing to do with the collections: pizza, a router, the weather, a train ticket.
+
+Their best scores were between 0.45 and 0.59. In both collections, **all ten** were below the threshold that keeps 95% of the good questions.
+
+So the score answers one question well: "Is this about our subject?" It does not answer the other one: "Do we have the answer?"
+
+This makes sense if you think about what an embedding is. It describes what a text is **about**. "How long is parental leave?" and a passage about the rules for sick leave are about nearly the same thing. The similarity is high, and it should be.
+
+## Do not copy a number
+
+Many examples on the internet use 0.7 or 0.8. In my test, the threshold for 95% was 0.70 in one collection and 0.59 in the other, **with the same model**. With another model, the whole scale is different.
+
+So find your own number:
+
+1. Take 100 real questions for which you know that the answer exists.
+2. Save the score of the best result for each.
+3. Take the value that 95 of them reach. This is your first threshold.
+4. Take 50 questions without an answer and count how many are stopped.
+5. Repeat it when you change the model, the way you cut texts, or the kind of documents.
+
+```js
+export function thresholdThatKeeps(scoresOfGoodQuestions, share = 0.95) {
+  if (scoresOfGoodQuestions.length === 0) throw new Error('no scores')
+  const sorted = [...scoresOfGoodQuestions].sort((a, b) => a - b)
+  return sorted[Math.floor(sorted.length * (1 - share))]
+}
+```
+
+If step 4 shows that almost nothing is stopped, you have not made a mistake. You have measured the limit of the method.
+
+## What to use for the difficult cases
+
+**Let the model decide, with the passages in front of it.** Reading a text and checking if it contains an answer is a different task from comparing two vectors. Give it a clear way out: "If the sources do not contain the answer, write NOT FOUND." Then measure how often it uses it. In part 1, my very small model often did not.
+
+**Demand evidence.** The model must name the passage and copy the sentence with the answer. Code can check if this sentence exists in the source. An invented quote is easy to find.
+
+**Ask a second model only this question:** does the passage contain the answer, yes or no? A small and cheap model may be enough. But test it as a judge first, because [judges like to say yes](/blog/llm-judge-bias-position-length).
+
+**Use the threshold as the first step.** It costs nothing, because you have the score already. It stops the pizza before you pay for a model.
+
+## Three levels, three answers
+
+"No answer" is not one case. The user should see different things:
+
+| What you know | What the assistant should do |
+|---|---|
+| Score far below the threshold | "I can only help with questions about our products." |
+| The subject fits, but there is no answer | "I did not find this. Here are the closest documents." |
+| There is an answer | The answer, with its source |
+
+The second row is the most valuable one, for you. **Save all these questions.** Sort them by frequency each week, and you have a list of the documents that are missing. No other report shows so clearly what your users need and do not get.
+
+## Test the "no"
+
+Most test sets contain only questions with answers. A system that always answers something gets a perfect grade there.
+
+Make a second group: 50 questions about your subject for which there is no answer. You can create them as I did. Take existing questions, and remove their documents from a copy of the index. Then watch two numbers together:
+
+- good questions that were answered
+- questions without an answer that were refused
+
+Never look at only one of them. It is very easy to improve one by destroying the other.
+
+## The short version
+
+The similarity score tells you if a question fits your documents. It hardly tells you if the answer is in them. Use a threshold for strange questions, find it with your own data, and let a model with sources decide about the rest. And collect the questions without an answer, because they are your list of missing documents.
+
+## References
+
+### Sources
+- [BEIR](https://github.com/beir-cellar/beir) - the source of both collections
+- [bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) - the embedding model in the test
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rag-pipeline) - removed answers and all thresholds
+
+### Further Reading
+- [Hybrid search in Postgres](/blog/hybrid-search-postgres-pgvector) - a second signal next to the vectors
+- [Recall@k and precision@k](/blog/recall-at-k-precision-at-k-rag) - measuring the search itself
+
+---
+
+~Seb 👊

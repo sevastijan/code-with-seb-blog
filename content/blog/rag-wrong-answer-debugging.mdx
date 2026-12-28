@@ -1,0 +1,148 @@
+---
+title: 'Debugging RAG: Find the Step That Lost the Answer'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'debugging', 'ai-engineering', 'observability', 'search']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'I broke one RAG pipeline in five ways. Four of them produced confident wrong answers, and no prompt could repair them. Four counters show where to look.'
+---
+
+The assistant gives a wrong answer. What do you do first? Most people open the prompt. They add "be precise", "do not invent anything", and "this is very important".
+
+In a RAG system, this is usually the wrong place. Between the document and the answer, there are many steps, and most of them have nothing to do with the prompt. If the right passage never reached the model, no sentence in the prompt can bring it back.
+
+I built a small RAG pipeline and broke it on purpose, in five different ways. Then I counted where the information got lost.
+
+This is part 1 of a three-part series. Part 2 looks at [reading PDFs, tables and web pages](/blog/rag-pdf-parsing-tables), and part 3 at [questions without an answer in the documents](/blog/rag-no-answer-similarity-threshold).
+
+## Four questions for each wrong answer
+
+For a question with a known answer, you can check four places, in this order:
+
+1. **Index:** is the passage with the answer in the database at all?
+2. **Results:** did the search find it?
+3. **Prompt:** is the important sentence in the text that the model received?
+4. **Answer:** did the model use it?
+
+The first "no" is the place of the error. Everything after it is a consequence.
+
+This needs no special tool. You need the question, the expected sentence, and a log of the results and of the final prompt.
+
+## Five ways to break it
+
+My documents describe 40 invented hotels, with eight facts each. I asked 60 questions such as "Villa Olivia: Until what time is breakfast served?" The search used the embedding model `bge-small-en-v1.5` and returned three passages. The answers came from Qwen3 with 1.7 billion parameters, on my laptop.
+
+| What I did | In the index | In the results | In the prompt | Right answer |
+|---|---|---|---|---|
+| Nothing, healthy | 60 | 59 | 59 | 57 |
+| Every sixth document missing | **48** | 48 | 48 | 49 |
+| Passages without the hotel name | 60 | **7** | 7 | 15 |
+| Only one search result | 60 | **44** | 44 | 47 |
+| Passages cut after 80 characters | 60 | 59 | **29** | 33 |
+| A careless instruction | 60 | 59 | 59 | 57 |
+
+You can read the error from the table. The number falls at one place, and it stays low.
+
+Sometimes there are a few more right answers than passages in the prompt. That is luck. If the model sees another hotel with breakfast until 10:30, it may give the right time for the wrong reason. This is why you should not look only at the answers.
+
+### Missing documents
+
+A file could not be read, a job stopped after a timeout, a filter excluded a folder. The program wrote one line into a log, and nobody read it.
+
+**The check:** count. How many documents are in the source, and how many in the index? Compare the two numbers every day. It is the simplest check in this article, and I would build it first.
+
+### Passages that lost their context
+
+This was the worst one: from 59 passages found to 7. I had only removed the name of the hotel from the passages. Then a passage says "Breakfast is served until 10:30", and there are 40 of these. The search cannot know which one belongs to Villa Olivia, and neither can the model.
+
+**The check:** read ten random passages without their document. Would you know what they are about? If not, add the title and the headings to each one, as in [context for chunks](/blog/rag-chunk-context-parent-document).
+
+### Too few results
+
+With one result, 15 of the 59 were lost. The right passage was there, on place two or three.
+
+**The check:** measure recall for several numbers of results. How to do that is described in [recall@k](/blog/recall-at-k-precision-at-k-rag).
+
+### Cut before the model
+
+This error is hard to see, because the search looks perfect. The right passage was found, in 59 of 60 cases. But on the way to the prompt, a function shortened each text, and the fact was behind the cut.
+
+In real systems, this happens through a limit on tokens, a preview field that is used by mistake, or an old variable for "maximum length".
+
+**The check:** save the **final** prompt, exactly as it was sent, and look for the expected sentence in it. Do not save only the IDs of the results.
+
+### The instruction
+
+I replaced a strict instruction ("use only the sources") with a careless one ("give a helpful and complete answer"). For these questions, it changed nothing: 57 and 57.
+
+That does not mean that the instruction is unimportant. For questions **without** an answer in the documents, it matters more. But it shows how small its part is when the passage has arrived.
+
+## Broken looks like healthy
+
+I also counted answers that were wrong and still sounded sure, without "not found":
+
+| What I did | Wrong and confident |
+|---|---|
+| Healthy | 3 of 60 |
+| Missing documents | 10 |
+| Only one result | 12 |
+| Cut passages | 19 |
+| Passages without the hotel name | **45** |
+
+My instruction said that the model should write NOT FOUND if the sources did not contain the answer. In most cases, it did not. It took the time or the price of another hotel, because this was in front of it.
+
+A larger model will admit it more often. But the user cannot see the difference between a broken search and a good one. **They see a clear sentence in both cases.** So errors of the search come to you as "the AI is lying", and that is why everybody opens the prompt.
+
+## Build the counters once
+
+Collect 50 questions, and for each one the sentence that contains the answer. Then run a script after each change:
+
+```js
+export function firstLoss({ expected, indexed, results, prompt, answerIsRight }) {
+  const has = (texts) => texts.some((text) => text.includes(expected))
+  if (!has(indexed)) return 'index'
+  if (!has(results)) return 'search'
+  if (!prompt.includes(expected)) return 'prompt'
+  return answerIsRight ? 'none' : 'model'
+}
+```
+
+`indexed` are all passages of the right document in the database. In a large system, ask the database for them by the ID of the document, and do not load everything.
+
+Then count the results: 4 times index, 11 times search, 2 times prompt, 3 times model. Now you know what to work on this week, and you do not have to discuss it.
+
+The comparison with `includes` is strict. If your cleaning changes spaces or quotes, clean the expected sentence in the same way first.
+
+## In production, you have no expected answer
+
+For real questions, nobody has marked the right passage. But some signs need no label:
+
+- **Documents in the source and in the index:** the difference should be zero.
+- **Age of the newest passage:** if nothing new has arrived for three days, a job has probably stopped.
+- **Passages with an unusual length:** very short ones are often remains of tables and menus.
+- **Share of answers with "not found":** a sudden change in either direction is a signal.
+- **The 50 test questions, every night, against the real index.** This finds most of the errors above, and before your users do.
+
+When a user reports a wrong answer, take the saved prompt and ask the four questions. After ten minutes, you have the place. And then the question becomes test number 51.
+
+## The short version
+
+Do not start with the prompt. Check if the passage is in the index, in the results, in the final prompt, and in the answer, in this order. The first gap is your error. In my test, four of five faults were before the model, and each of them produced confident wrong answers.
+
+Next: [what gets lost when you read a PDF](/blog/rag-pdf-parsing-tables).
+
+## References
+
+### Sources
+- [bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) - the embedding model in the test
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rag-pipeline) - the hotels, the faults and the counters
+
+### Further Reading
+- [How many questions a RAG test needs](/blog/rag-evaluation-dataset-size) - 50 is a start, and not the end
+- [Outdated documents in RAG](/blog/rag-outdated-documents-versions) - when the passage is there and still wrong
+
+---
+
+~Seb 👊

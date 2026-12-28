@@ -1,0 +1,176 @@
+---
+title: 'PDF Parsing for RAG: How an Empty Cell Became a Wrong Price'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'pdf', 'ai-engineering', 'python', 'data']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Two PDFs that look the same gave two different texts. An empty table cell moved a price to the wrong column. What PDF parsing for RAG loses, and how to see it.'
+---
+
+A table in a PDF says that there is no express shipping to Spain. The cell is empty. For a person, this is clear.
+
+A common Python library reads this line as:
+
+```text
+Spain 7 EUR 80 EUR
+```
+
+The empty cell is gone. Now it looks as if express shipping costs 80 euros. The 80 belongs to the next column: from this amount, shipping is free.
+
+No error appeared. The text looks clean. And the best search and the best model of the world cannot repair it, because the information has been lost before they start.
+
+This is part 2 of a three-part series. Part 1 shows [how to find the step that lost the answer](/blog/rag-wrong-answer-debugging), and part 3 covers [questions without an answer](/blog/rag-no-answer-similarity-threshold).
+
+## A PDF is not a text
+
+A PDF is a set of instructions for a printer: put these letters at this position. There may be no paragraphs, no columns and no table. What looks like a table are some words and some lines near them.
+
+A library has to guess the rest. Sometimes it guesses well.
+
+I made small documents with known content, so that I could compare, and read them with `pypdf` 7.4.2 and `pdfplumber` 0.11.11. Other tools and versions will give other results. The kinds of errors are the same.
+
+## Two columns, two results
+
+I created the same page twice: two columns, one about returns and one about repairs. On the screen, both files look the same. Only the order in which the text was written into the file is different.
+
+`pypdf` read the first one perfectly, one column after the other. For the second one, it returned this:
+
+```text
+Returns. Customers can return an item Repairs. A repair takes up to 14 days.
+within 30 days after the delivery. The During this time, customers receive a
+item must be unused. The refund is paid replacement. For lamps, the customer
+```
+
+Two rules, mixed line by line. "Within 30 days after the delivery" now stands directly behind "A repair takes up to 14 days".
+
+`pdfplumber` mixed the columns in both files with its standard settings, because it goes by the position on the page.
+
+So "we tested it with a PDF, and it worked" does not mean much. The next file may come from another program and have another order inside.
+
+I asked a small language model four questions about the mixed text, and it answered all of them correctly. Models are surprisingly good at this. But this was a short text with two subjects. Your search has to work with it too, and it gets a passage about returns and repairs at the same time.
+
+## Headers and footers
+
+Both libraries also returned this on each page:
+
+```text
+Example Shop Ltd. - Internal handbook - Confidential
+Page 1 of 2
+```
+
+In a document with 200 pages, these lines are in the index 200 times. They stand in the middle of sentences that continue on the next page, and they make all passages a little more similar to each other.
+
+They are easy to find: a line that appears on most pages, at the same place, is not content. Replace the numbers before you compare, so that "Page 1 of 2" and "Page 2 of 2" count as the same line.
+
+```python
+import re
+from collections import Counter
+
+def repeated_lines(pages, share=0.6):
+    """Lines at the edge of the page that appear on most pages."""
+    seen = Counter()
+    for page in pages:
+        lines = [line.strip() for line in page.splitlines() if line.strip()]
+        edge = set(lines[:2] + lines[-2:])
+        seen.update({re.sub(r"\d+", "#", line) for line in edge})
+    return {line for line, n in seen.items() if len(pages) > 2 and n / len(pages) >= share}
+```
+
+Look at the list before you delete anything. A warning that is printed on each page may be important, and then once is enough, but not zero times.
+
+## Tables
+
+Now back to Spain. I made twelve tables with shipping costs for twelve countries. Some cells for express shipping were empty. Then I gave them to Qwen3 with 1.7 billion parameters, in four forms, and asked: "What does express shipping to this country cost?"
+
+| Form of the table | Right, cell has a value | Right, cell is empty |
+|---|---|---|
+| Plain text, as from the PDF | 19 of 36 | **0 of 46** |
+| Markdown, empty cells stay empty | **36 of 36** | 11 of 46 |
+| Markdown with "not available" | **36 of 36** | 16 of 46 |
+| One sentence for each row | **36 of 36** | 1 of 46 |
+
+The first column shows how much the form is worth. The same numbers, only with borders between them, and 19 became 36.
+
+The second column is sobering. Even with "not available" in the cell, this small model mostly took a number from the neighbourhood. A larger model will do better here. But the plain text cannot be repaired by any model: if three values became two, **nobody can know** which one is missing.
+
+### Get the real table
+
+`pdfplumber` has a separate function for tables. For my file, with lines around each cell, the result was complete:
+
+```python
+page.extract_table()
+# ['Spain', '7 EUR', '', '80 EUR']
+```
+
+The empty cell is there. From this, you can build any form you like. For tables without lines, the function has to guess the borders, and you must check the result.
+
+### Or do not ask the model
+
+Shipping costs are not text. They are data. If you know that a table is important, put it into a database, and give the assistant a tool: `get_shipping_cost(country, type)`. The tool returns "not offered", and nobody has to read between the lines.
+
+I would do this for prices, opening hours and limits. For all the other tables, use Markdown with a word in the empty cells, and repeat the header if you cut a long table into parts.
+
+## Web pages have their own traps
+
+HTML has a structure, so it should be easier. I made a page with a menu, a rule about returns, a table, a hidden old rule and a footer. The simplest way with BeautifulSoup, `get_text()`, gave this:
+
+```text
+ReturnsHome Lamps Sale: 50% off everythingReturnsLamps can be returned
+within 30 days.CountryCostPolandfreeSpain7 EUROld rule: 14 days.Cookies.
+```
+
+Three problems in two lines:
+
+- **Words stick together.** Nobody will ever find "CountryCostPolandfreeSpain7". Use a separator: `get_text(" ", strip=True)`.
+- **The menu is content.** "50% off everything" is now part of the rule for returns. Read only the main part of the page.
+- **Hidden text is visible.** The old rule with 14 days was hidden with CSS. The library does not know CSS, so your assistant now knows two rules. This is also a way to hide instructions for a model on a page.
+
+If the page belongs to you, do not read the HTML at all. Take the text from the CMS or the database.
+
+## Look at it
+
+You cannot write a test for each error that a PDF can contain. But you can look:
+
+1. Take 20 documents from different sources. Not the 20 nicest ones.
+2. Put the page and the extracted text next to each other.
+3. Read them. Really.
+
+It takes one afternoon, and I do not know a better investment in a RAG project.
+
+After that, let code look for warning signs:
+
+| Sign | Possible reason |
+|---|---|
+| Almost no text on a page | A scan, it needs OCR |
+| Very long "words" | Missing spaces |
+| Many lines with only numbers | A table was taken apart |
+| The same line on each page | Header or footer |
+| Strange characters | A font without a proper table of characters |
+| Far fewer pages than last time | The file could not be read completely |
+
+A document with a warning goes on a list for a person. It should not go silently into the index, and it should not silently be missing either.
+
+Save the **original file** and the version of your reader with each document. When you improve the reader, and you will, you can read everything again.
+
+## The short version
+
+What the reader loses, no later step brings back. Check the order of columns, remove repeated lines, keep the empty cells of tables, and read only the main part of web pages. Put important tables into a database. And before you compare embedding models, read twenty of your own documents as your model sees them.
+
+Next: [can the search tell you that there is no answer?](/blog/rag-no-answer-similarity-threshold)
+
+## References
+
+### Sources
+- [pypdf: text extraction](https://pypdf.readthedocs.io/en/stable/user/extract-text.html) - why it is difficult, from the people who build it
+- [pdfplumber](https://github.com/jsvine/pdfplumber) - the settings for tables
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rag-pipeline) - the documents, the readers and the table test
+
+### Further Reading
+- [Chunking strategies](/blog/rag-chunking-strategies-tested) - what comes after the reading
+- [Prompt injection](/blog/prompt-injection-attacks-llm-security-guide) - what hidden text can do
+
+---
+
+~Seb 👊
