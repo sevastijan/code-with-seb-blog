@@ -1,0 +1,165 @@
+---
+title: 'RAG Chunk Size: Why hit@5 Picks the Wrong One'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'chunking', 'embeddings', 'vector-search', 'ai-development']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'I tested five RAG chunk sizes on the PostgreSQL docs. hit@5 prefers 512 tokens. With the same context budget, 128 wins. Overlap and silent truncation, measured.'
+---
+
+Ask which RAG chunk size to use and you will hear 512 tokens, 1,000 characters, or "it depends". I tested five sizes on the PostgreSQL documentation with 72 questions, and got two different winners from the same data:
+
+- By **hit@5**, the usual metric, 512 tokens is best and 128 is clearly worse.
+- With **the same number of tokens sent to the model**, 128 is best and 512 is clearly worse.
+
+Both numbers are correct. Only the second one compares like with like. This article explains why, what overlap adds, and how one chunk size can lose half its text without an error.
+
+This is part 1 of a three-part series on chunking. Part 2 compares [ways to split a document](/blog/rag-chunking-strategies-tested), and part 3 covers [giving a chunk its context back](/blog/rag-chunk-context-parent-document).
+
+## Why chunk size matters at all
+
+A RAG system cuts documents into pieces, turns each piece into a vector, and looks for the pieces closest to the question. The size of a piece pulls in two directions:
+
+- **Too large**, and one vector has to describe several topics. It matches everything a little and nothing well.
+- **Too small**, and the piece loses its meaning. "The default is 16" is useless if you do not know what it is the default of.
+
+You also pay for size later, because the pieces you find go into the prompt.
+
+## How I tested it
+
+The text is 19 chapters of the PostgreSQL 18 documentation, about 344,000 tokens of prose, tables and code. I drew 100 passages at random and wrote a question in plain words for each of the 72 that had one clear answer, such as "Why is my table file still huge after a vacuum?". For every question I marked the exact sentence that answers it. A search counts as a hit only if that whole sentence is in the returned text.
+
+The embedding model is bge-small-en-v1.5, a small open model that runs on a laptop. I repeated the size test with keyword search (BM25), to see which effects come from the model.
+
+Remember three limits as you read. This is one set of documents and one small model. I wrote the questions with the passages in front of me, which makes them easier than real ones. And with 72 questions, a difference of a few points means nothing. I say so where that applies.
+
+## Two metrics, two winners
+
+| Chunk size | hit@5 | Tokens in those 5 chunks | Hits within 2,000 tokens | Hits within 4,000 tokens |
+|---|---|---|---|---|
+| 64 | 0.43 | 320 | 0.58 | 0.68 |
+| 128 | 0.57 | 640 | **0.75** | **0.81** |
+| 256 | 0.61 | 1,280 | 0.65 | 0.75 |
+| 512 | **0.67** | 2,560 | 0.62 | 0.69 |
+| 1,024 | 0.46 | 5,120 | 0.29 | 0.38 |
+
+hit@5 asks whether the answer is somewhere in the first five chunks. Five chunks of 512 tokens hold four times as much text as five chunks of 128. Of course the answer is in there more often. You are comparing 2,560 tokens of context with 640.
+
+The fair question is: **for the context I am willing to pay for, how often is the answer in it?** With a budget of 2,000 tokens, you can send fifteen chunks of 128 tokens or three of 512. The fifteen small ones contained the answer in 75% of cases, and the three large ones in 62%.
+
+If you compare chunk sizes with a fixed number of results, you will almost always conclude that bigger is better. Then you pay for it on every request.
+
+### How sure is this?
+
+Going from 512 to 128 tokens at a budget of 2,000 fixed 17 questions and broke 8. The 95% interval for the difference runs from 0 to 26 points, so the direction is likely and the size is uncertain. Between 128 and 256, the interval includes zero. Read the table as "somewhere between 128 and 256", not as "exactly 128".
+
+Published work agrees that there is no single number. A [multi-dataset study](https://arxiv.org/abs/2505.21700) found 64 to 128 tokens best for short factual answers, and 512 to 1,024 for questions that need broader context. My questions are the first kind. If your users ask for summaries or comparisons, expect larger chunks to do better.
+
+## The size that fails without an error
+
+Look at the last row again. At 1,024 tokens, the results collapse. That is not because large chunks are bad:
+
+| Chunk size | Vector search, hit@5 | Keyword search, hit@5 |
+|---|---|---|
+| 512 | 0.67 | 0.67 |
+| 1,024 | **0.46** | 0.72 |
+
+Keyword search got better with 1,024 tokens, as you would expect from more text per result. Vector search got much worse. The reason is that bge-small reads **512 tokens at most**. In my setup, as in many libraries, everything after that is cut off before the model sees it. Half of every chunk was in the database, ready to be returned, and invisible to search.
+
+Nothing warned me. No error, no log line. Five results held twice as much text as before, and found fewer answers.
+
+Check this in your own system today:
+
+1. Find the maximum input length of your embedding model.
+2. Count your chunks with **that model's tokenizer**, not in characters or words.
+3. Fail the import when a chunk is too long.
+
+```python
+def check_chunks(chunks, count_tokens, limit=512):
+    """Stops the import if the embedding model would cut any chunk."""
+    too_long = [c for c in chunks if count_tokens(c) > limit]
+    if too_long:
+        raise ValueError(f"{len(too_long)} chunks exceed {limit} tokens")
+```
+
+Leave room for what gets added to the text. The model's own special tokens count, and so do a title or a heading that you put in front of each chunk.
+
+Characters are a poor substitute. In this text, one token was about 4.3 characters on average, so 1,000 characters is around 230 tokens. Code, tables and languages other than English use more tokens for the same length.
+
+## What overlap adds
+
+Overlap repeats the end of one chunk at the start of the next, so that a sentence cut in half is whole in at least one of them. The usual advice is 10% to 20%. Here is what it did:
+
+| Chunks | Answers cut in half | Tokens to embed | Hits within 2,000 tokens | Hits within 4,000 tokens |
+|---|---|---|---|---|
+| 128, no overlap | 4% | 344,000 | 0.75 | 0.81 |
+| 128, overlap 16 | 1% | 391,000 | 0.78 | 0.92 |
+| 128, overlap 32 | 0% | 457,000 | 0.81 | 0.83 |
+| 128, overlap 64 | 0% | 686,000 | 0.81 | 0.92 |
+| 256, no overlap | 4% | 344,000 | 0.65 | 0.75 |
+| 256, overlap 32 | 0% | 392,000 | 0.74 | 0.83 |
+| 256, overlap 64 | 0% | 456,000 | 0.71 | 0.81 |
+| 256, overlap 128 | 0% | 684,000 | 0.74 | 0.83 |
+
+Every setting with overlap did a little better than none. More overlap did not do better than a little. For the two pairs I tested statistically, 32 tokens at size 128 and 64 at size 256, the interval includes zero, so I would not call the gain proven.
+
+What is certain is the cost. An overlap of half a chunk doubles the vectors you compute, store and search. It also fills your context budget with repeated text.
+
+Published studies point the same way. A [study on chemistry papers](https://arxiv.org/abs/2506.17277) generally favoured low overlap. A [study on government regulations](https://arxiv.org/abs/2609.31660) found 32 tokens better than both 0 and 64. Neither makes a case for a lot of it.
+
+**My rule:** with fixed-size chunks, use about 10%. Do not tune it further until everything else is done. Overlap repairs damage from cutting in the wrong place, and it is better to cut in the right one. That is the subject of [part 2](/blog/rag-chunking-strategies-tested), where the gain was several times larger.
+
+## Choose your own size in an hour
+
+You do not need a framework for this. You need questions with known answers.
+
+1. Take 50 to 100 questions, from real users if you have them.
+2. For each one, mark the sentence in your documents that answers it.
+3. Decide on a context budget. Start from what you can afford per request.
+4. Try 128, 256 and 512 tokens. Fill the budget with the best results and count how often the sentence is inside.
+5. Look at the questions that changed, not only at the average.
+
+The core of the measurement is small:
+
+```python
+def hit_within_budget(ranked_chunks, answer, budget, count_tokens):
+    """True if the answer is in the chunks that fit into the budget."""
+    used = 0
+    for chunk in ranked_chunks:
+        used += count_tokens(chunk)
+        if used > budget:
+            return False
+        if answer in chunk:
+            return True
+    return False
+```
+
+Marking the answer sentence, and not the "correct chunk", is what makes this work. Chunk numbers change every time you change the size. The sentence stays the same.
+
+If all your documents fit into the model's context, first ask whether you need retrieval at all. I wrote about that trade-off in [when to use a 1M token context window](/blog/gpt-6-astra-1m-context-window-when-to-use).
+
+## The short version
+
+Compare chunk sizes at an equal number of tokens, never at an equal number of results. For factual questions, start with 128 to 256 tokens. Keep every chunk under the limit of your embedding model, and make the import fail when one is not. Add about 10% overlap if you cut at fixed positions, and then stop tuning it.
+
+Next: [five ways to split the same documents](/blog/rag-chunking-strategies-tested), and why the plainest one that respects headings won.
+
+## References
+
+### Sources
+- [Rethinking Chunk Size for Long-Document Retrieval](https://arxiv.org/abs/2505.21700) - small chunks for facts, large ones for broad questions
+- [Chunk Twice, Embed Once](https://arxiv.org/abs/2506.17277) - chunk size and overlap on chemistry papers
+- [Parser, Chunking, and Embedding Interactions](https://arxiv.org/abs/2609.31660) - a factorial study on regulatory documents
+- [Chunk documents for retrieval](https://docs.langchain.com/oss/python/langchain/chunking) - LangChain's guide, with the 10% to 20% starting point
+- [bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) - the embedding model and its 512-token limit
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rag-chunking) - questions, splitters and scoring
+
+### Further Reading
+- [pgvector filtering](/blog/pgvector-filtering-iterative-scan) - another way to get fewer good results than you asked for
+- [HNSW vs IVFFlat in pgvector](/blog/hnsw-vs-ivfflat-pgvector-benchmark) - what more vectors cost in the index
+
+---
+
+~Seb 👊
