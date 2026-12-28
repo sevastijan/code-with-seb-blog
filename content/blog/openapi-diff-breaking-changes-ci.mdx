@@ -1,0 +1,191 @@
+---
+title: 'OpenAPI Diff in CI: The Check That Passes Every Time'
+date: '2026-12-28'
+category: 'Development'
+tags: ['openapi', 'api-versioning', 'ci-cd', 'testing', 'rest-api']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'An OpenAPI diff in CI catches API breaking changes, if it can fail. I ran 19 changes through three tools. One passes all by default, and none saw cents become euros.'
+---
+
+An OpenAPI diff compares two versions of an API description and tells you which changes break existing clients. Put it in CI, and a pull request that renames a field fails before anybody ships it.
+
+I ran 19 single changes through three tools. The plain command, `oasdiff breaking old new`, **returned success for all 19**, including a deleted endpoint. It printed the errors and exited with code 0. With one more flag it works well.
+
+This article shows how to set the check up, what each tool catches, and which breaking changes none of them can see.
+
+This is part 2 of a four-part series. Part 1 measures [which API changes break real clients](/blog/api-versioning-breaking-changes), part 3 covers [implementing versions](/blog/rest-api-versioning-implementation), and part 4 [APIs that AI agents call](/blog/api-design-for-ai-agents).
+
+## The flag that makes it a check
+
+```bash
+oasdiff breaking old.yaml new.yaml                  # prints errors, exit code 0
+oasdiff breaking --fail-on ERR old.yaml new.yaml    # prints errors, exit code 1
+```
+
+Without `--fail-on`, the command is a report. In a pipeline it shows a green tick next to a list of breaking changes, and nobody opens the log of a green job.
+
+So test the check itself. Remove an endpoint on a branch, push it, and make sure that the job turns red. This takes five minutes, and it is the only proof that the gate is closed.
+
+## Three tools, 19 changes
+
+I compared [oasdiff](https://github.com/oasdiff/oasdiff) 1.46.0, [openapi-changes](https://github.com/pb33f/openapi-changes) 0.6.0 and [openapi-diff](https://github.com/OpenAPITools/openapi-diff) 2.1.8. "Stops" means an exit code that fails the job.
+
+| Change | oasdiff with `--fail-on ERR` | openapi-changes | openapi-diff with `--fail-on-incompatible` |
+|---|---|---|---|
+| Add a response field | Passes | Passes | Passes |
+| Add an optional request field | Passes | Passes | Passes |
+| Add an enum value to a response | Stops | Stops | Stops |
+| Response field can be `null` | Stops | Stops | **Passes** |
+| Integer becomes a decimal | Stops | Stops | Stops |
+| Number becomes a string | Stops | Stops | Stops |
+| Rename a required field | Stops | Stops | Stops |
+| Required response field becomes optional | Stops | Stops | Stops |
+| Add a required request field | Stops | Stops | Stops |
+| Shorter `maxLength` in a request | Stops | Stops | Stops |
+| Remove an enum value from a request | Stops | Stops | Stops |
+| Remove an operation | Stops | Stops | Stops |
+| Change a default value | **Passes** | Stops | **Passes** |
+
+The tools agree on most of it, and they are stricter than many API policies. All three stop a new enum value in a response, which [broke five of eight clients](/blog/api-versioning-breaking-changes) in my test.
+
+Two rows separate them:
+
+- **`null`.** openapi-diff let it through, and it broke the TypeScript clients that validate.
+- **Defaults.** Changing the default page size from 50 to 20 gives existing callers fewer results, with no error anywhere. Only openapi-changes stopped it. oasdiff lists it as information in its changelog.
+
+I would pick **oasdiff** for a pipeline, because it is a single binary, reads both versions straight from git, and has clear settings for exceptions. Choose openapi-changes if default values matter to you, or if you like its reports. openapi-diff needs Java and fits teams that already use Maven.
+
+## What none of them can see
+
+The table has 13 rows. The other six changes passed everywhere:
+
+| Change | Why no tool stops it | Does it break clients? |
+|---|---|---|
+| Optional field is no longer sent | The description allowed it all along | Not in my test |
+| Integer grows past 32 bits | Same description | Yes, Java |
+| Date with an offset instead of `Z` | Still a valid `date-time` | Yes, some TypeScript clients |
+| Date without a time zone | The server no longer follows its own description | Yes, 6 of 8 clients |
+| Cents become euros | Same name, same type | Every client, silently |
+| Cents become euros, with a new description | Only text changed | Every client, silently |
+
+A diff compares **descriptions**. It knows nothing about what the server really sends. That leaves two gaps, and each has its own fix.
+
+### Gap 1: the server does not match the description
+
+If the file is written by hand, it will drift from the code. Then you are comparing two documents that are both wrong. You have two options:
+
+- **Generate the file from the code**, and commit it. The diff then compares what the code says.
+- **Validate real responses in your integration tests.** Every test that calls the API also checks the body against the schema.
+
+The second one is a few lines:
+
+```typescript
+import { readFileSync } from 'node:fs';
+import Ajv from 'ajv';
+import addFormats from 'ajv-formats';
+
+const spec = JSON.parse(readFileSync('openapi.json', 'utf8'));
+const ajv = addFormats(new Ajv({ strict: false, allErrors: true }));
+ajv.addSchema(spec, 'openapi');
+
+/** Fails the test when a body does not match a schema from the specification. */
+export function expectSchema(name: string, body: unknown) {
+  const validate = ajv.getSchema(`openapi#/components/schemas/${name}`);
+  if (!validate) throw new Error(`No schema named ${name}`);
+  if (!validate(body)) throw new Error(ajv.errorsText(validate.errors, { separator: '\n' }));
+}
+```
+
+In my run this caught the date without a time zone, the renamed field and the unknown enum value. If your file is OpenAPI 3.1, import `ajv/dist/2020` instead, because 3.1 uses a newer JSON Schema.
+
+### Gap 2: the meaning changed
+
+No tool reads `50` and understands that it used to be `5000`. A review rule helps more than a tool: **if the meaning changes, the name changes**. Then the change becomes a rename, and the diff stops it.
+
+An example-based test also helps. Keep a few recorded responses from the last release, and assert on real values, such as "this order costs 4999".
+
+## The pipeline
+
+oasdiff can read a file from another git branch, so you do not need to store the old version:
+
+```yaml
+name: API contract
+on: pull_request
+
+jobs:
+  breaking-changes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - run: go install github.com/oasdiff/oasdiff@v1.46.0
+      - name: Compare with the target branch
+        run: |
+          oasdiff breaking --fail-on ERR --format githubactions \
+            "origin/${{ github.base_ref }}:openapi.yaml" openapi.yaml
+```
+
+Three details matter:
+
+1. **`fetch-depth: 0`** downloads the history. Without it the target branch may not be there.
+2. **Pin the version.** These tools change their opinion about what is breaking, and you do not want that to happen on a Friday.
+3. **Compare with what is deployed**, if that is not the target branch. For an API with releases, compare with the last tag.
+
+If the file is generated, add a step that generates it again and fails when the result differs from the commit. Otherwise somebody changes the code, forgets the file, and the diff sees nothing.
+
+## When you break it on purpose
+
+A check without a way around it gets deleted. Decide in advance how an accepted break looks:
+
+- **A new version.** The change goes into the new version, and the check compares each version only with itself. This is the default.
+- **An exception file.** `oasdiff` takes `--err-ignore` with a list of accepted errors. The file is in the repository, so the exception is reviewed like code.
+- **Severity levels.** If your documentation tells clients to expect new enum values, lower that one rule with `--severity-levels` instead of ignoring it case by case.
+
+For enums there is a cleaner way. Declare the list as open with `x-extensible-enum` in place of `enum`. oasdiff then reported nothing when I added a value, and the error message itself suggests this.
+
+Avoid a label such as "skip-api-check" that turns off the whole job. It will be used for a harmless change on the same day that somebody else removes a field.
+
+## Where the diff fits with other tests
+
+| Question | Tool |
+|---|---|
+| Did the description change in a breaking way? | OpenAPI diff |
+| Does the server follow the description? | Schema checks in integration tests |
+| Does one specific consumer still work? | Consumer-driven contracts, for example Pact |
+| Is anyone still using this field? | Logs and metrics in production |
+
+Start with the first two. Contract tests between teams are worth their price when you have several consumers inside the company and can make them all take part. For a public API you cannot, so the diff and the logs are what you have.
+
+If the pipeline itself is slow, [optimising CI/CD](/blog/optimizing-cicd-pipelines-dx-deploy-times-guide) is a separate topic. This job takes seconds.
+
+## The short version
+
+- Add `--fail-on ERR`, then prove that the job can fail.
+- Pin the tool, and compare with what is deployed.
+- Check real responses against the schema, because a diff only compares documents.
+- Rename a field when its meaning changes.
+- Give people a reviewed way to accept a break.
+
+When the check stops something you do need to change, you need a second version that does not double your code. That is [part 3](/blog/rest-api-versioning-implementation).
+
+## References
+
+### Sources
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/api-versioning) - the 19 changes and the script that runs the three tools
+- [oasdiff](https://github.com/oasdiff/oasdiff) - flags, severity levels and exceptions
+- [openapi-changes](https://github.com/pb33f/openapi-changes) - the second tool
+- [openapi-diff](https://github.com/OpenAPITools/openapi-diff) - the Java tool
+
+### Further Reading
+- [Zalando guidelines: open-ended lists of values](https://opensource.zalando.com/restful-api-guidelines/#112) - where `x-extensible-enum` comes from
+- [Pact documentation](https://docs.pact.io/) - consumer-driven contract tests
+
+---
+
+~Seb 👊

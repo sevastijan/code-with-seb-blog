@@ -1,0 +1,163 @@
+---
+title: 'API Versioning: One "Safe" Change Broke 5 of 8 Clients'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['api-versioning', 'rest-api', 'openapi', 'backward-compatibility', 'typescript']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'API versioning starts with knowing what breaks. I sent 12 changes to 8 real clients in TypeScript, Python, Java and Go. Adding an enum value broke five.'
+---
+
+API versioning is a way to change an API without breaking the programs that already use it. Before you choose between `/v2` and a header, you need to know which changes need a new version at all.
+
+The usual answer is that adding things is safe and removing things is not. I tested it. I generated clients in four languages from one OpenAPI file, changed one thing at a time in the responses, and recorded what each client did.
+
+**Adding one value to an enum made 5 of 8 clients throw an error.** GitHub's API policy lists that change as [additive, meaning non-breaking](https://docs.github.com/en/rest/about-the-rest-api/breaking-changes). And some changes were worse than an error: the client kept working and returned a wrong amount of money.
+
+This is part 1 of a four-part series. Part 2 covers [catching breaking changes in CI](/blog/openapi-diff-breaking-changes-ci), part 3 [implementing versions without copying your code](/blog/rest-api-versioning-implementation), and part 4 [APIs that AI agents call](/blog/api-design-for-ai-agents).
+
+## The test
+
+The API returns an order with an id, a number, a status, a total in cents, a date, an optional note and a customer. The eight clients:
+
+| Client | How it reads the response |
+|---|---|
+| openapi-fetch | TypeScript types only, no check at runtime |
+| hey-api with zod | Generated TypeScript client that validates |
+| Strict zod | Hand-written schema that refuses unknown fields |
+| Python, openapi-generator | Generated client with pydantic |
+| Python, datamodel-code-generator | Generated pydantic models |
+| Java, openapi-generator | Generated client with Jackson |
+| Java, Jackson 2 | A plain record and the library's default settings |
+| Go, oapi-codegen | Generated client |
+
+All of them were built from the original file and knew nothing about the changes, like every client you have already shipped to.
+
+## Results: changes that are usually called safe
+
+| Change in the response | Clients that threw an error | Which ones |
+|---|---|---|
+| New field | 2 of 8 | Strict zod, Jackson 2 |
+| New enum value | **5 of 8** | Both validating TypeScript clients, both Python clients, generated Java |
+| Optional field is missing | 0 | |
+| Optional field is `null` | 2 of 8 | Both validating TypeScript clients |
+| Integer grows past 2,147,483,647 | 2 of 8 | Both Java clients |
+| Date with an offset, `+01:00` instead of `Z` | 2 of 8 | Both validating TypeScript clients |
+| Date with no time zone | **6 of 8** | All except openapi-fetch and generated Python |
+
+Three of these need a comment.
+
+**A new field is almost safe.** Every generated client ignored it. The two that failed are choices somebody made: a strict schema, and Jackson 2, which refuses unknown fields unless you tell it otherwise. [Jackson 3 turned that off by default](https://github.com/FasterXML/jackson/blob/main/jackson3/MIGRATING_TO_JACKSON_3.md).
+
+**A new enum value is not safe.** Generators turn an enum into a closed list. Only openapi-fetch, the Go client and the plain Java record passed the value through. The others failed on the whole response. One order with the new status in a list of fifty means that the client gets none of them.
+
+**A growing number needs no release.** Nothing changes in your code or in the specification. The counter just crosses 2.1 billion one day and Java clients stop. In OpenAPI, `integer` without `format: int64` becomes a 32-bit `Integer` in Java.
+
+## Results: changes that everybody calls breaking
+
+Here the interesting column is the last one.
+
+| Change in the response | Error | Works, with a wrong value |
+|---|---|---|
+| Field renamed, `total` to `totalCents` | 5 of 8 | **3 of 8** |
+| Required object removed | 4 of 8 | **4 of 8** |
+| Integer becomes a decimal, 4999.5 | 5 of 8 | **2 of 8** |
+| Number becomes a string | 4 of 8 | 1 of 8 |
+| Same field, now in euros and not in cents | 0 of 8 | **8 of 8** |
+
+After the rename, the Go client reported a total of `0`, because Go fills a missing number with zero. The generated Java client returned `null`, and openapi-fetch returned `undefined`. No error, no log line.
+
+When the amount became 4999.5, both Java clients read `4999` and dropped the half cent.
+
+**An error is the good outcome.** Somebody sees it the same day. A zero in an invoice may be found at the end of the quarter.
+
+The last row is the one that no tool can help with. If you change what a number means and keep its name and type, every client accepts it.
+
+## What this means for your rules
+
+I would write the policy like this:
+
+| Change | Treat as |
+|---|---|
+| New optional request field, new endpoint | Safe |
+| New response field | Safe, if your documentation tells clients to ignore unknown fields |
+| New enum value in a response | **Breaking**, unless you said from the start that the list is open |
+| A field that can now be `null` | **Breaking** |
+| New enum value in a request | Safe |
+| Removed or renamed field, changed type | Breaking |
+| Stricter validation of requests | Breaking |
+| Different meaning, unit, default or sort order | **Breaking**, and use a new name |
+
+The difference between your list and GitHub's is not that one is wrong. GitHub tells its users in advance how to treat enum values. If your documentation says nothing, your users get whatever their generator does.
+
+### Design so that you need fewer versions
+
+- **Leave enums in responses open.** Describe the field as a string, list the known values in the description, and say that more will come.
+- **Use `format: int64`** for ids and counters, or send ids as strings.
+- **Name the unit in the field**: `totalCents`, `durationMs`. A unit change then forces a new field.
+- **Send dates in one format**, in UTC with `Z`, and test it.
+- **Prefer objects to bare values.** `total: { amount, currency }` can grow, and `total: 4999` cannot.
+
+And if you are on the reading side: validate what you use, ignore what you do not know, and handle an unknown enum value as its own case. A [zod schema](/blog/zod-typescript-validation-complete-guide) can do all three.
+
+## Do you need versions at all?
+
+Three questions decide it.
+
+**Do you control every client?** If the only consumer is your own web app, deployed together with the API, skip versions. Add the new field, move the client, remove the old one. In a TypeScript monorepo the compiler finds the places for you, which is one of the arguments in [GraphQL vs REST vs tRPC](/blog/graphql-vs-rest-vs-trpc-data-layer-guide).
+
+**Can clients be old?** Mobile apps can. You control the code but not the moment when people update. Plan for versions that are a year old, even without external customers.
+
+**Do strangers build on it?** Then you need versions, a policy and an end date for each version.
+
+## Where to put the version
+
+| | In the path, `/v2/orders` | In a header with a date | In the media type |
+|---|---|---|---|
+| Example | `GET /v2/orders/1` | `API-Version: 2026-12-01` | `Accept: application/vnd.shop.v2+json` |
+| Try it in a browser | Yes | No | No |
+| Visible in logs by default | Yes | Only if you log it | Only if you log it |
+| Caching | Works | Needs `Vary` | Needs `Vary` |
+| Size of one step | The whole API | One change | One resource |
+| Good for | Few, large changes | Many small changes over years | Rarely worth it |
+
+My recommendation:
+
+- **Start with `/v1` in the path** if you expect one or two big changes in the life of the API. It is boring and everyone understands it.
+- **Use a dated header** if the API is a product and you will change it every month. [Stripe](https://docs.stripe.com/api-versions) and GitHub both work this way. It costs more to build, which is the subject of [part 3](/blog/rest-api-versioning-implementation).
+- **Do not use a query parameter.** It gets lost when somebody builds the URL again, for example for the next page.
+
+The real cost of `/v2` is not the path. It is that both versions run at the same time, sometimes for years, and every bug is fixed twice. That is why the first goal is to make fewer breaking changes, and the second to detect them before a release.
+
+## A checklist for one change
+
+1. Is it additive on paper? Check it against the table above anyway.
+2. Can you add a new field next to the old one instead?
+3. If the meaning changes, does the name change too?
+4. Do you know who still reads the old field? If not, log it first.
+5. Has an automatic check compared the old and the new specification?
+
+The last point costs an hour to set up, with one trap that makes the check pass every time. That is [part 2](/blog/openapi-diff-breaking-changes-ci).
+
+## The short version
+
+Adding things is only mostly safe. New enum values and new `null`s break clients that validate, and renames give silent zeros to clients that do not. Keep enums open, put units in names, and treat a changed meaning as a new field. Then choose the path for a few big versions, or a dated header for many small ones.
+
+Run your own API through the [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/api-versioning): replace the specification and the list of changes, and see what your users' generators do.
+
+## References
+
+### Sources
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/api-versioning) - specification, changes and all eight clients with their versions
+- [GitHub: breaking changes](https://docs.github.com/en/rest/about-the-rest-api/breaking-changes) - what GitHub counts as additive
+- [Stripe: how API versioning works](https://docs.stripe.com/api-versions) - backward-compatible changes and dated versions
+- [Jackson 3 migration guide](https://github.com/FasterXML/jackson/blob/main/jackson3/MIGRATING_TO_JACKSON_3.md) - the changed default for unknown properties
+
+### Further Reading
+- [Zalando RESTful API guidelines: compatibility](https://opensource.zalando.com/restful-api-guidelines/#compatibility) - a complete public policy, with open enums
+- [OpenAPI specification: data types](https://spec.openapis.org/oas/v3.0.3#data-types) - `int32`, `int64` and formats
+
+---
+
+~Seb 👊
