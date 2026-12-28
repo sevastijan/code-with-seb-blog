@@ -13,3 +13,5 @@ test("search 40, then remove forbidden", f"select id from (select id, document_i
 A = "select id from chunks where groups && %(groups)s::int[] order by embedding <=> %(e)s::halfvec limit 10"; J = f"select id from chunks where document_id in ({ALLOWED}) order by embedding <=> %(e)s::halfvec limit 10"
 for s in ("off", "strict_order"): test(f"groups on the passage, iterative scan {s}", A, s); test(f"join through folders, iterative scan {s}", J, s)
 test("allowed passages first, then exact order", "with a as materialized (select id, embedding from chunks where groups && %(groups)s::int[]) select id from a order by embedding <=> %(e)s::halfvec limit 10")
+M = f"with a as materialized (select id, embedding from chunks where document_id in ({ALLOWED})) select id from a order by embedding <=> %(e)s::halfvec limit 10"
+test("join, allowed passages first, then exact", M); db.execute("set hnsw.max_scan_tuples = 100000"); test("join, iterative scan strict, no early stop", J, "strict_order"); db.execute("reset hnsw.max_scan_tuples")

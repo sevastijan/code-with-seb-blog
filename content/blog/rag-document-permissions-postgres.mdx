@@ -1,12 +1,12 @@
 ---
-title: 'RAG Document Permissions: Filter Inside the Search'
+title: 'RAG Document Permissions: Filter Before the Search'
 date: '2026-12-28'
 category: 'AI'
 tags: ['rag', 'security', 'postgresql', 'pgvector', 'ai-engineering']
 draft: true
 featured: false
 author: 'Sebastian'
-excerpt: 'Removing forbidden passages after the search left 48% of questions with nothing. RAG document permissions belong inside the query, and here is how to do it.'
+excerpt: 'Removing forbidden passages after the search left 48% of questions with nothing. RAG document permissions in Postgres, with a query that found all.'
 ---
 
 An assistant that answers from company documents has one dangerous question to handle: "How much does my manager earn?"
@@ -78,9 +78,45 @@ order by c.embedding <=> $1
 limit 10;
 ```
 
-Now the database looks for the 10 best passages **among the allowed ones**. In my test, every question got 10 passages, and they were the correct ones.
+This reads like "find the 10 best passages **among the allowed ones**". I expected 10 correct passages for every question. I got this:
 
-The rights are in one place. If somebody loses access to a folder, you delete one row, and the next search knows it.
+| Version | Passages left | Questions with nothing | Correct passages found |
+|---|---|---|---|
+| Condition inside, default settings | 4.5 | **16%** | 44% |
+
+That is hardly better than way 1. The reason is the vector index. Postgres walks through the index, takes about 40 nearest passages, and only **then** checks the condition. In the query, the condition is inside. In the execution, it still comes after the search.
+
+I described this behaviour in [pgvector filtering](/blog/pgvector-filtering-iterative-scan). Permissions are its worst case, because they remove most of the rows. There are two solutions.
+
+**Solution A: let the index continue.** With iterative scans, it searches further until there are 10 allowed passages:
+
+```sql
+set hnsw.iterative_scan = strict_order;
+```
+
+**Solution B: collect the allowed passages first,** and compare the question with all of them, without the vector index:
+
+```sql
+with allowed as materialized (
+  select c.id, c.content, c.embedding
+  from chunks c
+  where c.document_id in (
+    select d.id
+    from documents d
+    join folder_groups fg using (folder_id)
+    join members m using (group_id)
+    where m.user_id = $2
+  )
+)
+select id, content
+from allowed
+order by embedding <=> $1
+limit 10;
+```
+
+`materialized` is important. It tells Postgres to build this list first, so the index cannot be used in the wrong order.
+
+In all versions, the rights are in one place. If somebody loses access to a folder, you delete one row, and the next search knows it.
 
 ## Way 3: copy the groups to each passage
 
@@ -105,21 +141,26 @@ Notice the default value. An empty list means that **nobody** sees the passage. 
 
 | Version | Correct passages found | Median time |
 |---|---|---|
-| Take 10, then remove | 13% | 2.3 ms |
-| Take 40, then remove | 39% | 2.5 ms |
-| Groups on the passage | 97% | 2.7 ms |
-| Groups on the passage, iterative scan | **100%** | 3.4 ms |
-| Join through folders | **100%** | 5.3 ms |
+| Take 10, then remove | 13% | 1.6 ms |
+| Take 40, then remove | 39% | 1.7 ms |
+| Join inside, default settings | 44% | 2.1 ms |
+| Join inside, iterative scan | 92% | 3.7 ms |
+| **Join, allowed passages first** | **100%** | 5.8 ms |
+| Groups on the passage, default settings | 47% | 1.1 ms |
+| Groups on the passage, iterative scan | 93% | 2.4 ms |
+| Groups on the passage, allowed first | **100%** | 2.9 ms |
 
-The times are from my laptop and a small table. Use them to compare, and not as a promise.
+The times are from my laptop and a small table, and they changed by one or two milliseconds between runs. The first column was the same each time.
 
-The 97% in the third row is a known problem of vector indexes. The index first finds the nearest passages and then checks the condition, so a strict condition can leave too few. `hnsw.iterative_scan` lets it continue until there are enough. I measured this in detail in [pgvector filtering](/blog/pgvector-filtering-iterative-scan). Turn it on for this kind of query.
+My first version of this test was wrong, by the way. It showed 100% for the simple join. I had measured the exact result with the same query just before, with the index turned off, and the database driver reused that plan. If your own numbers look too good, check the plan with `explain`.
 
 ### Which one to choose
 
-**Start with the join.** Three milliseconds are nothing next to the seconds that a model needs, and the rights are always current.
+**Start with the join, and collect the allowed passages first.** It is always exact, and a few milliseconds are nothing next to the seconds that a model needs.
 
-Copy the groups to the passages if your measurements show that the join is too slow, or if your search is not in the same database. Then you have a copy that can be out of date, which is the topic of [part 2](/blog/rag-access-control-leaks-cache).
+It has a limit. The time grows with the number of passages that one person can see. Here it was about 1,200. With hundreds of thousands, measure it, and use the iterative scan for people who can see a lot. For them, the index works well anyway, because fewer of the nearest passages are forbidden.
+
+Copy the groups to the passages if the join is too slow, or if your search is not in the same database. Then you have a copy that can be out of date, which is the topic of [part 2](/blog/rag-access-control-leaks-cache).
 
 ## Who is asking?
 
@@ -153,13 +194,13 @@ Permissions break silently. The answer just contains a sentence that it should n
 - A person without groups gets **zero** passages.
 - For some pairs of person and secret document, search with the **exact title** of the document. This is the hardest case, because it is the best match.
 - A passage without groups is not found by anybody.
-- The search also works for someone with very few rights. This finds the problem of way 1.
+- Someone with very few rights still gets 10 passages, if there are 10. This finds the problem of ways 1 and 2.
 
 Add a check in the code between the search and the model as well. Ask the source of truth again for the 10 documents that you are about to send. It costs one small query, and it catches old copies.
 
 ## The short version
 
-A prompt cannot protect a document. Only a filter before the model can. Put it inside the search, because removing passages afterwards left half of the questions without an answer in my test. Start with a join to the real permissions, deny by default, and take the user from the session.
+A prompt cannot protect a document. Only a filter before the model can. Removing passages after the search left half of the questions without an answer in my test, and a condition next to a vector index can do nearly the same. Collect the allowed passages first, with a join to the real permissions, or turn on iterative scans. Deny by default, and take the user from the session.
 
 That closes the front door. Next: [the side doors, such as the cache and the chat history](/blog/rag-access-control-leaks-cache).
 
