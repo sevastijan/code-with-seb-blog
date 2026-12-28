@@ -3,7 +3,7 @@ title: 'Reranker Latency: Time Limits, Fallbacks and Cut Texts'
 date: '2026-12-28'
 category: 'AI'
 tags: ['rag', 'reranking', 'performance', 'nodejs', 'ai-engineering']
-draft: true
+draft: false
 featured: false
 author: 'Sebastian'
 excerpt: 'Reranker latency grows with every candidate: 340 ms for 10 texts, 2.9 s for 100. How to set a time limit with a fallback, and why long texts lose the answer.'
@@ -26,7 +26,7 @@ The model reads the question together with each candidate. Twice as many candida
 | 50 | 1,524 ms | 740 ms | not measured |
 | 100 | 2,862 ms | 1,410 ms | not measured |
 
-These are two of the smallest rerankers. A graphics card is much faster, and a paid service adds the way through the network. But the rule is the same everywhere: time is **candidates multiplied by length**.
+These are two of the smallest rerankers. A graphics card is much faster, and a paid service adds the way through the network. But within this range, a simple rule is close enough: time grows with **candidates multiplied by length**. For models that read thousands of tokens at once, expect it to grow faster than the length.
 
 The user waits for all of this before the first word of the answer. The reranker cannot run in parallel with the model, because it decides what the model reads.
 
@@ -84,7 +84,8 @@ export async function rerankOrKeep(question, results, { score, candidates = 20, 
     signal.addEventListener('abort', () => reject(signal.reason), { once: true });
   });
   try {
-    const scores = await Promise.race([score(question, first.map((r) => r.text), signal), tooLate]);
+    const work = (async () => score(question, first.map((r) => r.text), signal))();
+    const scores = await Promise.race([work, tooLate]);
     if (scores.length !== first.length || !scores.every(Number.isFinite)) throw new Error('Unexpected scores');
     return first
       .map((result, i) => ({ result, score: scores[i] }))
@@ -100,7 +101,7 @@ export async function rerankOrKeep(question, results, { score, candidates = 20, 
 
 `score` is the call to your model or service. It gets the `signal`, so that it can stop its own request.
 
-The race with `tooLate` is there because you cannot trust that every library reacts to the signal. The check of the scores catches a service that returns fewer results than you sent. Without it, passages would get the score of another one or disappear.
+The race with `tooLate` is there because you cannot trust that every library reacts to the signal. The small `async` function around `score` turns an error that is thrown immediately into a normal rejection. Without it, the race would never start, nobody would handle `tooLate`, and Node.js would stop the process when the time is over. The check of the scores catches a service that returns fewer results than you sent. Without it, passages would get the score of another one or disappear.
 
 I simulated 200 questions with a service that normally needs 200 ms, and 3 seconds for every 20th call:
 

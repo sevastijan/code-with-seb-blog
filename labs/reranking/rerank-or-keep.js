@@ -10,7 +10,8 @@ export async function rerankOrKeep(question, results, { score, candidates = 20, 
     signal.addEventListener('abort', () => reject(signal.reason), { once: true });
   });
   try {
-    const scores = await Promise.race([score(question, first.map((r) => r.text), signal), tooLate]);
+    const work = (async () => score(question, first.map((r) => r.text), signal))();
+    const scores = await Promise.race([work, tooLate]);
     if (scores.length !== first.length || !scores.every(Number.isFinite)) throw new Error('Unexpected scores');
     return first
       .map((result, i) => ({ result, score: scores[i] }))
