@@ -1,0 +1,195 @@
+---
+title: 'HNSW Index After Many Updates: Bloat, VACUUM and REINDEX'
+date: '2026-12-28'
+category: 'AI'
+tags: ['postgresql', 'pgvector', 'rag', 'performance', 'embeddings']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'An HNSW index in pgvector doubled in size after many updates, and a search for 10 rows found 3. I measured what VACUUM, REINDEX and pgvector 1.0 change.'
+---
+
+An HNSW index in pgvector does not break when you update rows. It grows, and it fills with dead entries that the search still has to walk through. After I had replaced every row twice, my index was **118 MB instead of 61 MB**, and it found 91% of the right rows instead of 95%.
+
+That is the harmless case. When I replaced the passages about a few topics and searched for the same topics, a search for ten rows returned **three on average, and sometimes none**. The cause was not the index itself but a `VACUUM` that could not do its work.
+
+This is part 2 of a two-part series on keeping a RAG index up to date. Part 1 is about [embedding only the chunks that changed](/blog/rag-index-update-changed-chunks).
+
+## What an update does to the index
+
+Postgres never changes a row in place. It writes a new version and leaves the old one there until `VACUUM` removes it. For a vector index, this means:
+
+1. The new vector is added to the graph, with links to its neighbours.
+2. The old vector stays in the graph as well.
+3. A search walks over both. When it has found an old one, Postgres sees that the row is dead and drops it.
+
+HNSW is a graph: each vector is a point with links to similar ones, and a search follows the links. That is why a dead point cannot simply disappear. Others are connected through it. `VACUUM` has to repair these links, and this makes it slow.
+
+## Five rounds of changes
+
+My test has 30,000 rows with vectors of 384 numbers, on Postgres 18 with pgvector 1.0. In each round, 40% of the rows got a new passage and a new vector. After each round, I asked 300 questions and compared the ten results with an exact search. Recall is the share of the right rows that the index has found.
+
+Without any `VACUUM`:
+
+| Rows replaced | Index | Recall | Median time |
+|---|---|---|---|
+| 0% | 61 MB | 0.947 | 0.9 ms |
+| 40% | 86 MB | 0.934 | 1.0 ms |
+| 80% | 101 MB | 0.933 | 1.2 ms |
+| 120% | 110 MB | 0.922 | 1.1 ms |
+| 160% | 115 MB | 0.916 | 1.2 ms |
+| 200% | 118 MB | **0.914** | 1.1 ms |
+
+With a `VACUUM` after each round:
+
+| Rows replaced | Index | Recall |
+|---|---|---|
+| 0% | 61 MB | 0.951 |
+| 40% | 86 MB | 0.953 |
+| 80% | 86 MB | 0.956 |
+| 120% | 86 MB | 0.958 |
+| 160% | 86 MB | 0.950 |
+| 200% | 86 MB | **0.954** |
+
+Two things follow from this:
+
+- **Regular cleaning is enough.** The index grew once, by the size of one round, and then used the free places again. The quality did not fall.
+- **The speed hardly changed.** Many people look at the query time first. Here it says nothing about the problem.
+
+The difference in recall looks small, about four percent. That is because my changes were spread evenly over all topics. Real changes are not.
+
+## The bad case: all changes in one topic
+
+Imagine that the company writes a new holiday policy. All passages about holidays are replaced at once, and everybody asks about holidays that week.
+
+I took 30 questions, and for each one replaced the 100 rows nearest to it. Together it was 2,447 rows, only **8% of the table**. Then I asked the same 30 questions, always with `LIMIT 10`:
+
+| State | Rows returned, average | Lowest |
+|---|---|---|
+| Before the change | 10.0 | 10 |
+| After it, iterative scan off | **3.0** | **0** |
+| After it, iterative scan on | 10.0 | 10 |
+| After `VACUUM`, iterative scan off | 10.0 | 10 |
+
+A search looks at 40 candidates by default (`hnsw.ef_search`). If most of them are dead, there is little left. There is no error and no warning. The assistant just says that it knows nothing about holidays.
+
+### Which version of pgvector you have matters
+
+An iterative scan continues until it has enough living rows. pgvector 1.0 turns it on by default for HNSW. Versions 0.8 have it, but it is off. Older ones do not have it at all.
+
+So on 0.8, turn it on:
+
+```sql
+ALTER DATABASE app SET hnsw.iterative_scan = strict_order;
+```
+
+It is the same setting that helps with [filters that remove too many rows](/blog/pgvector-filtering-iterative-scan). That article also shows one kind of query that becomes slower with it.
+
+## Autovacuum starts later than you think
+
+Postgres cleans on its own. By default, autovacuum looks at a table when about **20% of its rows** are dead (`autovacuum_vacuum_scale_factor`). My bad case had 8%. Autovacuum would not have started.
+
+Set a lower limit for the table with the vectors:
+
+```sql
+ALTER TABLE vectors SET (
+  autovacuum_vacuum_scale_factor = 0.02,
+  autovacuum_vacuum_threshold = 500
+);
+```
+
+Or call `VACUUM vectors` at the end of each large import. I prefer this, because the import knows best when it has changed a lot.
+
+It takes time. In my test, one round of cleaning needed 54 to 75 seconds for 30,000 rows, and 120 seconds after five rounds without any. Searches and writes continue during that time. The server was also busy with other tests, so take these as rough values.
+
+## A forgotten transaction stops the cleaning
+
+This one surprised me during the test. `VACUUM` finished in 0.0 seconds, reported no problem, and the search still returned three rows.
+
+The reason: another connection had an open transaction that was older than my change. Postgres may not remove a row version that this transaction could still see. So `VACUUM` ran and left everything where it was.
+
+I repeated it on purpose, with a second connection that opened a report and did not close it:
+
+| Step | Time | Rows returned |
+|---|---|---|
+| `VACUUM` while the report is open | 0.0 s | 3.0 |
+| `VACUUM` after the report has ended | 31.5 s | 10.0 |
+
+Any table of the same database can cause it, also one that has nothing to do with your vectors. Typical causes are a long export, a console window that somebody left open, or a worker that calls a model inside a transaction.
+
+Find such transactions with:
+
+```sql
+SELECT pid, state, now() - xact_start AS age, left(query, 60) AS query
+FROM pg_stat_activity
+WHERE backend_xmin IS NOT NULL
+ORDER BY xact_start;
+```
+
+And set a limit, so that a forgotten one is closed:
+
+```sql
+ALTER ROLE app SET idle_in_transaction_session_timeout = '1min';
+```
+
+## When to rebuild the index
+
+`VACUUM` keeps the index usable, but the file does not become smaller. In my test, it stayed at 118 MB after the cleaning. A rebuild brought it back to 61 MB:
+
+```sql
+REINDEX INDEX CONCURRENTLY vectors_embedding_idx;
+```
+
+With `CONCURRENTLY`, searches and writes go on during the rebuild. It needs space for a second index for that time.
+
+| After five rounds | Time | Index | Recall |
+|---|---|---|---|
+| Nothing done | - | 118 MB | 0.914 |
+| `VACUUM` | 120.5 s | 118 MB | 0.951 |
+| then `REINDEX CONCURRENTLY` | 4.3 s | 61 MB | 0.954 |
+
+Look at the times. The rebuild was **28 times faster** than the cleaning. This is why the documentation of pgvector recommends the opposite order for a slow `VACUUM`: first `REINDEX`, then `VACUUM`. The new index holds no dead rows, so there is little left to clean.
+
+The advantage was large here because the whole index fits into memory. If it does not fit into `maintenance_work_mem`, the build becomes much slower. Try it on a copy first. The time of a build for larger tables is in [HNSW vs IVFFlat](/blog/hnsw-vs-ivfflat-pgvector-benchmark).
+
+My rule:
+
+- **A few changes every day:** a lower limit for autovacuum, and nothing else.
+- **A large import, more than about a third of the rows:** `REINDEX CONCURRENTLY`, then `VACUUM`.
+- **All vectors are new,** for example with another model: do not update the rows at all. Build a second column or table and [switch over](/blog/change-embedding-model-without-downtime).
+
+## What to watch
+
+Three numbers are enough:
+
+```sql
+SELECT n_live_tup, n_dead_tup, last_autovacuum,
+       pg_size_pretty(pg_relation_size('vectors_embedding_idx')) AS index_size
+FROM pg_stat_user_tables
+WHERE relname = 'vectors';
+```
+
+1. **Dead rows** compared with living ones. More than 10% for a day means that something holds the cleaning back.
+2. **The size of the index** compared with the day it was built. Twice the size is a good moment for a rebuild.
+3. **Searches that return fewer rows than asked.** Count them in your application. It is the only one that shows what users get.
+
+The best protection is to change fewer rows. If the import [compares passages instead of files](/blog/rag-index-update-changed-chunks), most rows never move, and neither does the index.
+
+## References
+
+### Sources
+
+- [Scripts for this article](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rag-index-update)
+- [pgvector: vacuuming and iterative index scans](https://github.com/pgvector/pgvector#vacuuming)
+- [pgvector: changelog of version 1.0](https://github.com/pgvector/pgvector/blob/master/CHANGELOG.md)
+- [PostgreSQL: routine vacuuming](https://www.postgresql.org/docs/current/routine-vacuuming.html)
+- [PostgreSQL: REINDEX](https://www.postgresql.org/docs/current/sql-reindex.html)
+- [SQuAD 2.0, the texts used in the test](https://rajpurkar.github.io/SQuAD-explorer/)
+
+### Further Reading
+
+- [PostgreSQL: autovacuum settings](https://www.postgresql.org/docs/current/runtime-config-vacuum.html)
+
+---
+
+~Seb 👊

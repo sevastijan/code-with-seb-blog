@@ -1,0 +1,178 @@
+---
+title: 'RAG Index Update: Embed Only the Chunks That Changed'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'embeddings', 'postgresql', 'chunking', 'ai-development']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'A RAG index update where 1% of the lines changed re-embedded 63% of the chunks, or 5%. The difference is only where you cut the text. Tested on real docs.'
+---
+
+A RAG index update should cost as much as the change. If 1% of the text is new, about 1% of the work is needed. In practice, it depends on where you cut the documents.
+
+I took the documentation of Node.js in four real releases and counted how many passages were new each time. Between the first two, **0.9% of the lines** changed. With passages of a fixed length, **63%** of them had to be embedded again. With passages that follow the headings, it was **5%**. With a version number in every passage, it was 100%.
+
+This article shows why, and a small table design that embeds only what it has never seen.
+
+This is part 1 of a two-part series on keeping a RAG index up to date. Part 2 is about [the HNSW index after many updates](/blog/hnsw-index-vacuum-reindex).
+
+## The usual way: embed the whole file again
+
+Most import scripts compare the files. If the file is different, they delete all its passages and embed it from the start. That is easy and correct. It is also a lot of work for one repaired typing error.
+
+In my test, a release touched 32 to 48 of 59 files, and those hold 70% to 96% of the passages. Large files change almost every time. So "embed the changed files" means nearly everything:
+
+| Release | New lines | Passages in changed files |
+|---|---|---|
+| 24.0 to 24.4 | 0.9% | 86% |
+| 24.4 to 24.8 | 3.1% | 96% |
+| 24.8 to 24.12 | 1.0% | 71% |
+
+The price of embeddings is often small, so is this a real problem? For a few thousand passages, no. It becomes one when you import every hour, when you have millions of passages, when the model runs on your own machine, or when every replaced row makes [the vector index bigger and slower to clean](/blog/hnsw-index-vacuum-reindex).
+
+## Compare passages, not files
+
+The better idea: cut the new text into passages, calculate a hash for each, and look which hashes you already have. A hash is a short fingerprint. The same text always gives the same one. Only unknown hashes need an embedding.
+
+Whether this helps depends on one question: **does a change in one place move the borders in all the others?**
+
+| How the text is cut | 24.0 to 24.4 | 24.4 to 24.8 | 24.8 to 24.12 |
+|---|---|---|---|
+| Every 1,000 characters, 200 overlap | **63%** | 83% | 53% |
+| Paragraphs, filled up to 1,000 characters | 11% | 21% | 11% |
+| The same, but starting again at each heading | **5%** | 15% | 4% |
+| Paragraphs, cut where their hash says so | 4% | 12% | 3% |
+
+The numbers say how many passages were new.
+
+### Fixed length: one word moves everything
+
+If you cut after every 1,000 characters and somebody adds a sentence on the first page, then every later border moves by the length of that sentence. All following passages have a new text and a new hash, although nobody touched them.
+
+### Paragraphs: the wave ends by luck
+
+Here you add whole paragraphs until the passage is full. A new paragraph can still push the next one out, and so on. After a while the borders meet again by chance. That is much better, and still two or three times more work than needed.
+
+### Headings: the wave ends at the next heading
+
+If a new passage always begins at a heading, a change can only affect its own section. This is the version I would use. It has a second advantage: a passage never mixes two topics. How this affects the quality of the search is in [chunking strategies, tested](/blog/rag-chunking-strategies-tested).
+
+### Content-defined: for text without headings
+
+The last row uses a trick from backup programs, called content-defined chunking. A paragraph starts a new passage if its own hash can be divided by three. The border depends on the text around it and not on its position, so it stays where it is.
+
+It was slightly better in this test, and part of the reason is that its passages are shorter, about 400 characters instead of 570. Use it for long texts without structure, such as transcripts or contracts from a scanner.
+
+## Do not put changing things into the text
+
+It is good advice to add the title and the headings to each passage, because a passage alone often [lacks its context](/blog/rag-chunk-context-parent-document). It cost almost nothing here: 5.0% instead of 4.8%.
+
+Then I added one more thing, the version: "Node.js v24.4.0" in the first line. Result: **100%** of the passages were new in every release.
+
+The same happens with a date of the last change, a page number, "part 3 of 17" or the name of the file with a version in it. All of these belong in columns next to the text, where you can [filter by them](/blog/rag-outdated-documents-versions).
+
+One warning about the headings: if somebody renames the main title of a document, all its passages change. That is correct, because their meaning for the search has changed too.
+
+## Two tables instead of one
+
+Keep the vectors apart from the passages. Then the same text needs one vector, no matter in how many documents or positions it stands:
+
+```sql
+CREATE TABLE vectors (
+  hash text PRIMARY KEY,
+  embedding vector(384) NOT NULL
+);
+
+CREATE TABLE passages (
+  document_id text,
+  position int,
+  hash text NOT NULL REFERENCES vectors,
+  content text NOT NULL,
+  PRIMARY KEY (document_id, position)
+);
+```
+
+The update of one document has five steps:
+
+1. Cut the new text into passages and calculate the hashes.
+2. Ask which hashes are missing in `vectors`.
+3. Embed only those, **before** the transaction starts.
+4. In one transaction, add the new vectors and write the passages.
+5. In the same transaction, remove the positions after the new end.
+
+Steps 4 and 5 in SQL:
+
+```sql
+BEGIN;
+SELECT pg_advisory_xact_lock(hashtext($1));
+
+INSERT INTO vectors (hash, embedding)
+SELECT * FROM unnest($2::text[], $3::vector[])
+ON CONFLICT DO NOTHING;
+
+INSERT INTO passages (document_id, position, hash, content)
+SELECT $1, * FROM unnest($4::int[], $5::text[], $6::text[])
+ON CONFLICT (document_id, position) DO UPDATE
+SET hash = excluded.hash, content = excluded.content
+WHERE passages.hash <> excluded.hash;
+
+DELETE FROM passages WHERE document_id = $1 AND position >= $7;
+COMMIT;
+```
+
+Four details in it are easy to miss:
+
+- **The model belongs in the hash.** Calculate it from the name of the model plus the text. Otherwise, after a change of the model, you find old vectors for the new model, and [the search quietly breaks](/blog/change-embedding-model-without-downtime).
+- **The way of cutting belongs there too,** if you add headings or clean the text before embedding. Hash exactly what you send to the model.
+- **The lock** stops two imports of the same document from mixing their passages.
+- **The `WHERE` at the end** leaves unchanged rows alone. Without it, every import writes every row again.
+
+I ran this over all four releases:
+
+| Release | Passages | Embedded |
+|---|---|---|
+| 24.0 | 6,293 | 6,261 |
+| 24.4 | 6,365 | 306 |
+| 24.8 | 6,589 | 967 |
+| 24.12 | 6,659 | 243 |
+
+Then I built a second table from nothing with the last release and compared both. **No row was different.** Do this test with your own import as well. A step-by-step update that slowly drifts away from the truth is hard to notice.
+
+Even the first import saved 32 embeddings, because some passages appear twice.
+
+## When a document disappears
+
+The code above handles a document that became shorter. It does not notice a document that is gone, because nobody calls it for that one. Compare the full list of documents regularly, with a safety limit for the case that the source is broken. The details are in [old versions of documents](/blog/rag-outdated-documents-versions).
+
+Vectors that no passage uses stay behind. After three updates, I had 1,148 of them, 15% of all. They are not shown to anyone, because the search joins `passages`. But they take places among the nearest neighbours, so a search for ten can return fewer. Clean them up from time to time, and keep them for some days first: texts often come back, and then the embedding is free.
+
+If people must not know about a deleted text, for example because of a [request to erase personal data](/blog/right-to-erasure-ai-app), do not wait. Remove the vector at once.
+
+## When it is not worth it
+
+- **Small collections.** With 500 passages, embed everything every night. It is one line of code and cannot drift.
+- **Texts that never change,** such as e-mails or signed contracts. A check of the file is enough.
+- **Texts that are written new each time,** such as daily reports. There is nothing to save.
+
+For everything else, measure it before you build. Take two versions of your documents, cut both, and count the new hashes. It takes 20 lines and no embedding, and you will know what an update really costs.
+
+The script for that is in the [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rag-index-update).
+
+## References
+
+### Sources
+
+- [Scripts for this article](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rag-index-update)
+- [Node.js API documentation, source files](https://github.com/nodejs/node/tree/v24.12.0/doc/api)
+- [PostgreSQL: INSERT ... ON CONFLICT](https://www.postgresql.org/docs/current/sql-insert.html)
+- [PostgreSQL: advisory locks](https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS)
+
+### Further Reading
+
+- [restic: how content-defined chunking works](https://restic.net/blog/2015-09-12/restic-foundation1-cdc/)
+- [pgvector](https://github.com/pgvector/pgvector)
+
+---
+
+~Seb 👊
