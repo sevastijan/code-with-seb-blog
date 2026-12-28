@@ -1,0 +1,177 @@
+---
+title: 'SSE Not Streaming? Compression, nginx and Buffering'
+date: '2026-12-28'
+category: 'Development'
+tags: ['nodejs', 'streaming', 'nginx', 'debugging', 'backend']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Your SSE stream works locally but arrives all at once in production. I tested compression and nginx to find what holds it back, and the headers that fix it.'
+---
+
+On your machine, the answer of the model appears word by word. In production, the user looks at an empty box for ten seconds, and then everything appears at once.
+
+The code is the same. Something between your server and the browser collects the data and sends it later.
+
+I sent the same stream through Express compression and nginx in 13 combinations. The usual suspect, nginx buffering, did no harm in my test. **Compression held back everything, each time.**
+
+This is part 1 of a three-part series on streaming. Part 2 is about [streams that survive a lost connection](/blog/resumable-llm-stream-redis-sse), and part 3 compares [SSE and WebSocket](/blog/sse-vs-websocket-llm-streaming).
+
+## How SSE works, in one minute
+
+Server-Sent Events are a normal HTTP response that does not end. The server writes small blocks of text, separated by an empty line:
+
+```text
+id: 1
+data: {"text":"Hello"}
+
+id: 2
+data: {"text":" world"}
+
+```
+
+The browser reads them with `EventSource` or `fetch`. There is no special protocol, and that is the strength of SSE. It is also the weakness, because everything on the way treats it like any other response, and may try to "improve" it.
+
+## The test
+
+The server sends 40 words, one every 50 ms. A healthy stream shows the first word at once and ends after 2 seconds:
+
+| Path | First data after | Arrives in |
+|---|---|---|
+| Direct | 31 ms | 40 parts |
+| Express with `compression` | **2,083 ms** | **1 part** |
+| Express with `compression`, and `flush()` | 2 ms | 40 parts |
+| Express with `compression`, and `no-transform` | 3 ms | 40 parts |
+| nginx, default settings | 18 ms | 40 parts |
+| nginx with gzip for events | **2,059 ms** | **1 part** |
+| nginx with gzip, and `X-Accel-Buffering: no` | 8 ms | 40 parts |
+
+Compression works better with more data, so it waits until it has enough. Forty words are not enough. It sends them when the response ends.
+
+nginx 1.24 and 1.31 behaved in the same way.
+
+## Fix 1: tell everyone not to change the response
+
+One header solved the Express case:
+
+```javascript
+res.writeHead(200, {
+  'Content-Type': 'text/event-stream',
+  'Cache-Control': 'no-cache, no-transform',
+  'X-Accel-Buffering': 'no',
+});
+```
+
+`no-transform` is part of the HTTP standard. It tells every system on the way not to change the content, and compression is such a change. The `compression` package respects it.
+
+`X-Accel-Buffering: no` is for nginx. It turns off buffering for this one response, so you do not need to change the server settings. In my test, it also fixed the case with gzip.
+
+Send both. They cost nothing, and you often do not know what will be between your server and the user next year.
+
+If you want compression for streams, call `res.flush()` after each event. The package adds this method. For short pieces of text, you save little.
+
+### Does nginx gzip compress events by default?
+
+No. By default, gzip is off, and when you turn it on, it compresses only `text/html`. You get the problem if somebody has added `text/event-stream` to `gzip_types`, or has turned on compression for all types with a star. I tested the first.
+
+## What about proxy_buffering?
+
+Most answers to this question say: set `proxy_buffering off`. In my test, the default setting **did not delay** the events, not even with 300 of them at once.
+
+The documentation explains what the setting does. nginx reads the response as fast as it can and keeps it in memory, or in a file if there is too much. That matters when the reader is slow. It does not mean that nginx waits until the buffer is full.
+
+I would still turn it off for streams, with the header above. If a user has a slow connection, your server then notices it, and nginx does not collect data for somebody who may be gone. But if your stream arrives in one piece, look at compression first.
+
+## The second problem: the stream is cut
+
+This one looks different. The stream works, and then it stops in the middle, often after exactly 60 seconds.
+
+nginx closes a connection when the server has sent nothing for some time. The setting is `proxy_read_timeout`, and the default is 60 seconds. It counts the time **between two pieces of data**, not the whole response.
+
+Models that think before they answer, or an agent that waits for a tool, can easily be silent for a minute.
+
+I set the limit to 3 seconds and let the server be silent for 8:
+
+| Server | Result |
+|---|---|
+| Silent | **Cut after 3 seconds** |
+| Sends a ping every second | Complete after 8 seconds |
+
+A ping is a line that starts with a colon. The browser ignores it:
+
+```javascript
+const ping = setInterval(() => res.write(': ping\n\n'), 15_000);
+res.on('close', () => clearInterval(ping));
+```
+
+The HTML standard recommends such a line about every 15 seconds. It also helps with other proxies, load balancers and mobile networks that close quiet connections.
+
+## The third problem: the framework
+
+If neither compression nor a proxy is the reason, look at your own code:
+
+- **You wait for the whole answer.** One `await response.text()` in the middle is enough. Each step must pass the pieces on.
+- **Headers are sent late.** If the model needs five seconds for the first word, the browser has no answer until then. Call `res.flushHeaders()` or write a first event at once.
+- **Pieces are cut in the wrong place.** The network does not know your events. One piece can contain half an event, or three. Collect the text and split it at the empty line. For letters such as "ł" or an emoji, use `TextDecoder` with `stream: true`, because one letter can also be cut in half.
+
+The last one causes strange errors: JSON that fails once in a few hundred answers, and never on your machine.
+
+```javascript
+const decoder = new TextDecoder();
+let rest = '';
+
+for await (const chunk of response.body) {
+  rest += decoder.decode(chunk, { stream: true });
+  const events = rest.split('\n\n');
+  rest = events.pop();
+  for (const event of events) handle(event);
+}
+```
+
+## Find the guilty step in five minutes
+
+Use `curl` with `-N`, which turns off its own buffer, and go from the inside to the outside:
+
+```bash
+curl -N http://localhost:3000/api/chat
+```
+
+```bash
+curl -N -H 'Accept-Encoding: gzip' --compressed https://example.com/api/chat
+```
+
+1. First directly on the server, next to the application. If the words come slowly one after another here, your code is fine.
+2. Then through each proxy, one at a time.
+3. Then from outside, **with** the header `Accept-Encoding: gzip`. Browsers send it, and curl does not. This is why "it works with curl" proves little.
+
+Look at the headers of the answer too. If you see `Content-Encoding: gzip`, something compresses your stream.
+
+The step where the words start to arrive together is the guilty one.
+
+## Keep it working
+
+This problem comes back with every change of the infrastructure, and no normal test finds it, because the content is correct. Add one check that measures time: request a stream from outside, and fail if the first event arrives at the same moment as the last.
+
+I did not test Cloudflare, Vercel or the load balancers of the large clouds. The method above works for them as well.
+
+## The short version
+
+If a stream arrives in one piece, something is compressing it. Send `Cache-Control: no-cache, no-transform` and `X-Accel-Buffering: no`. If it is cut in the middle, something thinks that the connection is dead, so send a ping every 15 seconds. And test with the headers that a browser sends.
+
+But even a perfect stream ends when the user drives into a tunnel. Next: [how to continue an answer after a lost connection](/blog/resumable-llm-stream-redis-sse).
+
+## References
+
+### Sources
+- [Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html) - the HTML standard, including the advice about the ping
+- [nginx proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html) - buffering, time limits and the header
+- [compression for Express](https://github.com/expressjs/compression) - `flush()` and event streams
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/streaming) - the server, the nginx settings and all tests
+
+### Further Reading
+- [LLM rate limiting](/blog/llm-rate-limiting-tokens-per-minute) - what to do before the stream starts
+- [Circuit breaker in Node.js](/blog/circuit-breaker-pattern-nodejs) - when the model does not answer at all
+
+---
+
+~Seb 👊

@@ -1,0 +1,217 @@
+---
+title: 'Resumable LLM Streams: Survive Reloads With Redis and SSE'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'streaming', 'redis', 'nodejs', 'ai-engineering']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'After three lost connections, plain streaming showed 342 words of a 200-word answer. Resumable LLM streams with a Redis stream showed exactly 200.'
+---
+
+The model is in the middle of a long answer. The user's phone changes from Wi-Fi to mobile data, and the connection is gone. What happens now?
+
+In many applications, one of two bad things. The answer stops in the middle, or the browser connects again and the **whole answer starts from the beginning**, at your cost.
+
+I cut the connection three times during an answer of 200 words. With plain streaming, the user saw **342 words**, and the model wrote 345. With the version in this article, both numbers were exactly 200.
+
+This is part 2 of a three-part series on streaming. Part 1 explains [why a stream arrives all at once](/blog/sse-not-streaming-nginx-compression-buffering), and part 3 compares [SSE and WebSocket](/blog/sse-vs-websocket-llm-streaming).
+
+## The surprise in EventSource
+
+`EventSource` in the browser connects again by itself. That sounds perfect, and it is a trap.
+
+It also connects again when the server has **finished**. For the browser, a closed connection is a closed connection. I tested it with an answer that takes one second, and left the page open for 12:
+
+| Page | Answers generated |
+|---|---|
+| Uses `EventSource`, and nothing else | **3** |
+| Closes it after a final event | 1 |
+
+Each time, a new request started a new answer. With a real model, you pay for each one, as long as the tab is open.
+
+So always send a final event, and close the connection when it arrives:
+
+```javascript
+const source = new EventSource(`/api/answers/${id}`);
+
+source.addEventListener('text', (event) => append(JSON.parse(event.data)));
+source.addEventListener('done', () => source.close());
+source.addEventListener('failed', () => {
+  source.close();
+  showRetryButton();
+});
+```
+
+Do not call your own event `error`. `EventSource` uses this name for connection problems, and you could not tell them apart.
+
+## The idea: separate writing from reading
+
+In plain streaming, one request does two jobs. It asks the model and sends the words to the user. If the request dies, both die.
+
+Separate them:
+
+1. A `POST` starts the answer and returns an ID at once.
+2. The answer is written into a **log**, word by word. The writer does not know if anybody is reading.
+3. A `GET` with this ID reads the log from any position, and then follows it.
+
+If the connection is lost, only the reader is gone. A new one continues where the last one stopped.
+
+Redis streams fit well. A stream is a list where each entry has an ID that always grows.
+
+## Writing
+
+```javascript
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const LIFETIME = 3600;
+
+export async function generate(redis, id, tokens) {
+  const key = `answer:${id}`;
+  await redis.xAdd(key, '*', { type: 'start' });
+  await redis.expire(key, LIFETIME);
+  try {
+    for await (const text of tokens) await redis.xAdd(key, '*', { type: 'text', text });
+    await redis.xAdd(key, '*', { type: 'done' });
+  } catch (error) {
+    console.error(`Answer ${id} failed`, error.message);
+    await redis.xAdd(key, '*', { type: 'failed' });
+  }
+}
+```
+
+The log is deleted after an hour. It is there for lost connections, not for the history of the chat. Save the finished answer in your database.
+
+## Reading
+
+SSE has a feature for exactly this. If an event has an `id`, the browser remembers the last one. When it connects again, it sends that ID in the header `Last-Event-ID`. If we use the ID from Redis, the server knows where to continue:
+
+```javascript
+export async function follow(redis, id, lastId, res, { patience = 60_000 } = {}) {
+  const key = `answer:${id}`;
+  let from = /^\d+-\d+$/.test(lastId ?? '') ? lastId : '0-0';
+  let lastNews = Date.now();
+  let lastPing = Date.now();
+  while (!res.destroyed) {
+    const entries = await redis.xRange(key, `(${from}`, '+', { COUNT: 200 });
+    for (const { id: entry, message } of entries) {
+      res.write(`id: ${entry}\nevent: ${message.type}\ndata: ${JSON.stringify(message.text ?? '')}\n\n`);
+      from = entry;
+      if (message.type === 'done' || message.type === 'failed') return res.end();
+    }
+    if (entries.length) lastNews = Date.now();
+    if (Date.now() - lastNews > patience) return res.end('event: failed\ndata: ""\n\n');
+    if (Date.now() - lastPing > 15_000) {
+      res.write(': ping\n\n');
+      lastPing = Date.now();
+    }
+    await sleep(50);
+  }
+}
+```
+
+The bracket before the ID means "after this one", so no word is sent twice.
+
+The ID comes from the browser, so it is checked before it is used. Without a valid one, the reader starts from the beginning, which is what a reloaded page needs.
+
+`patience` handles a writer that has died. Its log never gets a final entry, and without a limit, the reader would wait forever. If your model may think for longer than a minute, let the writer add an entry from time to time.
+
+This version asks Redis every 50 ms. It is simple, and all readers can share one connection. `XREAD` with `BLOCK` avoids the repeated questions, but then each reader needs its own connection.
+
+## The routes
+
+```javascript
+app.post('/api/answers', async (req, res) => {
+  const id = crypto.randomUUID();
+  await saveOwner(id, req.user.id);
+  generate(redis, id, askModel(req.body.question)).catch(reportError);
+  res.status(202).json({ id });
+});
+
+app.get('/api/answers/:id', async (req, res) => {
+  if (!(await isOwner(req.params.id, req.user.id))) return res.sendStatus(404);
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache, no-transform',
+    'X-Accel-Buffering': 'no',
+  });
+  await follow(redis, req.params.id, req.headers['last-event-id'], res);
+});
+```
+
+`saveOwner`, `isOwner`, `askModel` and `reportError` are yours. The check of the owner is not optional. This address returns a private conversation to anybody who knows the ID.
+
+Notice that `generate` runs without `await`. On a normal server, that is fine. On a serverless platform, the process may stop as soon as the response is sent, so use the function that your platform offers for work after the response, or a [job queue](/blog/postgres-job-queue-crashed-workers).
+
+## The results
+
+The answer has 200 words and takes about 6 seconds. The connection is cut three times:
+
+| Version | Words written by the model | Words shown | Correct | Time |
+|---|---|---|---|---|
+| Plain streaming | 345 | 342 | **no** | 11.7 s |
+| With a Redis stream | **200** | **200** | yes | 6.8 s |
+
+The plain version started again after each cut, and the page added the new words to the old ones.
+
+Two more things now work without any extra code:
+
+- **Reload.** The page asks for the same ID and gets everything again, also after the end.
+- **A second device.** In my test, a reader that joined two seconds late received the complete answer, while the first one was still reading.
+
+For 200 short words, Redis used about 6 KB.
+
+## The new problem: nobody stops the model
+
+Before, a closed connection could stop the model. Now it does not, and that is the purpose. But what if the user really wants to stop?
+
+First, a look at plain streaming, because many get this wrong too. I closed the page after one second, in the middle of an answer of 200 words:
+
+| Server | Words that the model wrote |
+|---|---|
+| Does not react to the closed connection | **200** |
+| Passes the stop on to the model | 46 |
+
+A server does not stop its own request to the model just because the user is gone. You have to connect the two:
+
+```javascript
+const stop = new AbortController();
+res.on('close', () => stop.abort());
+const answer = await fetch(modelUrl, { ...options, signal: stop.signal });
+```
+
+With a resumable stream, a closed connection may be a tunnel or a reload, so you need a clear signal. Add a stop button that sends `DELETE /api/answers/:id`. The writer checks for this mark, for example every few words, and stops the request to the model.
+
+You can also stop when nobody has been reading for a few minutes. For expensive answers, that is worth it.
+
+## Do you need this?
+
+Not always. If your answers take three seconds, a "try again" button is enough. The log is worth the work when:
+
+- answers take longer than about ten seconds, as with agents and long documents;
+- people use the product on their phones;
+- each answer costs real money;
+- users switch tabs and come back.
+
+Some libraries offer resumable streams, and most of them use the same idea. If yours does, use it, and test it by cutting the connection.
+
+## The short version
+
+Do not let one request both write and send the answer. Write into a log, and let readers follow it with the ID that SSE gives you for free. Send a final event and close the connection, or the browser will start again. And give the user a stop button, because closing the page no longer stops anything.
+
+Next: [when SSE is not enough, and you need WebSocket](/blog/sse-vs-websocket-llm-streaming).
+
+## References
+
+### Sources
+- [Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html) - reconnecting and `Last-Event-ID`
+- [Redis streams](https://redis.io/docs/latest/develop/data-types/streams/) - IDs, ranges and reading
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/streaming) - the code from this article and its tests
+
+### Further Reading
+- [Semantic cache and wrong answers](/blog/semantic-cache-llm-wrong-answers) - when a similar question comes again
+- [LangGraph checkpoints](/blog/langgraph-checkpointer-durability-postgres) - continuing an agent, not only its text
+
+---
+
+~Seb 👊

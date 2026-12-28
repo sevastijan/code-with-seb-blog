@@ -1,0 +1,137 @@
+---
+title: 'SSE vs WebSocket for LLM Streaming: What to Choose'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['streaming', 'websocket', 'llm', 'architecture', 'nodejs']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'SSE vs WebSocket for LLM streaming, with measurements: bytes per token, the limit of six connections per browser, stopping an answer, and when to switch.'
+---
+
+You want to show the answer of a model word by word. Should you use Server-Sent Events or WebSocket?
+
+For text answers, my recommendation is **SSE**. The user sends one question, and the server sends many words back. That is one direction, and it works with normal HTTP.
+
+WebSocket is the right choice when both sides talk at the same time, for example in a voice conversation. This article shows where the border is, with some measurements that surprised me.
+
+This is part 3 of a three-part series on streaming. Part 1 is about [streams that arrive all at once](/blog/sse-not-streaming-nginx-compression-buffering), and part 2 about [continuing after a lost connection](/blog/resumable-llm-stream-redis-sse).
+
+## The difference in one table
+
+| Question | SSE | WebSocket |
+|---|---|---|
+| Direction | Server to browser | Both |
+| Protocol | Normal HTTP response | Its own, after an HTTP start |
+| Connects again by itself | Yes, with `EventSource` | No, you write it |
+| Continues at the last message | `Last-Event-ID` | You write it |
+| Data | Text | Text and binary |
+| Login, logs, limits per request | As for every other route | Your own solution after the start |
+| Runs on serverless platforms | Usually, with a time limit | Depends on the platform |
+
+The most important row is the one about login and limits. With SSE, each answer is a request. Your middleware checks the user, your logs show a status and a duration, and your [rate limiter](/blog/llm-rate-limiting-tokens-per-minute) counts it.
+
+With WebSocket, there is one request at the start, and then messages. A user who logs out, or loses a permission, keeps the open connection until you close it. Everything that you have for requests has to be built again for messages.
+
+## "WebSocket is faster"
+
+Is it? I sent 1,000 short tokens in both ways and counted the bytes:
+
+| Way | Bytes on the wire |
+|---|---|
+| The text itself | 4,800 |
+| WebSocket | 8,931 |
+| SSE | 20,369 |
+
+SSE needs more than twice as much. Each event has the word `data:`, two line breaks, and the frame of HTTP around it.
+
+But look at the size. An answer of 1,000 tokens costs 20 KB, less than a small picture. A model needs many seconds to write it. Nobody will see the difference.
+
+It would matter with thousands of messages per second, as in a game or a trading screen. A language model does not write that fast.
+
+If you want fewer bytes, send several tokens together, for example every 50 ms. That also gives the browser less work, because it does not draw the page for each word.
+
+## The limit of six
+
+This is a real disadvantage of SSE. With HTTP/1.1, browsers open only six connections to one host. An open stream uses one of them, all the time.
+
+I opened 8 streams on one page, in a browser based on Chromium:
+
+| What I tried | Result |
+|---|---|
+| 8 `EventSource` connections | Only **6** opened |
+| A normal request at the same time | Waited **3 seconds**, until I closed the streams |
+
+The limit is shared between tabs. A user with seven open tabs, each with a stream for notifications, has a broken application. Nothing loads, and there is no error message.
+
+The solution is **HTTP/2**, which sends many streams through one connection. Most hosting platforms and CDNs use it for the browser. Check it in the network tab of your browser, in the column "Protocol". On your own machine, you usually have HTTP/1.1, so you may see this problem only there.
+
+Independent of that, close a stream when the answer is finished. Do not keep one open for each chat "just in case".
+
+## EventSource or fetch?
+
+`EventSource` is simple, but it can only send `GET` requests, and you cannot add your own headers. A long question does not fit into an address, and it should not be there, because addresses end up in logs.
+
+You have two ways:
+
+- **Send the question first.** A `POST` returns an ID, and `EventSource` reads the answer with this ID. You get the automatic new connection, and the answer can be continued. This is the design from [part 2](/blog/resumable-llm-stream-redis-sse), and my first choice.
+- **Use `fetch` and read the stream yourself.** One `POST` is enough, with any header. But you must split the events yourself and handle lost connections. This is fine for short answers.
+
+## "The user wants to stop the answer"
+
+This is often given as a reason for WebSocket: the browser must be able to send "stop" while the answer is coming.
+
+It can do that with SSE as well. Stopping is a second, normal request, for example `DELETE /api/answers/:id`. Or, with plain streaming, the browser just closes the connection.
+
+In both cases, your server has to pass it on to the model. When I tested a server that ignores the closed connection, the model wrote all 200 words for nobody. When the server passed it on, it stopped after 46. WebSocket does not solve this for you either.
+
+The same is true for "approve this step" in an agent. It is a rare message from the user, and a normal `POST` is enough.
+
+## When WebSocket is right
+
+Choose it when the browser sends **a lot, all the time, while it also receives**:
+
+- **Voice.** Audio goes in both directions, in small binary pieces, and the user can interrupt the model at any moment. For audio directly from the browser, look at WebRTC too, because it was made for bad networks.
+- **Working together on a document,** with cursors and changes from many people.
+- **Games and live control,** where each message must arrive in a few milliseconds.
+
+If you choose it, plan the things that SSE gives you for free:
+
+1. A ping in both directions, to notice dead connections.
+2. Connecting again, with a growing and partly random pause. Otherwise all browsers come back at the same second after a deployment. I measured this effect in [exponential backoff](/blog/exponential-backoff-jitter-tested).
+3. A number for each message, so that you can continue after a break.
+4. A check of the permissions during the connection, not only at the start.
+5. A limit for messages per user.
+6. A plan for a slow reader. The library keeps unsent messages in memory, so check `bufferedAmount` and stop sending if it grows.
+
+## Several servers
+
+Both have the same problem when you have more than one server. A user is connected to server A, and the news arrives at server B.
+
+You need something between them, such as Redis or the `LISTEN` command in Postgres. With the log from part 2, it is already solved: any server can read any answer.
+
+Deployments are the second common problem. A restart ends all open connections. With SSE and an ID for each event, the browser comes back and continues, and the user sees nothing. With WebSocket, it depends on the code from the list above.
+
+## Can you change later?
+
+Yes, if you keep one thing separate: the **format of your events**. Define messages such as `text`, `done` and `failed`, and handle them in one function that does not know how they arrived. Then the transport is a small part that you can replace.
+
+So start with SSE. Do not build for a voice feature that may come next year.
+
+## The short version
+
+Use SSE when the model writes and the user reads. It is normal HTTP, it connects again by itself, and your existing tools work with it. It needs more bytes, which does not matter for text, and HTTP/2, which you probably have. Use WebSocket when both sides send all the time, and plan the extra work.
+
+## References
+
+### Sources
+- [Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html) - the HTML standard, including the note on connection limits
+- [WebSocket in browsers](https://developer.mozilla.org/en-US/docs/Web/API/WebSocket) - the API and `bufferedAmount`
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/streaming) - the byte count and the browser test
+
+### Further Reading
+- [GraphQL, REST or tRPC](/blog/graphql-vs-rest-vs-trpc-data-layer-guide) - the same kind of choice for normal requests
+
+---
+
+~Seb 👊
