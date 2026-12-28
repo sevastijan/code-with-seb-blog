@@ -1,0 +1,174 @@
+---
+title: 'Hybrid Search in Postgres: One Query, Three Traps'
+date: '2026-12-28'
+category: 'AI'
+tags: ['postgresql', 'rag', 'pgvector', 'search', 'backend']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Hybrid search in Postgres with pgvector in one SQL query, measured on two test sets. The usual text search function found nothing for 91% of the questions.'
+---
+
+Vector search finds text with a similar meaning. Keyword search finds text with the same words. Hybrid search runs both and combines the results, and Postgres can do it in a single query.
+
+I built it and measured each part on two public test sets. The query was the easy part. With the text search function that most examples use, **keyword search found nothing for 91% of the questions** in one of the sets. And the ranking function that sounds better was clearly worse.
+
+This article gives you a query that works and shows how to avoid three traps.
+
+This is part 1 of a three-part series. Part 2 compares [ways to combine the results](/blog/reciprocal-rank-fusion-vs-weighted-scores), and part 3 is about [searching for error codes and part numbers](/blog/search-error-codes-part-numbers-rag).
+
+## The table
+
+```sql
+create extension if not exists vector;
+
+create table docs (
+  id text primary key,
+  body text not null,
+  embedding vector(384),
+  search tsvector generated always as (to_tsvector('english', body)) stored
+);
+
+create index on docs using gin (search);
+create index on docs using hnsw (embedding vector_cosine_ops);
+```
+
+The `search` column holds the words of the text in their basic form, so that "running" matches "run". Postgres keeps it up to date by itself.
+
+Choose the language that your documents use. With `'english'`, a Polish or German text is cut in the wrong places.
+
+## The query
+
+`$1` is the vector of the question, and `$2` is its text:
+
+```sql
+with vector_hits as (
+  select id, row_number() over (order by distance) as pos
+  from (
+    select id, embedding <=> $1::vector as distance
+    from docs
+    order by distance
+    limit 100
+  ) v
+),
+word_hits as (
+  select id, row_number() over (order by score desc, id) as pos
+  from (
+    select id, ts_rank(search, query, 1) as score
+    from docs,
+      (select nullif(replace(plainto_tsquery('english', $2)::text, '&', '|'), '')::tsquery as query) q
+    where search @@ query
+    order by score desc, id
+    limit 100
+  ) w
+)
+select id,
+  coalesce(1.0 / (60 + vector_hits.pos), 0) + coalesce(1.0 / (60 + word_hits.pos), 0) as score
+from vector_hits
+full join word_hits using (id)
+order by score desc, id
+limit 10;
+```
+
+It takes the best 100 documents from each search and gives points for their position: 1/61 for the first place, 1/62 for the second, and so on. A document that is in both lists gets points twice. This is called reciprocal rank fusion, and part 2 looks at whether it is the best choice.
+
+I checked the query against a separate implementation in Python. The first ten results were identical for all 200 questions that I compared. On 5,183 documents, it took between 15 and 35 ms on my laptop, without a vector index.
+
+The `full join` matters. With an inner join, you would keep only documents that both searches found, and lose what hybrid search is for.
+
+## Trap 1: every word must match
+
+Most examples use `websearch_to_tsquery` or `plainto_tsquery`. Both connect the words of the question with AND. That is right for a search box, where people type two words. It is wrong for a question in a full sentence, because a document must then contain **all** of its words.
+
+| Keyword search | Questions without any result, SciFact | Questions without any result, NFCorpus |
+|---|---|---|
+| All words must match | **91%** | **41%** |
+| Any word may match | 0% | 5% |
+
+SciFact has long questions, which are full scientific claims. NFCorpus has shorter ones about food and health.
+
+You do not get an error. The hybrid query still returns ten results, but they all come from the vector search. You think that you have hybrid search, and you do not.
+
+Postgres has no ready function that connects words with OR. The line with `replace` in the query does it: it lets `plainto_tsquery` clean up the words and then changes AND to OR. The `nullif` handles questions that contain only words such as "what is the", where nothing is left.
+
+There is a price. With OR, more documents match, and Postgres has to rank all of them. On a large table, that can be slow for common words. Measure it with your data.
+
+## Trap 2: the wrong ranking function
+
+Postgres has two functions to rank text matches. `ts_rank` counts how often the words appear. `ts_rank_cd` also looks at how close they are to each other. That sounds better, and many hybrid search examples use it.
+
+I compared them on the same questions, with "any word may match". nDCG@10 tells you how good the first ten results are, where 1 is perfect:
+
+| Ranking | SciFact | NFCorpus |
+|---|---|---|
+| `ts_rank_cd` | 0.329 | 0.238 |
+| `ts_rank_cd`, with text length | 0.374 | 0.246 |
+| `ts_rank` | 0.578 | 0.300 |
+| `ts_rank`, with text length | **0.604** | **0.304** |
+| BM25, outside of Postgres | 0.662 | 0.307 |
+
+`ts_rank_cd` was far behind on both sets. When any word may match, the distance between a few common words says little about the topic.
+
+The "with text length" version is the `1` at the end of `ts_rank(search, query, 1)`. It makes long documents count a little less. It helped each time and costs nothing.
+
+### Do you need BM25?
+
+BM25 is the ranking that most search engines use. Its main advantage is that it knows which words are rare. In "how do I fix a leaking valve", the word "valve" matters more than "fix". The [Postgres documentation](https://www.postgresql.org/docs/18/textsearch-controls.html) says that its own functions use no such global information.
+
+The difference was large on SciFact and almost nothing on NFCorpus. There are extensions that add BM25 to Postgres, for example [ParadeDB](https://github.com/paradedb/paradedb) and [pg_textsearch](https://github.com/timescale/pg_textsearch). I did not test them. Check first whether your database provider lets you install them.
+
+I would start with `ts_rank`, measure, and change it only if keyword search turns out to be the weak part.
+
+## Trap 3: filters in only one half
+
+If customers may see only their own documents, the condition must be in **both** parts of the query:
+
+```sql
+-- in vector_hits and in word_hits
+where tenant_id = $3
+```
+
+If you forget one, documents of other customers come in through the other half. It is an easy mistake, because the query has two places that look almost the same. Row-level security in Postgres is a good second line of defence, since it applies to both.
+
+Do not filter at the end instead. The search would first pick the 100 best documents of all customers, and then throw most of them away. Vector indexes have their own problem with filters, which I tested in [pgvector filtering](/blog/pgvector-filtering-iterative-scan).
+
+## Is it better than vectors alone?
+
+Now the uncomfortable part. This is the same embedding model with and without keyword search:
+
+| Search | SciFact, nDCG@10 | NFCorpus, nDCG@10 |
+|---|---|---|
+| Vectors only | 0.713 | 0.344 |
+| Hybrid, the query above | 0.690 | 0.355 |
+
+On SciFact, it was slightly worse, and on NFCorpus slightly better. **Neither difference is large enough to be sure of.** The 95% interval contains zero in both cases.
+
+So hybrid search is not a free improvement. It helps when keyword search finds things that vectors miss, and it hurts when it pushes good results down. Which one you get depends on your questions, your documents and how you combine the lists.
+
+Three things that you can do:
+
+1. **Measure both on your own questions** before you add it. You need [a small test set](/blog/rag-evaluation-dataset-size) for that.
+2. **Try another way to combine the lists.** In part 2, a simple change made hybrid search better than vectors on both sets.
+3. **Look at the questions that vectors get wrong.** If they contain names, codes or numbers, part 3 is for you.
+
+## The short version
+
+Hybrid search in Postgres needs one table, two indexes and one query. Let any word match, because a full question almost never has all of its words in one document. Rank with `ts_rank` and the text length. Put every filter in both halves. Then measure it against vectors alone, because the plain version was not reliably better in my tests.
+
+Next: [reciprocal rank fusion or weighted scores](/blog/reciprocal-rank-fusion-vs-weighted-scores).
+
+## References
+
+### Sources
+- [Controlling Text Search](https://www.postgresql.org/docs/18/textsearch-controls.html) - Postgres documentation of the query and ranking functions
+- [pgvector](https://github.com/pgvector/pgvector) - vector types and indexes
+- [BEIR](https://github.com/beir-cellar/beir) - the benchmark that contains both test sets
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/hybrid-search) - the query, the check against Python and all measurements
+
+### Further Reading
+- [Recall@k and precision@k](/blog/recall-at-k-precision-at-k-rag) - how to read retrieval metrics
+- [pgvector index comparison](/blog/hnsw-vs-ivfflat-pgvector-benchmark) - when the vector half needs an index
+
+---
+
+~Seb 👊

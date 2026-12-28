@@ -1,0 +1,158 @@
+---
+title: 'Reciprocal Rank Fusion vs Weighted Scores, Measured'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'search', 'ai-development', 'python', 'llm']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Reciprocal rank fusion is the default for hybrid search, but it did not beat plain vectors in my tests. Weighted scores did, on both test sets. When to use each.'
+---
+
+You have two lists of results, one from vector search and one from keyword search. You need one list. The standard answer is reciprocal rank fusion, or RRF, because it is simple and needs no tuning.
+
+I compared it with the other common method, a weighted sum of the scores. **RRF was not measurably better than vector search alone.** The weighted sum was, on both of my test sets.
+
+This article explains both methods, shows the numbers, and tells you when RRF is still the right choice.
+
+This is part 2 of a three-part series. Part 1 builds [hybrid search in Postgres](/blog/hybrid-search-postgres-pgvector), and part 3 is about [error codes and part numbers](/blog/search-error-codes-part-numbers-rag).
+
+## Why you cannot just add the scores
+
+Vector search returns a similarity, for example 0.71. Keyword search returns a score such as 14.2, with no upper limit. If you add them, the keyword score decides everything.
+
+There are two ways out. You can ignore the scores and use only the positions, or you can bring the scores to the same scale.
+
+### Reciprocal rank fusion
+
+Each document gets points for its position in each list, and you add them up:
+
+```python
+def rrf(*lists, k=60):
+    points = {}
+    for results in lists:
+        for position, doc in enumerate(results, 1):
+            points[doc] = points.get(doc, 0) + 1 / (k + position)
+    return sorted(points, key=points.get, reverse=True)
+```
+
+The number `k` decides how much the first places count. With 60, the first place is worth 1/61 and the tenth 1/70, which is almost the same. So being **in both lists** matters much more than being first in one of them.
+
+### Weighted scores
+
+First, bring each list to a scale from 0 to 1. Then add them with a weight:
+
+```python
+def scale(scores):
+    low, high = min(scores.values()), max(scores.values())
+    return {doc: (s - low) / ((high - low) or 1) for doc, s in scores.items()}
+
+
+def weighted(vector, words, weight=0.8):
+    v, w = scale(vector), scale(words)
+    total = {doc: weight * v.get(doc, 0) + (1 - weight) * w.get(doc, 0) for doc in v.keys() | w.keys()}
+    return sorted(total, key=total.get, reverse=True)
+```
+
+This keeps information that RRF throws away: **how much** better one result is than the next. If the best document is far ahead of the others, it stays ahead.
+
+## The results
+
+I used SciFact with 300 questions and NFCorpus with 323. The vectors come from bge-small-en-v1.5, and the keyword search is BM25. The numbers are nDCG@10, which measures how good the first ten results are:
+
+| Method | SciFact | NFCorpus |
+|---|---|---|
+| Keywords only | 0.662 | 0.307 |
+| Vectors only | 0.713 | 0.344 |
+| RRF, k = 60 | 0.705 | 0.346 |
+| RRF, k = 10 | 0.719 | 0.353 |
+| RRF, vectors count twice | 0.719 | 0.351 |
+| Weighted, 0.5 for vectors | 0.714 | 0.353 |
+| Weighted, 0.7 | 0.732 | 0.361 |
+| Weighted, 0.8 | **0.737** | **0.361** |
+| Weighted, 0.9 | 0.726 | 0.359 |
+
+Some of these differences are small, so I calculated a 95% interval for each one against vectors alone:
+
+| Method | Change on SciFact | Change on NFCorpus |
+|---|---|---|
+| RRF, k = 60 | -0.008 (-0.035 to 0.018) | 0.002 (-0.013 to 0.018) |
+| RRF, k = 10 | 0.006 (-0.017 to 0.030) | 0.010 (-0.004 to 0.024) |
+| Weighted, 0.7 | 0.019 (-0.007 to 0.045) | 0.017 (0.003 to 0.032) |
+| Weighted, 0.8 | 0.025 (**0.004 to 0.046**) | 0.017 (**0.006 to 0.030**) |
+| Weighted, 0.9 | 0.013 (**0.002 to 0.026**) | 0.015 (**0.008 to 0.024**) |
+
+If an interval contains zero, the change could be chance. For every version of RRF in the first table, it does. For weights of 0.8 and 0.9, it does not, on either set.
+
+The gain is real but small. Do not expect hybrid search to turn a bad system into a good one.
+
+## Why RRF struggles here
+
+RRF treats both lists as equally good. In both of my sets, they are not. Vector search was clearly better, so every vote for a keyword result has a fair chance to push a better one down.
+
+You can see it in single questions. On SciFact, RRF improved 53 questions and made 48 worse. It moves a lot and gains little. The weighted version with 0.8 improved 56 and made 32 worse.
+
+Giving vectors twice the weight in RRF helped a little, but the interval still contained zero.
+
+My result agrees with a [study of fusion methods](https://arxiv.org/abs/2210.11934) by researchers who worked with Pinecone. They found that a weighted sum beat RRF, that it needs only a few examples to find a good weight, and that RRF reacts to its `k` more than people think.
+
+## Do you have to tune the weight?
+
+The best weight was 0.8 on SciFact, and 0.7 and 0.8 were equal on NFCorpus. These are different topics with different kinds of questions, so 0.8 is a reasonable start **if your vector search is the stronger one**.
+
+If your keyword search is better, for example with short searches for product names, the best weight will be lower. To find out:
+
+1. Take 50 to 100 real questions and mark the right documents.
+2. Measure vectors and keywords separately. The better one should get more weight.
+3. Try 0.5, 0.7, 0.8 and 0.9.
+4. Check the winner on questions that you did not use to choose it.
+
+Do not search for the third decimal. Between 0.7 and 0.9, the differences were small, and a more exact weight would only fit your test questions.
+
+## When RRF is the better choice
+
+- **You have no test questions.** RRF gives an acceptable result without any tuning. A wrong weight can be worse.
+- **The scores have no meaning.** Some search services return only an order, or scores that change between versions.
+- **You combine many lists.** With results from five different searches, scaling each of them becomes fragile.
+- **One list has extreme values.** A single very high score pushes all others in that list close to 0. RRF does not care.
+
+If you use RRF, try `k = 10` as well as 60. In my tests, the smaller number was a little better on both sets, although not by enough to be sure. The usual 60 is a convention, not a law.
+
+## Details that change the result
+
+### How many results from each list?
+
+With only 10 candidates from each search, the first ten results were about as good as with 100. But fewer correct documents reached the first hundred: 89% instead of 97% on SciFact. If a reranker or a model reads more than ten results, take 50 to 100 from each.
+
+### What is the lowest score?
+
+In my test, I scaled the scores over all documents. In a real system, you see only the best 100 from each search. Then the last one gets 0, the same as a document that was not found at all. That is usually fine, but it means that the scale changes with the number of candidates. Set that number once, and measure with the same one that you use in production.
+
+### What if one search finds nothing?
+
+If no word matches, the keyword list is empty, and the result is the vector list. Both methods handle this correctly. But log it. If it happens often, your keyword search is broken, as in [part 1](/blog/hybrid-search-postgres-pgvector), where it was empty for 91% of the questions.
+
+## What I did not test
+
+I used one small embedding model. With a stronger one, keyword search may add even less. Both test sets are in English, and both contain full questions, while short searches behave differently. I also did not test a reranker after the fusion, which can hide the differences between the methods because it sorts everything again.
+
+## The short version
+
+RRF is a safe default when you have nothing to measure with. It was not better than plain vector search in my tests, because it gives a weak list the same vote as a strong one. If you have 50 test questions, use weighted scores and start with 0.8 for the stronger search. It is a few more lines of code, and it was the only method with a clear gain on both sets.
+
+Next: [why customers cannot find their error code](/blog/search-error-codes-part-numbers-rag).
+
+## References
+
+### Sources
+- [An Analysis of Fusion Functions for Hybrid Retrieval](https://arxiv.org/abs/2210.11934) - the study that compares both methods in detail
+- [BEIR](https://github.com/beir-cellar/beir) - the benchmark that contains both test sets
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/hybrid-search) - all variants and the intervals
+
+### Further Reading
+- [MRR and nDCG](/blog/mean-reciprocal-rank-vs-ndcg) - what the numbers in these tables mean
+- [How many test questions you need](/blog/rag-evaluation-dataset-size) - why small differences are often chance
+
+---
+
+~Seb 👊
