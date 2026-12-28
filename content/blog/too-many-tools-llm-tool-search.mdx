@@ -1,0 +1,152 @@
+---
+title: 'Too Many Tools for an LLM? 200 Worked, Search Failed'
+date: '2026-12-28'
+category: 'AI'
+tags: ['tool-calling', 'ai-agents', 'llm', 'mcp', 'tokens']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Too many tools for an LLM? Four current models picked the right one of 200 in 158 of 160 requests. A tool search saved 92% of tokens and lost every fourth.'
+---
+
+Too many tools are first a cost problem and only then an accuracy problem. In my test, four current small models chose the right tool from 200 in 158 of 160 requests. Loading all 200 definitions cost 12,000 to 29,000 input tokens per request, for one call.
+
+The usual fix is a tool search: the model sees one search tool and loads the few definitions it needs. That cut the input by 92% or more. It also dropped the result to **121 of 160**, because the search did not find the right tool. Adding synonyms to the index brought it back to 149.
+
+This is part 3 of a three-part series on tool calling. Part 1 covers [the tool description as a contract](/blog/llm-tool-calling-descriptions), and part 2 covers [errors, timeouts and retries](/blog/llm-tool-call-errors).
+
+## What the providers say
+
+| Source | Advice |
+|---|---|
+| [OpenAI](https://developers.openai.com/api/docs/guides/function-calling) | Aim for fewer than 20 functions at the start of a turn, "just a soft suggestion" |
+| [Claude](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) | Selection degrades beyond 30 to 50 tools; use tool search from 10 tools or 10,000 tokens |
+
+Both offer a built-in tool search. I wanted to know what happens at 200 tools with small current models, and what the search itself costs.
+
+## The test
+
+I built 200 back office tools from 20 kinds of records (invoice, order, ticket, supplier and so on) and 10 actions (create, get, search, update, archive, delete, export, assign, comment, history). Every tool has a description and two parameters.
+
+Then I wrote 40 requests in the way a colleague would, without the name of the tool: "Client 4471 has a new phone number: 600 200 300. Put it in their record." The right answer is `update_customer`.
+
+Right first choice, out of 40:
+
+| What the model sees | Haiku 5.5 | GPT-6 Luna | Mistral 5 Nano | Qwen4 35B | Llama 3.1 8B |
+|---|---|---|---|---|---|
+| 10 random tools | 40 | 39 | 39 | 39 | 38 |
+| 10 tools for the same record | 40 | 40 | 40 | 39 | 38 |
+| 50 tools | 40 | 40 | 39 | 39 | 37 |
+| All 200 tools | 40 | 40 | 40 | 38 | 34 |
+
+For the four newer models, the number made no visible difference. For the older Llama it did, from 38 to 34.
+
+I also expected similar tools to be harder than many tools, so the second row contains `archive_order`, `delete_order`, `update_order` and the rest of one record. That was not harder either.
+
+This does not contradict the documentation. **My catalogue is unusually clean.** Every name follows one pattern, and no two tools do the same thing. A real set from five MCP servers has three tools called `search`, two of them with one-line descriptions. If your selection is bad, look at names and overlaps before you look at the count.
+
+## What 200 tools cost
+
+| Model | Input tokens, 10 tools | Input tokens, 200 tools | USD per 1,000 requests, 10 tools | USD per 1,000 requests, 200 tools |
+|---|---|---|---|---|
+| Claude Haiku 5.5 | 1,770 | 28,786 | 0.23 | 2.93 |
+| GPT-6 Luna | 695 | 12,711 | 0.10 | 1.54 |
+| Mistral 5 Nano | 1,177 | 22,456 | 0.08 | 1.18 |
+| Qwen4 35B | 1,269 | 22,472 | 0.06 | 0.87 |
+
+That is 16 to 19 times the tokens and 13 to 15 times the money, for answers that are no better. These are cheap models and one call per request. An agent sends the definitions again with every step, so ten steps multiply the bill by ten.
+
+Prompt caching softens this. The definitions are the same every time and stand at the start of the prompt, which is the best case for a cache. It does not give you the space in the context window back.
+
+## The search is the weak part
+
+With a tool search, the model sees one tool, `search_tools`. It writes a query, gets the five best matches with their full definitions, and calls one of them. I used BM25, a classic keyword ranking, over names and descriptions. It is also one of the two methods in [Claude's built-in search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool).
+
+| Setup, all with 200 tools | Haiku 5.5 | GPT-6 Luna | Mistral 5 Nano | Qwen4 35B | Total of 160 |
+|---|---|---|---|---|---|
+| All loaded | 40 | 40 | 40 | 38 | 158 |
+| Search with the user's message, no extra call | 22 | 22 | 22 | 21 | 87 |
+| Search tool, the model writes the query | 29 | 31 | 29 | 32 | 121 |
+| Search tool, synonyms in the index | 39 | 37 | 36 | 37 | 149 |
+
+To see why it fails, count how often the right tool was among the results at all. With the plain search that was 123 of 160. When the tool was there, the models chose it 121 times. **The models were fine. The search was blind.**
+
+The reason is the vocabulary. The user says "client", the model searches for "update client phone", and the tool is called `update_customer`. Keyword search does not know that these are the same. "Support cases", "bill" and "opinion" failed in the same way.
+
+The second row deserves a warning, because it is the cheapest to build: take the user's message, find five tools, send only those. It lost almost half of the requests. The model's own query is better, because it already translates the request into an action and an object.
+
+## The fix: synonyms in the index
+
+I asked a model once to write up to eight other words for each of the 20 records and 10 actions. It saw only the tool definitions, never the test requests. The words go into the search index, not into the tool definitions, so they cost no tokens later.
+
+```typescript
+/** Text that the search sees. The model still gets the original definition. */
+function searchText(tool: ToolDefinition, aliases: string[]): string {
+  return [tool.name.replaceAll('_', ' '), tool.description, ...aliases].join(' ');
+}
+```
+
+This raised the right choice from 121 to 149 of 160, for one extra model call in total. Input stayed at 735 to 1,781 tokens per request.
+
+Read the list before you use it. Mine was good, and one alias for "supplier" contained a Korean word.
+
+Eleven requests were still wrong. Seven had no matching tool in the results, and four were bad choices. If you need more than that:
+
+- **Embeddings** instead of keywords, which match meaning. Claude lets you plug in [your own search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool#custom-tool-search-implementation). I did not test this.
+- **More results.** Ten definitions instead of five still cost far less than 200.
+- **Keep the common tools loaded.** Claude's documentation suggests the three to five that you use most.
+
+The search has one more price, which is time. It needs two model calls instead of one. The median went from 1.1 to 1.8 seconds with all tools, to 2.0 to 5.3 seconds with the search.
+
+## Fewer, larger tools
+
+The third way is to merge. Instead of 200 tools, 20 tools with an `action` parameter: `customer` with `action: "update"`. Anthropic [recommends this direction](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools).
+
+| Setup | Right, of 160 | Input tokens |
+|---|---|---|
+| 200 tools | 158 | 12,711 to 28,786 |
+| 20 merged tools | 152 | 3,895 to 6,994 |
+| Search with synonyms | 149 | 735 to 1,781 |
+
+A solid middle, with a single call and no search to maintain. The price is in permissions. A tool `customer` that can read and delete is hard to allow or forbid as a whole, so your code has to check the action. I would merge reads and keep every delete and every payment as its own tool.
+
+## What I would do
+
+| Tools | Decision |
+|---|---|
+| Up to about 20 | Load all of them. A search adds a failure and saves little |
+| 20 to 50 | Load all, use caching, merge what belongs together |
+| More, one product | Merge first, then measure |
+| More, many MCP servers | Tool search, common tools always loaded, synonyms, and a test of the search |
+
+Before any of this, ask whether one agent needs all of them. A [router](/blog/llm-routing-cost-vs-accuracy) that sends billing questions to an assistant with 12 billing tools removes the problem. In a coding tool, removing [MCP servers that you do not use](/blog/developer-mcp-stack-multi-tool-workflow-guide) does the same.
+
+## Test the search on its own
+
+You do not need a model for most of this. Write 30 requests with the right tool next to each, run your search and count how often the tool is in the first five. This is [recall at 5](/blog/recall-at-k-precision-at-k-rag), a normal unit test, and it runs in milliseconds. If the number is below 95%, no prompt will repair it.
+
+Then log two things in production: searches that were followed by no call, and searches repeated with other words. Both show you which synonym is missing.
+
+## Limits of this test
+
+One run per combination through OpenRouter on 28 December 2026, 40 short English requests, one right tool each. After the first run I reworded two requests whose right answer was open to debate. The catalogue is synthetic, and it is cleaner than most. I tested my own BM25 search, not the built-in search of a provider, which may do better. Large models were left out for cost. The [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/tool-calling) contains the catalogue, the requests and the search.
+
+## The short version
+
+Current small models can handle a long list of clearly named tools. Your bill cannot. If you hide the tools behind a search, you now own a search engine, so test it like one, and teach it the words that your users say.
+
+## References
+
+### Sources
+- [Tool search tool, Claude documentation](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) - when to use it, BM25 and regex, custom search
+- [Function calling, OpenAI documentation](https://developers.openai.com/api/docs/guides/function-calling) - advice on the number of functions
+- [Tool search, OpenAI documentation](https://developers.openai.com/api/docs/guides/tools-tool-search) - namespaces and deferred loading
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/tool-calling) - catalogue, requests and scoring
+
+### Further Reading
+- [Advanced tool use, Anthropic](https://www.anthropic.com/engineering/advanced-tool-use) - the reasons behind tool search
+- [Tool search with embeddings, Claude cookbook](https://platform.claude.com/cookbook/tool-use-tool-search-with-embeddings) - a custom search step by step
+
+---
+
+~Seb 👊
