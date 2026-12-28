@@ -1,0 +1,192 @@
+---
+title: 'Legacy System Migration: Why Writing Twice Loses Data'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['legacy-systems', 'migration', 'postgresql', 'architecture', 'data-sync']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'A legacy system migration in small steps needs two databases that agree. I tested three ways to keep them in step. Writing twice left 93 of 20,000 rows wrong.'
+---
+
+A legacy system migration works best in small pieces: move one function, run it next to the old one, compare, switch, and only then take the next. The hard part is not the code. It is the data, because for months **two databases have to agree**.
+
+The obvious way is to write every change to both. In my test, that left about 93 of 20,000 rows different, with no crash and one failed write in a thousand. A small trigger in the old database, with a worker that copies rows, left zero.
+
+This article goes through the steps in order, with the test for the data part.
+
+This is part 2 of a two-part series. Part 1 builds the [anti-corruption layer](/blog/anti-corruption-layer-legacy-api) that keeps old formats out of the new code.
+
+## Why not all at once
+
+A big rewrite has one date on which everything changes. Until then nobody uses the new system, so nobody finds its mistakes. After it, every mistake is found on the same morning, and there is no way back, because the new data only exists in the new place.
+
+The alternative has a name from Martin Fowler, the [strangler fig](https://martinfowler.com/bliki/StranglerFigApplication.html). It is a plant that grows around a tree until the tree is no longer needed. For software it means:
+
+1. Put something in front of the old system that decides where each request goes.
+2. Move one function at a time behind it.
+3. Remove the old part when nothing uses it.
+
+You can stop after any step and still have a working system. That is the real advantage. Priorities change, and half of a strangler migration is useful while half of a rewrite is waste.
+
+## Step 1: a switch in front
+
+All traffic has to pass one point that you control. Often that is a reverse proxy you already have:
+
+```nginx
+location /api/invoices/ { proxy_pass http://new-app; }
+location /              { proxy_pass http://old-app; }
+```
+
+At first, every rule points to the old system. This step changes nothing for the users, so do it alone and let it run for a week. Problems with sessions, cookies and long requests show up here, and they are much easier to understand without a new application behind the switch.
+
+If the old system has no HTTP, the switch is a function in your code: one module that all callers use, with the old implementation behind it.
+
+## Step 2: pick the first piece
+
+The best first piece is small, is used every day, and mostly **reads**. A page that shows invoices is a good one. Creating an invoice is a bad one, because it writes to tables that ten other functions read.
+
+Avoid two popular choices. The most painful part is painful because it is connected to everything. And a part that nobody uses teaches you nothing.
+
+Draw the line along the data. If the new piece has to write to five tables of the old system, the line is in the wrong place. A [diagram of who uses what](/blog/c4-model-diagrams-as-code) helps to find a better one.
+
+## Step 3: keep two databases in step
+
+The new piece needs its own tables, and the old system goes on writing to the old ones. So changes have to flow from old to new, all the time.
+
+I tested three ways. Twenty workers change orders in the old database while a script copies the existing rows in batches of 200. Then I compare all rows. Each number comes from three runs:
+
+| Way | 2,000 orders, 10 changes each | 20,000 orders, 1 change each |
+|---|---|---|
+| Write twice, copy old rows | 6 to 8 rows differ | **90 to 94 rows differ** |
+| Write twice, compare versions | 2 | 4 to 7 |
+| A trigger notes the id, a worker copies the row | 0 | **0** |
+
+There were three different mistakes in the first row, and each needs its own answer.
+
+### The copy brings back old values
+
+The script reads 200 rows. A moment later a user changes one of them, and the change goes to both databases. Then the script writes its batch, with the value from before the change. **This caused most of the wrong rows**, and it happens even when every single write succeeds.
+
+### Two changes arrive in the wrong order
+
+Two users change the same order within a few milliseconds. The old database gets A and then B. The new one gets B and then A. Now they disagree until the next change.
+
+A version number solves both problems. The old table counts each change, and the new one accepts only newer versions:
+
+```sql
+INSERT INTO orders (id, amount, version) VALUES ($1, $2, $3)
+ON CONFLICT (id) DO UPDATE
+  SET amount = excluded.amount, version = excluded.version
+  WHERE orders.version < excluded.version;
+```
+
+It is the same rule as for [events that arrive late](/blog/webhook-idempotency-duplicate-events).
+
+### The second write never happens
+
+The first database says yes, and the second one has a timeout. Or the process stops between the two. No version number helps here, because there is nothing to compare. These are the rows that are left in the second line of the table.
+
+Look at the difference between the columns. Rows that change often repair themselves with the next change. Rows that change once stay wrong forever, and most business data is of that kind. A paid invoice from March will not be touched again.
+
+You can wrap the two writes in retries. That makes the window smaller and does not close it. It is the [dual write problem](/blog/transactional-outbox-postgres), and it has one good answer: write once, and derive the second write from the first.
+
+## The way that worked
+
+Let the old database remember what changed, in the same transaction as the change:
+
+```sql
+CREATE TABLE changed (
+  seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  id  int NOT NULL
+);
+
+CREATE FUNCTION note_change() RETURNS trigger LANGUAGE plpgsql AS $fn$
+BEGIN
+  INSERT INTO changed (id) VALUES (NEW.id);
+  RETURN NEW;
+END
+$fn$;
+
+CREATE TRIGGER note_change AFTER INSERT OR UPDATE ON orders
+  FOR EACH ROW EXECUTE FUNCTION note_change();
+```
+
+A worker then repeats four steps: take some ids, read the **current** rows, translate them, and write them to the new side with the version check. It deletes the ids only after the new side has the data.
+
+Four things make this strong:
+
+- **The old application does not change.** That matters when nobody dares to touch it, or when other programs write to the same tables.
+- **A crash repeats work and loses nothing.** I let the worker fail in 5% of its rounds, and the result was still zero.
+- **It copies the current row, not the change.** Ten changes in a second become one copy.
+- **Your [translator](/blog/anti-corruption-layer-legacy-api) sits in the worker**, so the new tables never see an old format.
+
+Two details to add for real use. Deletes need their own trigger with `OLD.id`, and the worker then removes the row or marks it as deleted. And an old table without a version column needs one, or a trigger that counts. A column with the time of the last change is a weak replacement, because two changes can have the same time.
+
+If you may not add a trigger, read the log of the database. Postgres has [logical replication](https://www.postgresql.org/docs/current/logical-replication.html), and [Debezium](https://debezium.io/documentation/reference/stable/connectors/postgresql.html) reads the logs of Postgres, MySQL, SQL Server and others. It is more to operate, and it also sees deletes and changes made by hand.
+
+## Step 4: compare before you trust
+
+"The sync runs" is not proof. Compare the data every night, for example with one checksum for each block of a thousand rows, and then row by row in the blocks that differ. The number of different rows should be zero, or a list that you can explain.
+
+Then compare **behaviour**. For a while, let the new code answer every read next to the old one, give the user the old answer, and log the differences. GitHub described this in [Scientist](https://github.blog/engineering/scientist/) for its permission code. How to copy the traffic without slowing anybody down is in [shadow deployment](/blog/shadow-deployment-traffic-mirroring).
+
+Expect surprises in both directions. Some differences are bugs in the new code. Others are bugs in the old one that people have built their work around. Decide for each whether to copy it, and write the decision down.
+
+## Step 5: switch reads, then writes
+
+Reads go first. Send a small share of the users to the new side and raise it step by step. If something is wrong, turn the switch back. No data is lost, because the old side is still the only one that is written.
+
+Writes are the real step, because the direction of the copy turns around:
+
+| Phase | Writes go to | Copy runs | Way back |
+|---|---|---|---|
+| Before | Old | Old to new | Not needed |
+| After the switch | New | **New to old** | Turn it back, the data is there |
+| At the end | New | Off | None |
+
+The copy back to the old system is the part that people skip, and it is the part that lets you sleep. Without it, going back after one day means losing one day.
+
+Never let both sides accept writes for the same record. Then each side can win, and you have to merge by hand. Stop writes for a few seconds, wait until the queue of changes is empty, switch, and start again. A short pause that is announced is cheaper than a merge.
+
+## Step 6: remove the old part
+
+A migration is finished when the old part is deleted, not when the new one works. Until then you pay for both. Plan it as its own task:
+
+1. Log every access to the old tables and wait for a full business cycle. A yearly report runs once a year.
+2. Take away the rights to write, then the rights to read.
+3. Keep a backup, and delete the code, the trigger, the worker and the switch.
+
+If this step has no date and no name next to it, it will not happen.
+
+## When not to do this
+
+- **The system is small.** If you can move all data in an hour at night, do that. Two databases in step for months cost more than one careful weekend.
+- **Nobody knows the rules.** When the old behaviour is not written down anywhere, first add tests around the old system.
+- **There is a product that does it.** Moving to a finished product is mostly an import, not a strangler.
+
+## The short version
+
+- Put a switch in front, and move one small, mostly reading piece first.
+- Do not write twice from the application. Note the change in the old database and copy the row.
+- Give rows a version, and accept only newer ones.
+- Compare data and behaviour before you switch.
+- After the switch, copy back to the old side until you are sure.
+
+If you write to two places today, compare them tonight. The query takes a minute to write, and the result is the best argument for the trigger.
+
+## References
+
+### Sources
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/legacy-integration) - `03-sync.mjs` runs all three ways
+- [Martin Fowler: strangler fig application](https://martinfowler.com/bliki/StranglerFigApplication.html) - the original idea
+- [GitHub: Scientist](https://github.blog/engineering/scientist/) - running old and new code side by side
+- [PostgreSQL: logical replication](https://www.postgresql.org/docs/current/logical-replication.html) - changes from the log
+
+### Further Reading
+- [Microsoft: strangler fig pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/strangler-fig) - when it fits and when it does not
+- [Debezium: Postgres connector](https://debezium.io/documentation/reference/stable/connectors/postgresql.html) - change data capture without a trigger
+
+---
+
+~Seb 👊

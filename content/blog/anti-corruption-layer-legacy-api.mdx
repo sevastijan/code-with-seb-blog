@@ -1,0 +1,221 @@
+---
+title: 'Anti-Corruption Layer: Keep Legacy Formats Out of Your Code'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['legacy-systems', 'integration', 'domain-driven-design', 'nodejs', 'typescript']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'An anti-corruption layer translates an old system at one border. See 12 legacy values that JavaScript reads wrong without an error, and a tested translator.'
+---
+
+An anti-corruption layer is the one place in your code that knows how an old system writes things down. It translates the old format into your own model, translates back when you write, and refuses everything that it cannot translate.
+
+The reason is not beauty. Old formats do not crash JavaScript, they **mislead** it. `parseFloat('1.234,50')` returns `1.234`, so an invoice for more than a thousand becomes one for about a euro. `new Date('03.04.2026')` returns the fourth of March, and the old system meant the third of April. No error, no warning.
+
+This article shows which values go wrong, how to build the layer, and a test that found two mistakes in my own version of it.
+
+This is part 1 of a two-part series. Part 2 covers [replacing the old system step by step](/blog/legacy-system-migration-dual-write).
+
+## What JavaScript makes of old values
+
+I collected habits that are common in exports from older business software, and ran each value through the code that people usually write first:
+
+| Value | Usual code | Result | What it means |
+|---|---|---|---|
+| `1.234,50` | `parseFloat(v)` | `1.234` | 1,234.50 |
+| `1.234,50` | `parseFloat(v.replace(',', '.'))` | `1.234` | 1,234.50 |
+| `12,00-` | `parseFloat(v.replace(',', '.'))` | `12` | minus 12.00 |
+| `03.04.2026` | `new Date(v)` | 4 March | 3 April |
+| `25.04.2026` | `new Date(v)` | Invalid Date | 25 April |
+| `00.00.0000` | `new Date(v)` | Invalid Date | no date |
+| `31.02.2026` | `new Date(2026, 1, 31)` | 3 March | not a date |
+| `0000004711` | `Number(v)` | `4711` | the text `0000004711` |
+
+Look at the two dates in the middle. The 3rd of April is wrong without a sound, and the 25th fails. So a test with a date late in the month shows an error, somebody fixes "invalid dates", and **the first twelve days of every month stay wrong**.
+
+Three more values are harder to see:
+
+- **`20260704 120000` is a local time without a zone.** On a server that runs in UTC it becomes 12:00 UTC. The old system in Warsaw meant 10:00 UTC. On your laptop in Warsaw, everything looks right.
+- **`20261025 023000` happens twice.** In that night the clock goes back, and 02:30 exists before and after the change. Nothing in the value says which one it is.
+- **A status of `7`** that nobody documented. With `STATUS[v] ?? 'open'`, an unknown state becomes an open invoice.
+
+And then there is the text. A file from an older Windows program in Central Europe is often in `windows-1250`. Read as UTF-8, the city `Łódź` becomes `��d�`. Read as `latin1`, it turns into `£ód` and an invisible character, and that one is saved without any error.
+
+## Why one place
+
+You could fix each of these where it appears. Then the next developer reads the amount for a report, does not know about the comma, and the bug is back. After a year, your code contains status `9`, the date `00.00.0000` and column names from 1998 in fifty files. The old system has moved into the new one.
+
+Eric Evans named the pattern in *Domain-Driven Design* for this reason: the old model should not **corrupt** the new one. In practice it is one folder with one rule. Nothing outside of it may see an old format.
+
+| Side | Knows about |
+|---|---|
+| Your application | `Invoice`, cents, `paid`, dates with a zone |
+| The layer | Both, and nothing else |
+| The old system | `KDNR`, commas, `2`, local time |
+
+The layer has no business rules. "Paid invoices cannot change" belongs in your application. "`2` means paid" belongs here.
+
+## Building the translator
+
+Each field gets a small function that accepts **exactly** the known format. Everything else is an error with the name of the field and the value:
+
+```javascript
+export class TranslationError extends Error {
+  constructor(field, value) {
+    super(`${field}: cannot translate ${JSON.stringify(value)}`);
+    this.field = field;
+  }
+}
+
+function match(field, value, pattern) {
+  const found = pattern.exec(value);
+  if (!found) throw new TranslationError(field, value);
+  return found;
+}
+
+/** "1.234,50" and "1.234,50-" become cents. */
+export function parseAmount(value) {
+  const [, whole, cents, minus] = match('amount', value, /^(\d{1,3}(?:\.\d{3})*),(\d{2})(-?)$/);
+  const total = Number(whole.replaceAll('.', '')) * 100 + Number(cents);
+  return minus && total ? -total : total;
+}
+```
+
+The pattern is strict on purpose. If the old system one day sends `1234.50`, you want an error on that day, and not a wrong number for three months.
+
+For dates, `Temporal` finally does the hard part. It is on by default [since Node 26](https://nodejs.org/en/blog/release/v26.0.0), and it can refuse what `Date` repairs silently:
+
+```javascript
+const ZONE = 'Europe/Warsaw';
+
+/** Local time without a zone. An hour that happens twice or never is refused. */
+export function parseTimestamp(value) {
+  const [, y, mo, d, h, mi, s] = match('updatedAt', value, /^(\d{4})(\d{2})(\d{2}) (\d{2})(\d{2})(\d{2})$/);
+  try {
+    return Temporal.PlainDateTime.from(`${y}-${mo}-${d}T${h}:${mi}:${s}`)
+      .toZonedDateTime(ZONE, { disambiguation: 'reject' })
+      .toInstant();
+  } catch {
+    throw new TranslationError('updatedAt', value);
+  }
+}
+```
+
+The zone stands in the code and not in the settings of the server. A date without a time, such as a due date, becomes a `Temporal.PlainDate`. It has no zone, so it cannot move to the day before.
+
+The rest of the layer puts the fields together:
+
+```javascript
+export function toInvoice(line) {
+  const fields = decoder.decode(line).split(';');
+  if (fields.length !== 6) throw new TranslationError('line', fields.join(';'));
+  const [id, name, amount, dueDate, status, updatedAt] = fields;
+  return {
+    id: match('id', id, /^\d{10}$/)[0],
+    customerName: name.trimEnd(),
+    amountCents: parseAmount(amount),
+    dueDate: parseDate(dueDate),
+    status: parseStatus(status),
+    updatedAt: parseTimestamp(updatedAt),
+  };
+}
+```
+
+`decoder` is `new TextDecoder('windows-1250')`, which Node has built in. The function takes **bytes**. If somebody turns the file into a string earlier, the letters are already lost.
+
+Speed is not a reason to skip any of this. One line took 4 to 7 microseconds in my test, so 100,000 lines need less than a second.
+
+## Writing back is where data gets lost
+
+Reading gets the attention, and writing does more damage, because the old system believes you. Two of my names show the problem:
+
+- `Nguyễn` does not fit into `windows-1250`. The usual `Buffer.from(name, 'latin1')` stored `NguyĹn`, without an error.
+- A name with 25 letters does not fit into a field of 20. Many old systems cut it without a word.
+
+So the writing side needs the same rule as the reading side: what cannot be stored exactly is refused. What happens then is a decision for a person. Maybe the name is written without accents, and the correct one stays in your database.
+
+## The test that found my mistakes
+
+Unit tests check the cases that you thought of. For a translator there is a better test. Take a random invoice, translate it to the old format and back, and compare:
+
+```javascript
+for (let i = 0; i < 100_000; i++) {
+  const invoice = randomInvoice();
+  try {
+    assert.deepEqual(plain(toInvoice(toLine(invoice))), plain(invoice));
+  } catch (error) {
+    if (!(error instanceof TranslationError)) throw error;
+  }
+}
+```
+
+An invoice may be refused. It may **never come back different**. `plain` turns both sides into JSON, because `Temporal` values are objects without visible fields.
+
+I put nine names into the generator, some of them nasty, and the first run found two problems in my own code:
+
+1. **`Kowalski; Syn`** contains the separator of the file. The name was cut, and every later field moved by one. The amount parser refused the line only because " Syn" is not a number. With a looser parser, this would be a wrong record. That is also why the final `toInvoice` counts the fields first.
+2. **`Smith `** with a space at the end came back without the space. That sounds harmless. It is a changed value, and a sync that compares both sides would report it every night.
+
+Both are now refused when writing. After the fix, 100,000 invoices came back the same or were refused with a reason.
+
+## What to do with a refused record
+
+A translator that throws needs a plan, or one bad line stops the import of ten thousand good ones:
+
+1. **Keep the original bytes**, with the error and the time, in a table for rejected records.
+2. **Continue** with the other lines.
+3. **Alert on the share, not on each record.** Three out of ten thousand is a normal day. Three thousand means that the old system changed its format.
+4. **Import again** from the saved bytes after you extend the translator.
+
+A new status code is then a small task with an example attached. Without the table, it is a customer who calls.
+
+## Failures of the old system belong here too
+
+The layer is also the right place for everything that makes an old system slow or fragile:
+
+- **A limit on parallel calls.** Many old systems accept only a few connections.
+- **A timeout and a [circuit breaker](/blog/circuit-breaker-pattern-nodejs)**, so that its bad day does not become yours.
+- **Translated errors.** `ERR 0815` becomes "customer is locked", and an answer with status 200 and an error text inside becomes a real error.
+
+Your application then sees a clean function that works or fails in a known way.
+
+## When you do not need it
+
+The layer costs code and one more place to change. Skip it when:
+
+- The other side has a clean, documented API with a stable format. A generated client is enough.
+- You import a file once and throw the script away.
+- Both systems belong to the same team, and you can fix the format at the source.
+
+A thin wrapper that only renames fields is not a sign of success either. If your model has the same fields as the old one, with nicer names, ask whether your model is only a copy.
+
+If you are the one who offers an API, the same problem has another side. [API versioning](/blog/rest-api-versioning-implementation) keeps your old formats away from your new code, with the same kind of small functions.
+
+## The short version
+
+- Old formats produce wrong values more often than errors.
+- One folder knows them. Everything else works with your own model.
+- Accept the exact format and refuse the rest, in both directions.
+- Test with random values there and back again.
+- Save what you refuse, and watch its share.
+
+Search your code for `parseFloat` and `new Date(` with a value from another system. Each one is a candidate for this layer.
+
+A clean border is also the first step of getting rid of the old system. How to move the data while both systems run is [part 2](/blog/legacy-system-migration-dual-write).
+
+## References
+
+### Sources
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/legacy-integration) - the values, the translator and the round trip test
+- [Microsoft: anti-corruption layer pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/anti-corruption-layer) - the pattern and its costs
+- [Node.js 26 release](https://nodejs.org/en/blog/release/v26.0.0) - `Temporal` without a flag
+- [MDN: Temporal](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal) - `disambiguation` and `overflow`
+
+### Further Reading
+- [microservices.io: anti-corruption layer](https://microservices.io/patterns/refactoring/anti-corruption-layer.html) - the same idea between services
+- [WHATWG: encodings](https://encoding.spec.whatwg.org/) - every name that `TextDecoder` accepts
+
+---
+
+~Seb 👊
