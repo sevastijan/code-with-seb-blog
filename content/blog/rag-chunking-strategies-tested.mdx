@@ -1,0 +1,182 @@
+---
+title: 'RAG Chunking Strategies: 4 Ways to Split the Same Docs'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'chunking', 'embeddings', 'python', 'ai-development']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Fixed, recursive, by section and semantic: four RAG chunking strategies on the same docs and questions. Splitting at headings won. Semantic chunking did not pay off.'
+---
+
+There are dozens of RAG chunking strategies, and most of them differ in one thing: where they are allowed to cut. I ran four on the same documents, with the same questions, model and chunk size.
+
+Cutting at section headings found the answer in 83% of cases. Cutting every 256 tokens found it in 65%. The clever option, semantic chunking, landed at 68%, and it has to embed the whole text twice.
+
+This is part 2 of a three-part series on chunking. Part 1 covers [chunk size and overlap](/blog/rag-chunk-size-benchmark), and part 3 covers [giving a chunk its context back](/blog/rag-chunk-context-parent-document).
+
+## The four strategies
+
+**Fixed size.** Count to 256 tokens and cut, wherever that is. It is simple and works on any text, including text with no structure.
+
+**Recursive.** Cut at blank lines. If a piece is still too long, cut it at line breaks, then sentences, then words. This is the idea behind LangChain's `RecursiveCharacterTextSplitter`, which its documentation recommends for generic text.
+
+**By section.** Never let a chunk cross a heading. Inside a section, do the same as recursive splitting. A short section stays whole, and a long one becomes several chunks.
+
+**Semantic.** Embed every sentence, compare neighbours, and cut where the meaning changes most. I cut at the largest 5% of the changes, a common setting, and also tried 20%.
+
+## The results
+
+The setup is the same as in [part 1](/blog/rag-chunk-size-benchmark): 19 chapters of the PostgreSQL 18 documentation, 72 questions with a marked answer sentence, and bge-small-en-v1.5 embeddings. A hit means that the whole sentence is in the text sent to the model, within a fixed number of tokens.
+
+| Strategy, at most 256 tokens | Chunks | Hits within 2,000 tokens | Hits within 4,000 tokens |
+|---|---|---|---|
+| Fixed size | 1,355 | 0.65 | 0.75 |
+| Recursive | 1,616 | 0.76 | 0.82 |
+| **By section** | 1,788 | **0.83** | **0.88** |
+| Semantic, largest 5% | 1,808 | 0.68 | 0.78 |
+| Semantic, largest 20% | 3,124 | 0.71 | 0.85 |
+
+Between fixed size and sections, 14 questions improved and 1 got worse. The 95% interval for the difference is 8 to 28 points. With only 72 questions, that is as clear as it gets.
+
+The order was the same for keyword search, where I tested all but semantic: 0.62, 0.67 and 0.71 within 2,000 tokens. So this is not a quirk of one embedding model. A chunk about one thing is easier to find with either method.
+
+At 128 tokens, the strategies move closer together:
+
+| Strategy, at most 128 tokens | Hits within 2,000 tokens |
+|---|---|
+| Fixed size | 0.75 |
+| Recursive | 0.79 |
+| By section | 0.81 |
+| Semantic, largest 5% | 0.79 |
+
+That makes sense. A small chunk rarely covers two topics, wherever you cut it. **The larger your chunks, the more it matters where they end.**
+
+## Why semantic chunking did not win
+
+Semantic chunking sounds like the right answer, because it looks at meaning and not at punctuation. On these documents it lost to sections by 15 points, with 11 questions worse and none better.
+
+There are two reasons I can see. The author of the documentation already marked where topics change, with headings, and an algorithm has to guess what the author has written down. And a change between two sentences is noisy. An example, a warning or a table row looks very different from the sentence before it, and still belongs to it.
+
+This matches published results. The study [Is Semantic Chunking Worth the Computational Cost?](https://arxiv.org/abs/2410.13070) concluded that its cost is not justified by consistent gains. A [comparison from 2026](https://arxiv.org/abs/2602.16974) found that simple structure-based methods beat LLM-guided ones when searching a whole collection.
+
+It is not a useless method. Transcripts, chat logs and scanned text have no headings, so an algorithm has nothing better to follow. Try it there, and compare it with cutting at sentences, which costs nothing.
+
+## A splitter you can read in one sitting
+
+You do not need a library for markdown. This is the complete splitter, and it scored 0.89 within 2,000 tokens in my test. That is higher than the table above because it also adds the heading path to each chunk, which is the topic of [part 3](/blog/rag-chunk-context-parent-document).
+
+First, find the sections. The one trap is a `#` inside a code block, which is a comment and not a heading:
+
+```python
+import re
+
+FENCE = "`" * 3
+
+def sections(text):
+    """Yields (heading path, body) for every section."""
+    path, body, in_code = [], [], False
+    for line in text.splitlines(keepends=True):
+        if line.startswith(FENCE):
+            in_code = not in_code
+        heading = None if in_code else re.match(r"(#+) (.*)", line)
+        if heading:
+            if "".join(body).strip():
+                yield [title for _, title in path], "".join(body)
+            level = len(heading[1])
+            path = [h for h in path if h[0] < level] + [(level, heading[2].strip())]
+            body = []
+        body.append(line)
+    if "".join(body).strip():
+        yield [title for _, title in path], "".join(body)
+```
+
+Then cut the long ones, using fine cuts only where the coarse ones are not enough:
+
+```python
+def split(text, size, count, separators=("\n\n", "\n", " ")):
+    """Cuts text into pieces of at most `size` tokens."""
+    if count(text) <= size or not separators:
+        return [text]
+    chunks, current = [], ""
+    for part in re.split(f"(?<={re.escape(separators[0])})", text):
+        if count(current + part) <= size:
+            current += part
+            continue
+        if current:
+            chunks.append(current)
+        *full, current = split(part, size, count, separators[1:])
+        chunks += full
+    return chunks + [current] if current else chunks
+
+def split_markdown(text, size, count):
+    """Yields (text to embed, text to show) for one document."""
+    for path, body in sections(text):
+        for chunk in split(body, size, count):
+            yield " > ".join(path) + "\n\n" + chunk, chunk
+```
+
+`count` is a function that returns the number of tokens, and it should use the tokenizer of your embedding model. Leave some room below the model's limit for the heading path.
+
+Two checks belong in your tests. The chunks joined together must equal the original text, so that nothing gets lost. And no chunk may be longer than `size`. A single word longer than the limit can still break the second rule, for example a long base64 string, so let the test tell you.
+
+## Tables and code need their own rules
+
+Of the 72 answers, 11 are in table rows. That is too few for firm conclusions, but it shows the direction. Fixed-size chunks found 73% of them within 4,000 tokens, and section chunks with a heading path found 91%.
+
+A table row on its own often says very little. This is a real one:
+
+```text
+| %l | Number of the log line for each session or process, starting at 1 | no |
+```
+
+Without the heading, nothing says that this is about log line prefixes. Without the header row, nobody knows what "no" means. A few rules help:
+
+- **Never cut inside a row.** The splitter above cuts at line breaks before it cuts at spaces, which takes care of most cases.
+- **Repeat the header row** in every chunk of a long table.
+- **Keep the sentence before a code block with the code.** "To remove any default value, use:" is what people search for, and the code is what they need.
+- **Describe wide tables in words.** One sentence per row, with the column names in it, is easier to find than numbers between bars.
+
+I did not measure the last three separately. Treat them as things to try on your own documents.
+
+## What to do with PDFs
+
+Everything above depends on having headings. A PDF usually does not have them, only text in a larger font. If the conversion to text loses the structure, no chunking strategy will bring it back.
+
+So look at the converted text before you compare splitters. Open five documents, and check whether headings, lists and tables survived and whether page footers appear in the middle of sentences. The [study on regulatory documents](https://arxiv.org/abs/2609.31660) found that the parser and the chunking strategy interact significantly, so choose them together.
+
+## Which one to use
+
+| Your documents | Start with |
+|---|---|
+| Markdown, HTML, documentation, wikis | By section |
+| Prose with paragraphs but no headings | Recursive |
+| Transcripts, chats | Sentences or speaker turns, then try semantic |
+| Source code | By function or class |
+| Text with broken structure | Fixed size with about 10% overlap, and fix the conversion |
+
+A [large benchmark of 36 methods](https://arxiv.org/abs/2603.06976) points the same way: methods that respect content beat fixed-length splitting, and grouping whole paragraphs came out on top. The best choice still changed between fields, so test it on your own questions.
+
+## The short version
+
+Cut where the author already did. Splitting at headings gave the largest improvement of anything I tested in this series, needs no extra model calls, and fits into fewer than 50 lines of code. Try semantic chunking only when there is no structure to follow.
+
+One problem is left. A chunk cut in the right place can still be unclear on its own. [Part 3](/blog/rag-chunk-context-parent-document) covers two cheap ways to fix that, and one that only looks good.
+
+## References
+
+### Sources
+- [Is Semantic Chunking Worth the Computational Cost?](https://arxiv.org/abs/2410.13070) - no consistent gains over fixed-size chunks
+- [Beyond Chunk-Then-Embed](https://arxiv.org/abs/2602.16974) - structure-based against LLM-guided methods
+- [A Systematic Investigation of Document Chunking Strategies](https://arxiv.org/abs/2603.06976) - 36 methods, six fields, five models
+- [Parser, Chunking, and Embedding Interactions](https://arxiv.org/abs/2609.31660) - why the parser matters
+- [Recursive text splitter](https://docs.langchain.com/oss/python/integrations/splitters/recursive_text_splitter) - LangChain documentation
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rag-chunking) - all strategies and the splitter above
+
+### Further Reading
+- [Chunk documents for retrieval](https://docs.langchain.com/oss/python/langchain/chunking) - structure-aware splitting with a library
+- [Building a knowledge base with Obsidian and RAG](/blog/claude-code-obsidian-rag-knowledge-base-guide) - where header-based chunks fit in a full setup
+
+---
+
+~Seb 👊

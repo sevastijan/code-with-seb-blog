@@ -1,0 +1,180 @@
+---
+title: 'Parent Document Retrieval and Other Ways to Fix Lost Context'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'chunking', 'embeddings', 'vector-search', 'ai-development']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Parent document retrieval lifted hit@5 from 0.67 to 0.89, and most of the gain vanished at an equal token budget. What a heading path does for almost nothing.'
+---
+
+Here is a paragraph from the PostgreSQL documentation, shortened, the way a search would return it:
+
+```text
+Specifies the amount of time after which a TCP keepalive message that has not
+been acknowledged by the client should be retransmitted. If this value is
+specified without units, it is taken as seconds.
+```
+
+Which setting is this? The name is in the line above, and that line may be in another chunk. This is the problem of lost context, and parent document retrieval is the best-known answer to it: search small chunks, but give the model the larger section around them.
+
+In my test, that lifted hit@5 from 0.67 to 0.89. It looked like the best result of the whole series, until I compared it at an equal number of tokens. A much simpler trick, putting the headings in front of each chunk, turned out to be the safer improvement.
+
+This is part 3 of a three-part series on chunking. Part 1 covers [chunk size and overlap](/blog/rag-chunk-size-benchmark), and part 2 compares [ways to split a document](/blog/rag-chunking-strategies-tested).
+
+## Two different problems
+
+"Lost context" describes two failures, and they need different fixes:
+
+1. **The chunk is not found.** It never mentions the subject, so it does not match the question.
+2. **The chunk is found but is not enough.** The model gets a correct paragraph and cannot tell what it refers to.
+
+A heading path helps with both. Parent document retrieval helps mainly with the second.
+
+## Fix 1: put the heading path in front
+
+Before you embed a chunk, add the titles of the sections it came from:
+
+```text
+Server Configuration > Connections and Authentication > TCP Settings
+
+Specifies the amount of time after which a TCP keepalive message ...
+```
+
+I measured this with the setup from the earlier parts: 19 chapters of the PostgreSQL 18 documentation, 72 questions with a marked answer sentence, and bge-small-en-v1.5 embeddings.
+
+| Chunks | Hits within 2,000 tokens | Hits within 4,000 tokens |
+|---|---|---|
+| Fixed 256 tokens | 0.65 | 0.75 |
+| By section, 256 tokens | 0.83 | 0.88 |
+| By section, 256 tokens, with heading path | **0.89** | **0.92** |
+
+The path fixed 4 questions within 2,000 tokens and broke none. It added 6% more tokens to embed and no model calls.
+
+The questions it fixed show how it works. One was "Which log prefix escape numbers the lines of a session?" The answer is a table row that says "Number of the log line for each session or process". It was in a chunk full of other rows, and the path "Error Reporting and Logging > What to Log" says what they have in common.
+
+At 128 tokens the path helped less, with 2 questions fixed and 1 broken within 2,000 tokens. Keyword search also improved slightly, from 0.71 to 0.72 at 256 tokens and from 0.74 to 0.76 at 128.
+
+Taken together, sections plus a heading path moved the result from 0.65 to 0.89 compared with plain fixed-size chunks. That is 18 questions better and 1 worse, and it is the change I would make first in any system.
+
+Keep the text you embed separate from the text you show:
+
+```python
+for path, body in sections(text):
+    for chunk in split(body, 256, count_tokens):
+        rows.append({
+            "embed_text": " > ".join(path) + "\n\n" + chunk,
+            "text": chunk,
+            "path": path,
+            "document_id": document_id,
+        })
+```
+
+Give the model the path too, so that it knows what the paragraph is about and can name the source. The functions `sections` and `split` are in [part 2](/blog/rag-chunking-strategies-tested).
+
+A path is only as good as the headings. "Overview > Introduction > Notes" adds nothing. Start the path with the document title, because that is often the only place with the product name or version.
+
+## Fix 2: parent document retrieval
+
+The idea is to separate what you search from what you return. Small chunks are precise targets. The section around them has the context. So you search the small ones, look up their parent, remove duplicates, and send the parents to the model.
+
+I searched chunks of 128 tokens with heading paths, and returned different amounts of text around each one:
+
+| What the model gets | hit@5 | Hits within 1,000 tokens | Within 2,000 | Within 4,000 |
+|---|---|---|---|---|
+| The small chunk itself | 0.67 | **0.79** | 0.82 | 0.89 |
+| The chunk and its two neighbours | 0.81 | 0.72 | 0.82 | 0.92 |
+| Parent of up to 512 tokens | 0.86 | 0.67 | **0.86** | 0.92 |
+| Parent of up to 1,024 tokens | **0.89** | 0.58 | 0.81 | 0.90 |
+
+Read only the first column, and the largest parent wins by a wide margin. It is the same trap as in [part 1](/blog/rag-chunk-size-benchmark). Five parents contain far more text than five small chunks.
+
+At an equal budget, the advantage mostly disappears. The 512-token parent fixed 6 questions within 2,000 tokens and broke 3, which could be chance. With a tight budget of 1,000 tokens, parents are clearly worse, because one or two of them use up all the space.
+
+### When it is still the right choice
+
+My test asks whether the answer sentence is present. It does not ask whether the model can use it, and that is where parents may help. An instruction with five steps is no good if you return step three. So choose by the kind of answer:
+
+| Your answers are | Return |
+|---|---|
+| Single facts, limits, definitions | The small chunk with its path |
+| Procedures and steps | The parent section, up to about 512 tokens |
+| Transcripts and stories | The chunk with its neighbours |
+| Explanations and comparisons | Parents, with a larger budget |
+
+If you use parents, set a maximum size. Some sections are very long, and "return the whole parent document" can mean twenty pages. In these documents, 69% of the sections were longer than 256 tokens.
+
+In a database, this needs two columns and no framework:
+
+```sql
+WITH hits AS (
+  SELECT section_id, embedding <=> $1 AS distance
+  FROM chunk
+  ORDER BY embedding <=> $1
+  LIMIT 30
+)
+SELECT s.path, s.text, min(h.distance) AS distance
+FROM hits h
+JOIN section s ON s.id = h.section_id
+GROUP BY s.id, s.path, s.text
+ORDER BY distance
+LIMIT 6;
+```
+
+The inner query stays simple on purpose. With pgvector, joining or grouping in the same step as the vector search can stop the index from being used, as I showed in [13 query shapes, tested](/blog/pgvector-hnsw-index-not-used).
+
+## Fix 3: let a model write the context
+
+Contextual retrieval goes further. For each chunk, a language model reads the whole document and writes a sentence or two that explain where the chunk belongs. That text goes in front of the chunk before you embed it.
+
+I did not test this one, so these are [Anthropic's own numbers from 2024](https://www.anthropic.com/engineering/contextual-retrieval). It reduced failed retrievals in the top 20 from 5.7% to 3.7%, and to 2.9% together with keyword search on the same enriched text. They estimated a one-time cost of $1.02 per million document tokens with prompt caching, at the prices of that time.
+
+It makes sense where headings do not help: contracts, reports, emails, or a text that says "the company" for thirty pages. For documentation with good titles, try the free version first and measure what is left to gain.
+
+**Late chunking** solves the same problem another way. It runs the whole document through the embedding model first, and cuts afterwards. That needs a model that accepts long input. A [direct comparison](https://arxiv.org/abs/2504.19754) found contextual retrieval better at keeping meaning, and late chunking cheaper but less complete. A [later study](https://arxiv.org/abs/2602.16974) adds a warning: such methods improved search across many documents and made search within one document worse.
+
+## What none of this fixed
+
+Three questions failed in all seven setups I compared here, even with 4,000 tokens of context. They are worth a look, because yours will be similar:
+
+- "How do I turn on two-phase commit support?" The passage says "prepared transactions" and never "two-phase commit".
+- "How do I protect a row I just checked from being changed by someone else?" The passage talks about explicit blocking locks.
+- "Where do I see queries cancelled on a standby because of recovery?" The answer I marked is one table row. Another view in the same chapter also answers it, so my marking is too strict.
+
+The first two are vocabulary problems, and better cuts will not solve them. That needs another method, such as query rewriting, a stronger embedding model, or reranking. The third is a reminder to read your failures before you optimise. Sometimes the test is wrong.
+
+## Things to store with every chunk
+
+Changing your mind about chunking later is normal, so make it cheap:
+
+- **The path and the document id**, for filters, citations and parent lookups.
+- **The position** in the document, for neighbours and for putting chunks back in order.
+- **A hash of the embedded text**, so that an update only embeds what changed.
+- **The version of the splitter and the name of the model**, so that you never mix two kinds of vectors in one search.
+
+The last one prevents a bug that is hard to see. Vectors from two models can have the same length and fit in the same column, and the results are still nonsense.
+
+## The short version
+
+Put the heading path in front of every chunk. It costs almost nothing, and in my test it did not break a single question at 256 tokens. Return parent sections when answers need several sentences, with a maximum size, and compare them at an equal token budget. Pay a model to write context only after that, and only if your documents have no useful headings.
+
+Across the series, the order of value was clear: cut at headings, add the path, keep chunks under the model's limit, and only then tune size and overlap.
+
+## References
+
+### Sources
+- [Introducing Contextual Retrieval](https://www.anthropic.com/engineering/contextual-retrieval) - Anthropic: method, results and cost
+- [Reconstructing Context](https://arxiv.org/abs/2504.19754) - contextual retrieval against late chunking
+- [Beyond Chunk-Then-Embed](https://arxiv.org/abs/2602.16974) - where contextualised chunks help and hurt
+- [Chunk documents for retrieval](https://docs.langchain.com/oss/python/langchain/chunking) - small-to-big retrieval and chunk metadata in LangChain
+- [PostgreSQL 18 documentation](https://www.postgresql.org/docs/18/) - the test documents
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rag-chunking) - every setup above, with the questions
+
+### Further Reading
+- [pgvector HNSW index not used?](/blog/pgvector-hnsw-index-not-used) - keeping the search fast once the chunks are right
+- [Building a knowledge base with Obsidian and RAG](/blog/claude-code-obsidian-rag-knowledge-base-guide) - a complete small system
+
+---
+
+~Seb 👊
