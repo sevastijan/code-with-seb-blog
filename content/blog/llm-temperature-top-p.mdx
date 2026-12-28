@@ -1,0 +1,156 @@
+---
+title: 'LLM Temperature vs Top-p: What Each One Changes'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'temperature', 'top-p', 'sampling', 'prompt-engineering']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'LLM temperature and top-p measured on a real token distribution: a low temperature fixed no wrong labels, and a high one turned names into noise.'
+---
+
+Temperature makes a model's word choice sharper or flatter. Top-p cuts off the unlikely words before one is picked. Neither makes a model smarter. A low temperature repeats the model's favourite answer, also when that answer is wrong.
+
+I ran a small open model locally, so that I could read the exact probabilities instead of guessing from answers. In a labelling task, going from temperature 1.0 to 0.2 raised the chance of a right label from 70.3% to **72.1%**. In a naming task, the same change cut the number of different names from 145 to 6.
+
+This is part 1 of a two-part series. Part 2 shows [why temperature 0 does not give the same answer twice](/blog/llm-temperature-0-not-deterministic).
+
+## What the two settings do
+
+A model writes one token at a time, and a token is a word or a piece of one. For each step it computes a score for every token it knows. The scores become probabilities, and one token is drawn.
+
+- **Temperature** divides the scores before they become probabilities. Below 1, the leader gets a bigger share. Above 1, the long tail does.
+- **Top-p** sorts the tokens by probability and keeps the smallest group that adds up to p. The rest cannot be drawn at all.
+
+In code, that is almost the whole story:
+
+```python
+def next_token_probabilities(logits, temperature, top_p):
+    """Returns the probabilities that the next token is drawn from."""
+    probabilities = (logits / temperature).softmax(-1)
+    ranked, order = probabilities.sort(descending=True)
+    keep = ranked.cumsum(-1) - ranked < top_p
+    kept = torch.zeros_like(probabilities).scatter(-1, order, ranked * keep)
+    return kept / kept.sum(-1, keepdim=True)
+```
+
+Temperature 0 would divide by zero, so libraries treat it as a special case and take the top token.
+
+## One distribution, six temperatures
+
+Here is the first token of an answer to "Suggest one name for a coffee shop". The model is Qwen2.5 1.5B. Its favourite start has 15% at temperature 1:
+
+| Temperature | Share of the top token | Share of everything outside the top 10 | Tokens kept by top-p 0.9 |
+|---|---|---|---|
+| 0.2 | 52.3% | 0.0% | 3 |
+| 0.5 | 30.7% | 2.6% | 6 |
+| 0.7 | 23.2% | 9.7% | 10 |
+| 1.0 | 15.1% | 27.9% | 38 |
+| 1.5 | 6.5% | 62.2% | 707 |
+| 2.0 | 2.4% | 84.4% | 11,931 |
+
+Now the same for "What is the capital of Poland?", where the model is sure:
+
+| Temperature | Share of the top token | Tokens kept by top-p 0.9 |
+|---|---|---|
+| 0.2 | 100.0% | 1 |
+| 1.0 | 97.6% | 1 |
+| 1.5 | 86.3% | 2 |
+| 2.0 | 53.5% | 2,737 |
+
+**The same number does different things to different questions.** Up to 1.0, temperature hardly touches an answer that the model is sure about. It changes a lot where many continuations are fine. That is why one setting for a whole application is a poor idea.
+
+The last column shows what top-p adds. It keeps one token when the model is sure and dozens when it is not. It adapts by itself, while temperature treats every step alike.
+
+## A low temperature does not correct anything
+
+A common rule says: use 0 for facts and classification, because it is more accurate. I computed this without sampling. For 30 customer messages I took the probability of the right label, a different label, and something that is not a label:
+
+| Temperature | Right label | Another label | Not a label |
+|---|---|---|---|
+| 0.2 | 72.1% | 26.7% | 1.2% |
+| 0.7 | 71.2% | 26.7% | 2.1% |
+| 1.0 | 70.3% | 26.9% | 2.8% |
+| 1.5 | 65.9% | 26.5% | 7.6% |
+| 2.0 | 54.4% | 21.4% | 24.3% |
+
+This small model gets 22 of the 30 messages right with its favourite answer. The wrong ones are mostly wrong with confidence, so a low temperature repeats the mistake faithfully.
+
+What a low temperature removes is the last column, the answers that are not a label at all. A [schema with an enum](/blog/llm-structured-output) does the same job completely, at any temperature. To move the second column you need better label definitions, examples or a better model.
+
+So use a low temperature for classification, but do not expect accuracy from it. Expect less noise.
+
+## Where a higher temperature helps
+
+The naming task asks for a coffee shop name that starts with B and has at most two words. I sampled 200 answers per setting:
+
+| Temperature | Top-p | Different names of 200 | Follow the rule |
+|---|---|---|---|
+| 0.2 | 1.0 | 6 | 200 |
+| 0.7 | 1.0 | 67 | 194 |
+| 1.0 | 1.0 | 145 | 187 |
+| 1.5 | 1.0 | 199 | 108 |
+| 2.0 | 1.0 | 200 | 23 |
+| 1.0 | 0.9 | 111 | 187 |
+| 1.5 | 0.9 | 191 | 133 |
+| 2.0 | 0.5 | 199 | 64 |
+
+Between 0.2 and 1.0 you buy variety almost for free. Above 1.0 you pay with rules. At 1.5 almost every name is new, and almost half break the instruction. At 2.0 the model writes fragments of code and other alphabets, because at each step some of the 84% in the tail wins.
+
+Top-p repairs a part of that. At temperature 1.5 it raised the names that follow the rule from 108 to 133 and cost little variety. It did not save 2.0.
+
+## Which one to change
+
+OpenAI [advises changing one of the two](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create), not both. The numbers show why. They act on the same distribution, and with both changed you cannot tell which one did what.
+
+| Task | What I would set |
+|---|---|
+| Labels, extraction, routing | Temperature 0 to 0.3, plus a schema |
+| Answers from documents | Temperature 0 to 0.5 |
+| Chat, explanations | Default |
+| Names, ideas, variants | Default, or up to 1.0, and ask for ten in one answer |
+| Anything above 1.0 | Only with a check that throws away broken answers |
+
+The last tip for ideas matters more than the setting. When you ask for ten names in one answer, the model sees the nine before and avoids them. Ten separate requests at a low temperature may give you the same name ten times.
+
+## Many current models do not accept it
+
+Before you tune anything, check that the setting exists. Models that reason before they answer often control sampling themselves. In December 2026 I asked nine current models for temperature 0 through OpenRouter and demanded that the parameter is supported:
+
+| Accepted | Not supported |
+|---|---|
+| Qwen4 35B, DeepSeek V4.1 Flash, Gemma 4 26B, GLM 5.3 Flash | Claude Sonnet 5.6, Claude Haiku 5.5, GPT-6.2 Sol, GPT-6 Luna, Mistral 5 Nano |
+
+A direct call to such an API can [fail with an error](/blog/gpt-6-astra-api-migration-checklist). A gateway may be quieter. OpenRouter dropped the parameter and returned a normal answer, unless I set `require_parameters`. **Your configuration says 0, and the model never saw it.**
+
+On these models you steer with other tools: the reasoning effort, a schema, clear instructions, and examples of what you want.
+
+## Test it on your task
+
+1. Take 30 inputs with known answers and run them at two settings, for example 0 and 0.7.
+2. Run each input five times. One run per input cannot show variety or noise.
+3. Count three things: right answers, broken answers, and different answers per input.
+4. If the right answers do not move, stop tuning and change the prompt.
+
+## Limits of this test
+
+The numbers come from one small model with 1.5 billion parameters. A large model is surer and right more often, so its curves are flatter and shift to the right. The label task looks only at the first token. Both parts are in the [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/temperature), and they run on a processor with four cores, without an API key.
+
+## The short version
+
+Temperature decides how often the model leaves its favourite answer. Top-p decides how far it may go. Lower the first when you want less noise, and do not count on it for correctness. Then check that your model listens to it at all.
+
+## References
+
+### Sources
+- [Text generation parameters, Hugging Face](https://huggingface.co/docs/transformers/main/en/main_classes/text_generation) - exact definitions of temperature and top-p
+- [Provider selection, OpenRouter documentation](https://openrouter.ai/docs/guides/routing/provider-selection) - `require_parameters` and ignored settings
+- [Glossary, Claude documentation](https://platform.claude.com/docs/en/about-claude/glossary) - temperature and its limits
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/temperature) - distributions, labels and names
+
+### Further Reading
+- [The curious case of neural text degeneration](https://arxiv.org/abs/1904.09751) - the paper that introduced top-p, also called nucleus sampling
+
+---
+
+~Seb 👊

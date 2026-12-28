@@ -1,0 +1,127 @@
+---
+title: 'Temperature 0: 40 Equal Requests, 40 Different Answers'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'temperature', 'determinism', 'testing', 'openrouter']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'LLM determinism ends at the API. At temperature 0, one hosted model gave 40 different texts for 40 equal requests, and the other requests on the server are why.'
+---
+
+Temperature 0 does not make a hosted LLM deterministic. It removes the dice, because the model always takes its favourite token. It does not fix the small rounding differences that decide which token is the favourite when two are almost equal. Those differences depend on what else the server computes at that moment.
+
+I sent the same request 40 times at temperature 0. For an explanation of about 250 words, DeepSeek V4.1 Flash returned **40 different texts**. Pinning one hosting provider did not help, and neither did a seed.
+
+This is part 2 of a two-part series. Part 1 measures [what temperature and top-p change](/blog/llm-temperature-top-p).
+
+## The measurement
+
+Four models that accept a temperature, three requests of different length, 40 times each, through OpenRouter. The table shows the number of different answers:
+
+| Model | One word | About 60 words | About 250 words |
+|---|---|---|---|
+| Llama 3.1 8B | 1 | 2 | 3 |
+| Gemma 4 26B | 2 | 22 | 35 |
+| Qwen4 35B | 2 | 24 | 34 |
+| DeepSeek V4.1 Flash | 2 | 23 | 40 |
+
+OpenRouter sends requests to several hosting companies, so I repeated the test with one fixed host per request, and then with a seed:
+
+| Model, about 250 words | Any host | One host | One host and a seed |
+|---|---|---|---|
+| Llama 3.1 8B | 3 | 2 | 2 |
+| Gemma 4 26B | 35 | 31 | 34 |
+| Qwen4 35B | 34 | 20 | 21 |
+| DeepSeek V4.1 Flash | 40 | 40 | 40 |
+
+A fixed host helped a little for some models. The seed changed nothing that I can see. That makes sense: a seed controls the dice, and at temperature 0 there are no dice.
+
+Llama came close to repeating itself. Almost all of its requests went to Groq, which runs models on its own kind of chip, while most hosts use GPUs. I would not build on that, because I have one model on one day.
+
+The one-word case looks harmless and is the one that breaks code. The task was to answer billing, delivery or other. The two different answers were `billing` and `Billing`. If your code compares with `===`, the same request passes in the morning and fails in the evening.
+
+## Where the difference comes from
+
+Computers round numbers. When you add many rounded numbers, the order of the additions changes the last digits. That alone does not explain anything yet, because the same program on the same machine adds in the same order.
+
+A server for language models does not run your request alone. It collects requests from many users and computes them together as a batch, and the size of the batch changes all the time. A different batch means a different order of the same additions. [Thinking Machines Lab](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/) described this in 2025 as the main cause, against the popular belief that parallel GPU work is random by nature.
+
+I checked it on a small open model on my own machine. I took 24 finished texts of 100 tokens and asked at every position: would the model's favourite token be a different one if the text ran in a batch of eight?
+
+| Number format | Largest change of a score | Favourite token changed | Texts affected |
+|---|---|---|---|
+| float32 | 0.00006 | 0 of 2,400 places | 0 of 24 |
+| bfloat16 | 0.56 | 49 of 2,400 places | 23 of 24 |
+
+**Seven neighbours in the batch were enough to move the favourite token somewhere in 23 of 24 texts**, with the same model, the same input and the same computer. Only the number format decided how much it mattered.
+
+float32 uses 32 bits per number. bfloat16 uses 16 and keeps two to three decimal digits. It is faster and needs half the memory, so hosts run models in this format or in smaller ones. Some hosts of the same model also use different formats. In my test, bfloat16 disagreed with float32 at 45 of the 2,400 places. That is why "the same model" at two hosts is not quite the same model.
+
+## One token is enough
+
+A change at 2% of the places sounds small. But a model reads what it has already written. After the first different word, the rest of the text continues from another sentence.
+
+This explains the pattern in the first table. A one-word answer has one chance to flip. A text of 250 words has more than 300, and one is enough. **The longer the answer, the less you can expect to see it again.**
+
+It also explains why an identical answer proves little. If a request returns the same label 40 times, the model was sure. It does not mean that the next, harder message is stable.
+
+## What you can do
+
+| You want | What works | What does not |
+|---|---|---|
+| The same answer for the same input | Save the answer and return it from a [cache](/blog/semantic-cache-llm-wrong-answers) | Temperature 0, a seed |
+| Stable labels | A schema with an enum, and comparison without upper and lower case | Comparing raw text |
+| Tests that do not fail at random | Checks of facts and format, several runs, a pass rate | Snapshot tests of the full text |
+| To reproduce a bug | Log the full input, the output, the model and the host | Sending the request again |
+| Real determinism | Your own server with fixed batches or batch-invariant code | Any shared API |
+
+The last row exists. vLLM has a [batch invariance mode](https://docs.vllm.ai/en/stable/features/batch_invariance/) for some GPUs, which gives the same result whatever the batch. It can cost speed, so it makes sense for research and audits, not for a chatbot.
+
+The providers say the same in their documentation. Claude's glossary states that even at temperature 0 the results [will not be fully deterministic](https://platform.claude.com/docs/en/about-claude/glossary). OpenAI promises ["mostly" deterministic outputs](https://developers.openai.com/api/docs/guides/advanced-usage) with a seed, and gives you a `system_fingerprint` that shows when the system behind the model changed.
+
+## Testing without equal texts
+
+A test that expects the same text will fail sooner or later, and then somebody deletes it. Write tests that a correct answer in other words also passes:
+
+```typescript
+/** Runs one case several times and returns the share of answers that pass the check. */
+async function passRate(ask: () => Promise<string>, check: (answer: string) => boolean, runs = 5): Promise<number> {
+  const answers = await Promise.all(Array.from({ length: runs }, ask));
+  return answers.filter(check).length / runs;
+}
+
+const rate = await passRate(
+  () => askSupport('Can I return a bag after 20 days?'),
+  (answer) => /\b30 days\b/.test(answer) && !/\bcoupon\b/i.test(answer),
+);
+expect(rate).toBeGreaterThanOrEqual(0.8);
+```
+
+`askSupport` stands for your own function. The check looks for the fact that must be there and the thing that must not. The threshold makes the noise explicit instead of hiding it.
+
+When you compare two versions of a prompt, run the old version twice first. The difference between those two runs is your noise. A new version that changes fewer answers than that has not shown anything. How many cases you need is a question of [sample size](/blog/rag-evaluation-dataset-size).
+
+## Limits of this test
+
+I have four hosted models on one afternoon, 28 December 2026, and the load on a host changes by the hour. The local test uses a model with half a billion parameters on a processor, not on a GPU, and it looks at finished texts instead of generating them again. It shows that the mechanism exists. It does not measure your provider. The [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/temperature) has both scripts, and the hosted part cost about 0.04 USD.
+
+## The short version
+
+Set temperature 0 if you want less noise, and design as if the noise were still there. Save answers that must not change, compare meaning instead of text, and log what you received, because you may never see it again.
+
+## References
+
+### Sources
+- [Defeating nondeterminism in LLM inference, Thinking Machines Lab](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/) - why the batch changes the result
+- [Glossary, Claude documentation](https://platform.claude.com/docs/en/about-claude/glossary) - the note on temperature 0
+- [Advanced usage, OpenAI documentation](https://developers.openai.com/api/docs/guides/advanced-usage) - seed and system fingerprint
+- [Batch invariance, vLLM documentation](https://docs.vllm.ai/en/stable/features/batch_invariance/) - how to switch it on, and for which hardware
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/temperature) - repeated requests and the batch test
+
+### Further Reading
+- [Provider selection, OpenRouter documentation](https://openrouter.ai/docs/guides/routing/provider-selection) - how to pin a host
+
+---
+
+~Seb 👊

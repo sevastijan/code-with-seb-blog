@@ -64,6 +64,7 @@ def chat(model, messages, repeat=0, **options):
         "text": choice["message"].get("content") or "",
         "message": choice["message"],
         "finish": choice.get("finish_reason"),
+        "provider": data.get("provider"),
         "prompt_tokens": usage.get("prompt_tokens", 0),
         "completion_tokens": usage.get("completion_tokens", 0),
         "cost": usage.get("cost") or 0.0,
@@ -71,5 +72,8 @@ def chat(model, messages, repeat=0, **options):
     }
     with _lock:
         spent += result["cost"]
-    file.write_text(json.dumps(result))
+    # Written in one step, because several scripts can share the cache at the same time.
+    part = file.with_suffix(f".{os.getpid()}-{threading.get_ident()}")
+    part.write_text(json.dumps(result))
+    part.replace(file)
     return result
