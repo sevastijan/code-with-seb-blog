@@ -1,0 +1,218 @@
+---
+title: 'JSON Schema Versioning When an LLM Writes the Data'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['json-schema', 'schema-evolution', 'structured-output', 'llm', 'zod']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'JSON Schema versioning for LLM output: which changes break stored data and old readers, and how one new enum value quietly changes what the model answers.'
+---
+
+JSON Schema versioning has a well-known part: keep old readers and old data working when fields change. When a language model writes the data, there is a second part. The schema is also an instruction, so changing it changes the answers.
+
+Add the value `sales` to a list of ticket categories, and old code that reads the new data breaks. That is the known part. Add it, and some tickets that were `billing` yesterday become `sales` today, although nobody touched the prompt. That is the new part, and no compatibility checker will report it.
+
+This is part 3 of a series on structured output. Part 1 covers [schemas and invented values](/blog/llm-structured-output), and part 2 covers [validation and repair](/blog/json-repair-llm-output).
+
+## Who breaks when a schema changes
+
+A stored answer has a writer and a reader, and they are rarely deployed at the same moment. So there are two questions for every change:
+
+- **Can new code read old data?** Yesterday's answers are in your database, your queue and your evaluation set.
+- **Can old code read new data?** During a rollout, old instances receive what new ones wrote. A mobile app may stay old for months.
+
+I took a small schema with a category, an amount and a nullable note, applied eight changes to it, and validated both directions:
+
+| Change | New code, old data | Old code, new data | Old code that ignores unknown fields |
+|---|---|---|---|
+| Add an optional field | ok | breaks | ok |
+| Add a required nullable field | breaks | breaks | ok |
+| Add an enum value | ok | breaks | breaks |
+| Remove an enum value | breaks | ok | ok |
+| Remove a field | breaks | breaks | breaks |
+| Rename a field | breaks | breaks | breaks |
+| Allow null in a field | ok | breaks | breaks |
+| Change the unit, keep the name | ok | ok | ok |
+
+The last row is the worst one. When `amount` changes from euros to cents, every validator says yes and every number is wrong by a factor of 100. A schema checks shape. If the meaning changes, change the name.
+
+## Strict for the model, tolerant for the reader
+
+Look at the first two rows again. LLM providers push you towards schemas that are hard to change:
+
+- Every object needs `additionalProperties: false`, both on [OpenAI](https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas) and on [Claude](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules).
+- All fields should be required, with `null` for a missing value. [Part 1](/blog/llm-structured-output) shows what happens otherwise.
+
+Those rules are right for writing and wrong for reading. If you validate stored data with the same schema, adding one field breaks both directions.
+
+So keep two schemas:
+
+- **The write schema** goes to the model. It is strict and always the latest version.
+- **The read schema** is used on stored data. It ignores unknown fields and accepts every version you still have.
+
+In Zod, `z.object` ignores unknown keys when it parses, and `z.toJSONSchema` still writes `additionalProperties: false` into the schema for the model. You get both behaviours from one definition, as long as you do not use `z.strictObject` for reading.
+
+## Store the version with the answer
+
+A version in the data costs one field and saves a lot of guessing. Do not let the model write it. Your code knows which schema it sent, so your code adds the number.
+
+```typescript
+import { z } from 'zod';
+
+const V1 = z.object({
+  v: z.literal(1),
+  category: z.enum(['billing', 'bug', 'account']),
+  amount: z.number(),
+});
+
+const V2 = z.object({
+  v: z.literal(2),
+  category: z.enum(['billing', 'bug', 'account', 'sales']),
+  amount_cents: z.number().int(),
+});
+
+const Stored = z.discriminatedUnion('v', [V1, V2]);
+
+/** Reads any stored version and returns the latest shape. */
+export function readTicket(raw: unknown): z.infer<typeof V2> {
+  const ticket = Stored.parse(raw);
+  if (ticket.v === 2) return ticket;
+
+  const { amount, ...rest } = ticket;
+  return { ...rest, v: 2, amount_cents: Math.round(amount * 100) };
+}
+```
+
+The rest of the application only knows the latest shape. Old versions live in one file, and you can delete a branch when no stored row uses it.
+
+Store three more things next to the answer: the model name, the prompt version and the raw text. The model and the prompt influence the answer as much as the schema does. The raw text lets you extract a field again without paying for the call, if the model happened to write it.
+
+### What about $schema and $id?
+
+`$schema` names the JSON Schema dialect, such as draft 2020-12. It says nothing about your version. [`$id`](https://json-schema.org/understanding-json-schema/structuring) is an address for your schema, and putting a version into it is a reasonable convention when several teams share schema files. Neither one travels with the data, so you still need a field in the record or a column in the table.
+
+## A new enum value changes old decisions
+
+Now the part that is specific to models. I classified 25 support tickets with three models, four times each. Fifteen tickets were clear cases of billing, bug or account. Five were questions before a purchase, which fit none of the three. Five were on the border, such as "Can I switch to the yearly plan and pay less?".
+
+First, the five sales questions, 20 answers per model:
+
+| Categories in the schema | GPT-6 Luna | Haiku 5.5 | Mistral 5 Nano |
+|---|---|---|---|
+| billing, bug, account | 12 billing, 8 account | 9 billing, 11 account | 11 billing, 9 account |
+| the same, plus `sales` | 20 sales | 20 sales | 20 sales |
+
+Before the change, all 60 answers were wrong, and all of them passed validation. "Do you offer a discount for 200 seats?" was stored as billing. If you build a chart from that data, your billing problems go down on the day of the deployment, and nothing about billing has improved.
+
+The clear tickets did not move. All 180 answers stayed right in both versions. The border tickets did move for one model: with `sales` available, Haiku put 5 of 20 there, and Luna none.
+
+So a new value does three things at once. It fixes wrong answers, it takes some cases from its neighbours, and it breaks the comparison with last month.
+
+### The "other" value catches half
+
+The usual advice is to add `other`, so that unexpected input becomes visible. I tested that too, on the same sales questions:
+
+| Schema and prompt | GPT-6 Luna | Haiku 5.5 | Mistral 5 Nano |
+|---|---|---|---|
+| `other` in the enum, nothing else | 9 of 20 | 12 of 20 | 9 of 20 |
+| `other`, plus one line of definition per category | 20 of 20 | 20 of 20 | 20 of 20 |
+
+The bare value caught half. The models preferred a specific label that was roughly right. With definitions, they caught everything:
+
+```text
+billing: a charge, invoice, receipt or payment that already exists
+bug: something in the product does not work
+account: login, profile, access or closing an account
+other: anything else, including questions before a purchase
+```
+
+Definitions have side effects too. Most border tickets moved from billing to other, and Haiku sent 4 of 60 clear tickets there as well. That may be what you want. The point is to know it before you deploy, not when somebody asks about the chart.
+
+## How to ship a schema change
+
+1. **Classify the change** with the table above. If it breaks old readers, deploy the readers first.
+2. **Run the old and the new schema on the same inputs.** Take 100 real ones, or your evaluation set. Count how many answers changed in fields you did **not** mean to touch.
+3. **Read the ones that changed.** Ten minutes with the differences tell you more than an accuracy number.
+4. **Deploy the tolerant reader,** then the new write schema. For a rename, read both names, then write the new one, then remove the old one.
+5. **Mark the date in your reports.** Or classify the last month again with the new schema, so the comparison is fair. A batch API makes that cheaper.
+6. **Keep the old schema** until no stored record needs it.
+
+Step 2 is the one that teams skip, because the change looks like "only one more value". Put it into a script:
+
+```python
+def compare(inputs, old, new, fields):
+    """Collect answers that differ between two schema versions, per field."""
+    changes = {field: [] for field in fields}
+    for item in inputs:
+        before, after = extract(item, old), extract(item, new)
+        for field in fields:
+            if before[field] != after[field]:
+                changes[field].append((item, before[field], after[field]))
+    return changes
+```
+
+Models do not always repeat themselves, so run the old schema twice first. The difference between those two runs is your noise, and only what exceeds it comes from the change.
+
+### Other edits that act like prompt edits
+
+Not only enums do this. Treat each of these as a change to the prompt, and test it the same way:
+
+- renaming a field, because the model reads the name
+- editing a `description`
+- adding a field before an existing one, because fields are written in order
+- making a field nullable
+
+There is a cost effect as well. On the Claude API, changing the output format [invalidates the prompt cache](https://platform.claude.com/docs/en/build-with-claude/structured-outputs) for that conversation, and any change to the schema, even in a description, triggers a new compilation. Do not generate schemas on each request with a changing order or changing descriptions.
+
+## Data in flight
+
+Stored rows are easy to remember. These are easy to forget:
+
+- **Queues.** A message written by the old version is read by the new one an hour later.
+- **Paused agents.** A workflow that waits for approval over the weekend holds an answer in the old shape. I tested what breaks in the post on [LangGraph in production](/blog/langgraph-production-in-flight-threads).
+- **Caches.** A cached answer with an old schema looks fresh. Put the schema version into the cache key.
+- **Examples in the prompt.** If your few-shot examples still show the old shape, the model gets two contradicting instructions.
+- **The evaluation set.** Expected answers in the old shape turn every test red, and people start to ignore it.
+
+## Do you need a schema registry?
+
+For one application, no. A folder with a file per version, a union type and a test that reads one saved example of each version is enough. The test is what matters:
+
+```typescript
+import { readdirSync, readFileSync } from 'node:fs';
+
+test.each(readdirSync('fixtures/tickets'))('still reads %s', (file) => {
+  const raw = JSON.parse(readFileSync(`fixtures/tickets/${file}`, 'utf8'));
+  expect(() => readTicket(raw)).not.toThrow();
+});
+```
+
+Add a fixture whenever you add a version, and never edit an old one.
+
+A registry starts to help when several teams publish events to each other. Then compatibility rules must be enforced in one place, and [Confluent's compatibility types](https://docs.confluent.io/platform/current/schema-registry/fundamentals/schema-evolution.html) are a good vocabulary, even without Kafka.
+
+## Limits of this test
+
+The tickets are short, I wrote them to be clear cases or border cases, and 25 are few. The compatibility table assumes a validator that checks everything, and a reader that never validates will "accept" more and fail later. The model results come from OpenRouter on 28 December 2026. The [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/structured-output) lets you replace the tickets with your own.
+
+## The short version
+
+Write strictly, read tolerantly, and store a version that your code sets. When you change an enum, a name or a description, treat it as a prompt change and compare answers before and after. If your schema has an `other` value today, add one line that says when to use it, and count how many answers move.
+
+## References
+
+### Sources
+- [Structured outputs, OpenAI documentation](https://developers.openai.com/api/docs/guides/structured-outputs) - required fields and `additionalProperties`
+- [Schema rules, Claude documentation](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules) - property order and schema compilation
+- [Structuring a schema, JSON Schema](https://json-schema.org/understanding-json-schema/structuring) - what `$id` is for
+- [Schema evolution, Confluent](https://docs.confluent.io/platform/current/schema-registry/fundamentals/schema-evolution.html) - backward, forward and full compatibility
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/structured-output) - the compatibility table and the ticket test
+
+### Further Reading
+- [Discriminated unions in Zod](https://zod.dev/api#discriminated-unions) - reading several versions with one parser
+- [Tolerant Reader](https://martinfowler.com/bliki/TolerantReader.html) - the pattern behind reading only what you need
+
+---
+
+~Seb 👊

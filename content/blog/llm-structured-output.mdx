@@ -1,0 +1,181 @@
+---
+title: 'LLM Structured Output: Valid JSON, Invented Data'
+date: '2026-12-28'
+category: 'AI'
+tags: ['structured-output', 'llm', 'json-schema', 'zod', 'typescript']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'LLM structured output guarantees the shape of JSON, not the facts in it. Measured on five models: required fields that made every one of them invent an answer.'
+---
+
+LLM structured output means that you send a JSON Schema with the request and the provider makes the model follow it. You get JSON that parses and fits. You do not get JSON that is true, and a careless schema makes it less true.
+
+I sent 50 customer messages to five models with a schema in which every field was required. In 27 messages the customer had not said how they wanted the refund. All five models filled that field anyway, every time, with a value that looks completely normal. After I allowed `null`, four of the five invented nothing.
+
+This is part 1 of a three-part series on structured output. Part 2 covers [validation and repair](/blog/json-repair-llm-output), and part 3 covers [changing a schema that is already in use](/blog/json-schema-versioning-llm).
+
+## Three ways to get JSON
+
+| Method | What you send | What is guaranteed |
+|---|---|---|
+| Prompt only | "Return only JSON with these fields" | Nothing |
+| JSON mode | A flag that asks for a JSON object | JSON that parses, in any shape |
+| Structured output | A JSON Schema | The fields, types and enum values of the schema |
+
+With the third method, the provider turns your schema into a grammar and lets the model pick only tokens that fit it. OpenAI [recommends it over JSON mode](https://developers.openai.com/api/docs/guides/structured-outputs) whenever possible, and [Claude supports it](https://platform.claude.com/docs/en/build-with-claude/structured-outputs) on current models.
+
+## What each method did
+
+The messages ask to return a product. Each contains a reason, and may or may not contain an order number, a purchase date, a phone number and a refund method. I generated them, so I know what is stated: 139 values are present and 111 are missing.
+
+| Model | Method | Parses, of 50 | Fits the schema | Stated values right, of 139 |
+|---|---|---|---|---|
+| GPT-6 Luna | Prompt only | 50 | 50 | 139 |
+| Mistral 5 Nano | Prompt only | 50 | 50 | 139 |
+| Claude Haiku 5.5 | Prompt only | 46 | 46 | 122 |
+| Llama 3.1 8B | Prompt only | 47 | 44 | 124 |
+| Qwen4 35B | Prompt only | 15 | 15 | 41 |
+| Four newer models | JSON mode | 50 | 49 to 50 | 137 to 139 |
+| Llama 3.1 8B | JSON mode | 50 | 46 | 130 |
+| Four newer models | Schema with null | 50 | 50 | 139 |
+| Llama 3.1 8B | Schema with null | 50 | 50 | 130 |
+
+"Prompt only" failed for a simple reason. Every answer that did not parse was JSON inside a Markdown code fence, although the prompt said to return only the object. Stripping the fence would fix it, and then you have a parser with special cases that you maintain per model.
+
+JSON mode was nearly perfect on this small flat object. The schema closed the remaining gap, and it is the only method where the shape does not depend on the model being in a good mood. Use it by default.
+
+Note the last row. The schema brought Llama to 50 valid objects out of 50, and it still got nine values wrong. The shape improved, the reading did not.
+
+## The required field that makes a model lie
+
+Here is the same test with one change. The schema requires every field and does not allow `null`:
+
+| Model | Missing values | Filled with blank text | Filled with a made-up value |
+|---|---|---|---|
+| GPT-6 Luna | 111 | 84 | 27 |
+| Claude Haiku 5.5 | 111 | 84 | 27 |
+| Mistral 5 Nano | 111 | 84 | 27 |
+| Qwen4 35B | 111 | 69 | 42 |
+| Llama 3.1 8B | 111 | 67 | 44 |
+
+With `null` allowed, the four newer models invented nothing at all, and Llama invented six.
+
+A string field gives the model a way out: it can write an empty string, and most did. An enum has no way out. If the only options are `card` and `store_credit`, the grammar allows nothing else, so the model must pick one. The result passes the validator, lands in the database and triggers a refund to a card nobody mentioned.
+
+The weaker models show the other danger. One wrote the customer's name into the phone field. Another wrote the text "null (not provided)" into a date.
+
+### The fix
+
+Make every field required, and allow `null` wherever the message may not state the value:
+
+```typescript
+import { z } from 'zod';
+
+export const ReturnRequest = z.object({
+  reason: z.enum(['damaged', 'wrong_item', 'late', 'changed_mind', 'other']),
+  order_id: z.string().nullable().describe('Null when the message does not state it'),
+  purchase_date: z.iso.date().nullable(),
+  phone: z.string().nullable(),
+  refund_to: z.enum(['card', 'store_credit']).nullable(),
+});
+
+const schema = z.toJSONSchema(ReturnRequest);
+```
+
+Nullable is better than optional here. A missing key can mean "not stated" or "the model forgot", and you cannot tell which. A `null` is a decision. Anthropic [gives the same advice](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#property-ordering), and OpenAI [requires every field to be listed as required](https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas) anyway.
+
+Every enum needs an exit too. That is `null` when the value may be missing, and `other` when it may be something you did not think of. Part 3 shows [how much an exit catches](/blog/json-schema-versioning-llm).
+
+Two rules follow for your own code. Never treat a field as confirmed because it is filled. And if a value triggers something expensive, such as a payment, ask for the quote it came from and check in code that the quote exists in the source text.
+
+## Do not ask for the reasoning in a field
+
+A well-known tip says to put a `reasoning` field before the answer, so that the model thinks before it commits. I tested it with 60 orders that had to be priced, on two models, with their built-in reasoning on.
+
+| Fields in the schema | GPT-6 Luna, right of 60 | Haiku 5.5, right of 60 | Haiku 5.5, refused |
+|---|---|---|---|
+| Total only | 52 | 55 | 0 |
+| Total, then working | 49 | 46 | 12 |
+| Working, then total | 52 | 33 | 26 |
+| Priced lines, then total | 50 | 56 | 0 |
+
+The tip gained nothing on GPT-6 Luna and cost up to 75% more output tokens. On Claude Haiku it was harmful: 26 of 60 requests came back refused, with no answer at all.
+
+This is documented behaviour. Anthropic lists [reasoning extraction](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/reference/categories#reasoning-extraction) as a refusal category, and a `reasoning` field in JSON output is one of its examples. My field was called `working`, with the description "The calculation, line by line", and it was still caught. I first read those rows as wrong answers, and only the finish reason showed what had happened.
+
+The last row shows what to do when you need to see the steps. Ask for **data**, not for thoughts: a list of lines with name, quantity and amount. It is easier to check, your code can add it up, and it was never refused.
+
+With reasoning turned off, all variants were bad at this task. The best result was 16 of 60. If a task needs calculation, turn reasoning on or move the calculation into code, as I did in the post on [prompt chaining](/blog/prompt-chaining-vs-single-prompt).
+
+## What the schema does not check
+
+Providers support a subset of JSON Schema, and the subsets differ. On the [Claude API](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules) at the time of writing:
+
+- `minimum`, `maximum` and `multipleOf` return an error.
+- `minLength` and `maxLength` are accepted but not enforced.
+- `additionalProperties` must be `false`, so an object with free keys has to become an array of key and value pairs.
+- `oneOf` is not supported, and `anyOf` is.
+- Recursive schemas are not supported, so a tree becomes a flat list where each item names its parent.
+
+There is a trap here for Zod users. `z.number().int()` adds `minimum` and `maximum` for the safe integer range when you convert it to JSON Schema. If you send that schema directly, you send keywords the API rejects. The official SDK helpers rewrite unsupported constraints, so use them, or remove the keywords yourself.
+
+In every case, parse the answer with the original Zod schema when it arrives. The provider checks the shape it understands, and your validator checks the rules you meant. The [Zod guide](/blog/zod-typescript-validation-complete-guide) covers that side.
+
+## Handle the answers that are not answers
+
+Even with a strict schema, three outcomes do not contain your object:
+
+- **Refusal.** The request succeeds with status 200, and the content is empty or a refusal text.
+- **Token limit.** The JSON stops in the middle. Reasoning tokens count towards the limit, so leave more room than the JSON itself needs.
+- **Schema rejected.** The API returns a 400 because of a keyword it does not support.
+
+Check the stop reason before you parse:
+
+```typescript
+function readAnswer(finishReason: string, text: string) {
+  if (finishReason === 'content_filter') throw new RefusedError();
+  if (finishReason === 'length') throw new TruncatedError();
+  return ReturnRequest.parse(JSON.parse(text));
+}
+```
+
+The names vary by provider. The code above uses the ones OpenRouter returns, and Claude's own API calls them `refusal` and `max_tokens`. If you skip this check, a refusal shows up in your logs as a JSON syntax error, and you will debug the wrong thing. [Part 2](/blog/json-repair-llm-output) shows how a repair library makes it worse.
+
+## Design rules for a schema
+
+1. **Names carry meaning.** The model reads them. `purchase_date` works better than `date1`, and a one-line description settles doubts about format or unit.
+2. **Put the unit in the name.** `amount_cents` cannot be misread as euros.
+3. **Keep it flat** where you can. Deep nesting is harder to read for the model and for you.
+4. **Ask only for what you use.** Each field costs output tokens and is one more thing to get wrong.
+5. **Leave computed values out.** If the total is the sum of the lines, let code add them.
+6. **Keep personal data out of the schema itself.** Schemas may be [cached separately from messages](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#data-retention).
+
+## How to test it
+
+Write 30 inputs, and leave something out in half of them. Many test sets contain only complete examples, and those can never show an invented value. Then count three things separately: stated values that are right, missing values that are `null`, and missing values that were filled in. The third number should be zero before you ship.
+
+## Limits of this test
+
+The messages are short, generated and in English, and each combination ran once through OpenRouter on 28 December 2026. Documents with nested tables are harder. The absolute numbers will differ for you, but a required enum without an exit will behave the same way everywhere, because the grammar leaves no choice. The [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/structured-output) contains the generator and every variant.
+
+## The short version
+
+Use a schema, not a request in the prompt. Then open that schema and look at every required field and every enum. For each one, ask what the model should write when the answer is not there. If you have no answer, you have found the place where it will make one up.
+
+## References
+
+### Sources
+- [Structured outputs, OpenAI documentation](https://developers.openai.com/api/docs/guides/structured-outputs) - JSON mode compared with schemas, required fields
+- [Structured outputs, Claude documentation](https://platform.claude.com/docs/en/build-with-claude/structured-outputs) - guarantees and stop reasons
+- [Schema rules, Claude documentation](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules) - supported and unsupported keywords
+- [Refusal categories, Claude documentation](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/reference/categories#reasoning-extraction) - why a reasoning field can be refused
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/structured-output) - messages, schemas and scoring
+
+### Further Reading
+- [JSON Schema in Zod](https://zod.dev/json-schema) - converting schemas and its options
+- [Understanding JSON Schema](https://json-schema.org/understanding-json-schema/basics) - the standard behind the provider subsets
+
+---
+
+~Seb 👊

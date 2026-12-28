@@ -1,0 +1,238 @@
+---
+title: 'JSON Repair for LLM Output: 120 Fixes, All Fake'
+date: '2026-12-28'
+category: 'AI'
+tags: ['json-repair', 'structured-output', 'llm', 'validation', 'python']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'JSON repair can turn a cut-off LLM answer into a valid object with data missing. How repair libraries and retry prompts fail, and a repair loop that does not.'
+---
+
+JSON repair fixes syntax. It cannot bring back data. That difference is easy to miss, because a repaired object looks as clean as a good one.
+
+I tested both common kinds of repair. A library turned cut-off answers into valid objects with missing order lines. Then I gave three models an invoice with one line missing and the validation error, and asked them to fix it. All 120 answers passed the check. All 120 were wrong: the models changed the total to match the remaining lines.
+
+This is part 2 of a series on structured output. Part 1 covers [schemas and invented values](/blog/llm-structured-output), and part 3 covers [schema changes](/blog/json-schema-versioning-llm).
+
+## Three kinds of broken
+
+"The model returned bad JSON" covers three problems, and each needs a different response:
+
+| Problem | Example | Can it be repaired without the source? |
+|---|---|---|
+| Wrong syntax, all data present | Code fence, trailing comma, single quotes | Yes |
+| Cut off | The answer stops after 40 of 60 lines | No, data is missing |
+| Valid, but breaks a rule | Lines do not add up to the total | No, one of the values is wrong |
+
+Repair libraries are built for the first row. The trouble starts when the other two reach them.
+
+## What repair libraries do well
+
+I ran the same damaged inputs through `json_repair` 0.64 for Python and `jsonrepair` 3.15 for JavaScript:
+
+| Damage | json_repair, Python | jsonrepair, JavaScript |
+|---|---|---|
+| Code fence | Fixed | Fixed |
+| Trailing comma | Fixed | Fixed |
+| Single quotes | Fixed | Fixed |
+| Comment | Fixed | Fixed |
+| Python `True` and `None` | Fixed | Fixed |
+| Text before and after | Fixed | Error |
+| Quote inside a string, `24" monitor` | Close, one stray quote added | Fixed |
+| `1249,50` as a number | Becomes the string "1249,50" | Error |
+| Two objects in a row | Keeps only the second | Returns an array of both |
+| Missing value, `"qty": ,` | Empty string | `null` |
+| "I cannot help with that." | Empty string | The sentence as a string |
+
+The first five rows are why these libraries are popular. The rest is where you have to look. Two objects in a row became one in Python, without an error. A refusal in plain English came back as a valid JSON string in JavaScript.
+
+If you use [structured output with a schema](/blog/llm-structured-output), the first five hardly ever happen. The provider prevents them. What remains is the kind of damage a library should not touch.
+
+## A cut-off answer becomes a shorter order
+
+When a model reaches its token limit, the JSON just stops. A strict parser fails on every such answer, which is good. A repair library closes the brackets.
+
+I took one correct order, cut it at every possible character, repaired each piece, and checked the result against the schema:
+
+| Layout of the object | Cuts, Python | Valid but wrong | Cuts, JavaScript | Valid but wrong |
+|---|---|---|---|---|
+| The list of items is the last field | 261 | 22 | 237 | 13 |
+| List first, total last | 261 | 5 | 237 | 5 |
+| List, then `item_count` as the last field | 278 | 0 | 252 | 0 |
+
+These are two of the wrong ones:
+
+```text
+..."qty": 24}, {        became 3 items instead of 4
+..."qty": 15            became 15 notebooks instead of 150
+```
+
+Nothing is raised, and the schema is satisfied. The customer gets 15 notebooks.
+
+The strict parser accepted none of the cut answers. Neither would you, if you had looked at the stop reason. So the first rule is simple: **if the answer hit the token limit, do not parse it and do not repair it.** Ask again with a higher limit, or split the job into smaller pieces.
+
+### Put a witness at the end
+
+The third row of the table shows a cheap safety net. Models write fields in the order of your schema, at least for required fields on [OpenAI](https://developers.openai.com/api/docs/guides/structured-outputs#key-ordering) and [Claude](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#property-ordering). If the last required field is something short that depends on the rest, a cut answer cannot pass validation:
+
+```json
+{
+  "items": [{ "name": "notebook", "qty": 150 }],
+  "item_count": 1
+}
+```
+
+Then compare `item_count` with the length of the list. This costs a few tokens. It also catches answers that were not cut, but in which the model skipped lines.
+
+It is a second line of defence. The stop reason is the first.
+
+## The repair prompt that makes the model cheat
+
+Validation often ends with a prompt like this one:
+
+```text
+This JSON failed validation. Fix it.
+
+{ "lines": [ ...five lines... ], "total": 542.36 }
+
+Error: The lines add up to 435.27, but total is 542.36.
+```
+
+It looks reasonable. The model gets its answer and a precise error. I ran it on 40 invoices, each with one line removed, in three setups:
+
+| The model gets | Passes validation | Really right |
+|---|---|---|
+| The broken answer and the error | 40 of 40 | 0 |
+| The original invoice, as a fresh request | 40 of 40 | 40 |
+| The invoice, the broken answer and the error | 40 of 40 | 40 |
+
+GPT-6 Luna, Claude Haiku 5.5 and Mistral 5 Nano gave exactly the same counts.
+
+In the first setup every model changed the total. From its point of view that was the correct solution. It was asked to make an error go away, it had no invoice to look at, and changing one number does the job. The validator then confirmed the fix.
+
+The rule is short: **never ask a model to fix data without the source of that data.** An error message tells it what is inconsistent. Only the source tells it which side is wrong.
+
+The same mistake hides in several libraries and frameworks. Look at what your retry sends. If it contains the bad output and the error but not the original input, it is asking for a fake fix.
+
+## A repair loop that holds up
+
+```python
+import json
+
+
+class NeedsReview(Exception):
+    """The answer could not be trusted after all attempts."""
+
+
+def extract(source, call, check, attempts=2):
+    """Ask, validate, and ask again with the source and the reason.
+
+    `call` sends messages and returns (text, finish_reason).
+    `check` returns a list of problems, empty when the data is good.
+    """
+    messages = [{"role": "user", "content": f"Extract the invoice as JSON.\n\n{source}"}]
+    problems = []
+    for _ in range(attempts):
+        text, finish = call(messages)
+        if finish != "stop":
+            raise NeedsReview(f"The answer ended with {finish}")
+        try:
+            data = json.loads(text)
+            problems = check(data)
+        except json.JSONDecodeError as error:
+            data, problems = None, [f"Not valid JSON: {error}"]
+        if not problems:
+            return data
+        messages += [
+            {"role": "assistant", "content": text},
+            {"role": "user", "content": "Validation failed: " + " ".join(problems)
+                + " Compare your answer with the invoice above and return the corrected JSON."},
+        ]
+    raise NeedsReview("; ".join(problems))
+```
+
+What matters in it:
+
+- **The source stays in the conversation.** The first message is never dropped.
+- **A cut or refused answer leaves the loop at once.** Sending a complaint about invalid JSON would not help. If you see many cut answers, raise the token limit in the first call.
+- **There are two attempts, not ten.** If the second answer fails too, the problem is the input, the schema or the rule.
+- **The end is an exception with a reason,** and a person can act on it. Do not return the last bad answer.
+
+Write the errors for the model as you would for a colleague. "Line 3, amount: expected a number, got the string 12,50" is useful. A 40-line stack trace is not.
+
+### Which checks to write
+
+A schema handles shape. The checks that find real mistakes compare values with each other or with the source:
+
+- The lines add up to the total.
+- The end date is after the start date.
+- Every ID in the answer exists in your database.
+- Every name or number appears somewhere in the source text.
+- The number of extracted items equals the number of rows you can count without a model.
+
+In TypeScript, the first one is a refinement:
+
+```typescript
+const Invoice = z
+  .object({
+    lines: z.array(z.object({ name: z.string(), amount: z.number() })),
+    total: z.number(),
+  })
+  .refine(
+    (invoice) => Math.abs(invoice.lines.reduce((sum, line) => sum + line.amount, 0) - invoice.total) < 0.011,
+    { message: 'Lines do not add up to total' },
+  );
+```
+
+Remember that some documents really are wrong. An invoice with an arithmetic error on it should reach a person with the note "does not add up", not a loop that keeps trying until a model makes it add up.
+
+## When a repair library is still right
+
+Use one when both of these are true: the provider cannot enforce a schema, for example with some local models, and you know that the answer is complete.
+
+- **Parse strictly first,** and repair only what fails. `json_repair` does this by default.
+- **Never repair an answer that hit the token limit.**
+- **Log every repair** with the text before and after. If the rate goes up, something changed in the model or the prompt.
+- **Validate afterwards,** with the schema and with your own rules.
+- **Do not rely on strict mode for cut answers.** `json_repair` has a `strict` option that raises an error for ambiguous input, such as two objects in a row. In my test it still closed a cut-off answer without a complaint.
+
+There is one good use for repairing cut JSON: showing a partial result while the answer is still streaming. The user sees the list grow, and the final object is parsed strictly at the end. Do not save the partial one.
+
+## What to measure in production
+
+Four counters are enough to see trouble early:
+
+1. Answers that failed to parse
+2. Answers that failed a business rule
+3. Answers fixed by a second attempt
+4. Answers sent to a person
+
+A second attempt that succeeds is still a warning. If a fifth of your requests need it, you pay for them twice and your users wait twice. Fix the prompt or the schema. When every attempt is stored with its trace, you can see which rule fails most, and the [observability guide](/blog/ai-agent-observability-production-failure-modes) covers that part.
+
+## Limits of this test
+
+The invoices are short and generated, and there was always exactly one missing line. With a document of 30 pages, sending the source again is expensive, and you may want to send only the relevant page. The share of cut answers that pass validation depends on your schema, so do not reuse my percentages. The pattern in the repair prompt was identical for three models from three vendors, each tested on 40 invoices on 28 December 2026. The [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/structured-output) runs the truncation test without an API key.
+
+## The short version
+
+Check the stop reason, parse strictly, validate the rules, and send the source with every retry. Then search your code for the word "repair" or "fix" in a prompt, and check whether the original document is in the same request.
+
+Once the answers are right, the schema will start to change. [Part 3](/blog/json-schema-versioning-llm) covers how to do that without breaking stored data.
+
+## References
+
+### Sources
+- [json_repair](https://github.com/mangiucugna/json_repair) - the Python library, its default behaviour and strict mode
+- [jsonrepair](https://github.com/josdejong/jsonrepair) - the JavaScript library
+- [Structured outputs, OpenAI documentation](https://developers.openai.com/api/docs/guides/structured-outputs) - incomplete answers and key ordering
+- [Troubleshooting structured outputs, Claude documentation](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/troubleshooting) - cut-off JSON and token limits
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/structured-output) - truncation at every character and the repair prompts
+
+### Further Reading
+- [Handling stop reasons, Claude documentation](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons) - every way an answer can end
+- [Zod error customization](https://zod.dev/error-customization) - writing messages a model can act on
+
+---
+
+~Seb 👊
