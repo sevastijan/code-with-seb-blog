@@ -1,0 +1,155 @@
+---
+title: 'Recall@k vs Precision@k for RAG: What Each One Hides'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'evaluation', 'embeddings', 'vector-search', 'ai-development']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Recall@10 of 0.84 on one dataset and 0.16 on another, with the same search. What recall@k, precision@k and hit rate measure, and the ceilings that mislead you.'
+---
+
+I ran the same vector search on two public test sets. On the first, recall@10 was 0.84. On the second, it was 0.16.
+
+The search was not five times worse. On the second set, a perfect search engine could reach only 0.61, because many questions have more than ten correct documents. **Recall@k and precision@k both have a ceiling, and it depends on your data.** If you do not know the ceiling, you cannot tell a bad score from a good one.
+
+This is part 1 of a three-part series on measuring retrieval. Part 2 explains [MRR and nDCG](/blog/mean-reciprocal-rank-vs-ndcg), and part 3 shows [how many test questions you need](/blog/rag-evaluation-dataset-size).
+
+## The three numbers
+
+All three start from the same thing: a question, the top k results, and a list of documents that are known to be correct.
+
+- **Recall@k**: of all correct documents, how many are in the top k? It tells you what you missed.
+- **Precision@k**: of the top k results, how many are correct? It tells you how much noise you send to the model.
+- **Hit rate@k**: is at least one correct document in the top k? For each question, the answer is yes or no.
+
+Take a question with four correct documents, a, b, c and d. The search returns x, a, y, b, z:
+
+| Metric | Calculation | Result |
+|---|---|---|
+| Recall@5 | 2 found of 4 correct | 0.50 |
+| Precision@5 | 2 correct of 5 returned | 0.40 |
+| Hit rate@5 | at least one found | 1 |
+
+The same five results are "half", "less than half" and "perfect". None of them is wrong. They answer different questions.
+
+```python
+def recall(ranked, relevant, k):
+    return len(set(ranked[:k]) & set(relevant)) / len(relevant)
+
+def precision(ranked, relevant, k):
+    return len(set(ranked[:k]) & set(relevant)) / k
+
+def hit(ranked, relevant, k):
+    return float(any(doc in relevant for doc in ranked[:k]))
+```
+
+Calculate each metric per question, then average over the questions.
+
+## The same search on two datasets
+
+I used two sets from [BEIR](https://arxiv.org/abs/2104.08663), a public collection of retrieval tests:
+
+- **SciFact**: 300 scientific claims and 5,183 abstracts. The median question has 1 correct document.
+- **NFCorpus**: 323 health questions and 3,633 documents. The median question has 16 correct documents, and one has 475.
+
+The search is a vector search with bge-small-en-v1.5, a small open embedding model.
+
+| Metric | SciFact | Best possible | NFCorpus | Best possible |
+|---|---|---|---|---|
+| Hit rate@10 | 0.85 | 1.00 | 0.69 | 1.00 |
+| Recall@10 | 0.84 | 1.00 | 0.16 | 0.61 |
+| Precision@10 | 0.09 | 0.11 | 0.26 | 0.77 |
+
+Look at precision on SciFact. A value of 0.09 sounds terrible, and it is close to the maximum. If a question has one correct document, then nine of ten results must be wrong, whatever you do.
+
+Recall on NFCorpus has the opposite problem. If a question has 100 correct documents, then ten results can cover at most 10% of them.
+
+So before you judge a number, calculate its ceiling:
+
+```python
+def best_recall(relevant, k):
+    return min(len(relevant), k) / len(relevant)
+
+def best_precision(relevant, k):
+    return min(len(relevant), k) / k
+```
+
+Some teams divide recall by `min(k, number of correct documents)`, so that a perfect result always gets 1. On NFCorpus this turns 0.16 into 0.32. That is a fair metric, but it is not the same one. Always write down which version you use, or somebody will compare the two.
+
+## Which one to use for RAG
+
+For most RAG systems, **recall@k is the first number to look at**. What the search does not find, the model cannot use. An extra paragraph usually costs you tokens, and a missing one can cost you the answer.
+
+There are three exceptions:
+
+**One document is enough.** For questions such as "what is the notice period?", you need one correct passage, not all of them. Use hit rate. If every question has exactly one correct document, then recall and hit rate are the same number.
+
+**The answer needs several documents.** Examples are "compare the two plans" or "list all known side effects". Hit rate says 1 after the first document, and hides that the rest is missing. Use recall.
+
+**Context is expensive or distracting.** If you send 20 passages with each request, precision tells you how many of them you pay for without a reason.
+
+You can also have both. Many systems retrieve 50 to 100 candidates and then use a reranker to choose the best few. Measure recall on the large list, because a reranker cannot bring back what is not there. Measure precision or a ranking metric on the short one.
+
+## Choose k from your system
+
+People report recall@10 because papers do. Your k should be the number of passages that your model really gets. If you send five, then recall@10 counts documents that nobody will ever read.
+
+Recall always grows with k, or stays the same:
+
+| k | SciFact, vector | SciFact, keyword and vector combined |
+|---|---|---|
+| 5 | 0.76 | 0.77 |
+| 10 | **0.84** | 0.82 |
+| 20 | 0.87 | 0.88 |
+| 100 | 0.94 | **0.97** |
+
+The winner changes with k. At 10, plain vector search is ahead by a little. At 100, the combined search is ahead. If you pass the top 100 to a reranker, you would choose the second one, and recall@10 would have told you not to.
+
+Small gaps like the one at k = 10 may be chance. [Part 3](/blog/rag-evaluation-dataset-size) shows how to check.
+
+One more warning about k. If your variants return pieces of different sizes, then the same k means a different amount of text. I explained in [the chunk size benchmark](/blog/rag-chunk-size-benchmark) how this makes large chunks look better than they are. In that case, compare at an equal number of tokens.
+
+## The average can hide two groups
+
+On SciFact, 46 of 300 questions had no correct document in the top 10. The average recall of 0.84 does not mean that a typical question finds 84% of what it needs. Most questions find everything, and some find nothing.
+
+Those 46 questions are the most useful output of the whole test. Print them, and read them:
+
+```python
+missed = [q for q in questions if not hit(results[q], relevant[q], 10)]
+```
+
+Usually they fall into a few groups, such as product codes, abbreviations, or a topic that is missing from your documents. Each group has its own fix, and no average will show it to you.
+
+How you average also matters. The usual way gives every question the same weight. If you add up all documents first and divide once, questions with many correct documents dominate. On NFCorpus, that changes recall@10 from 0.16 to 0.07, with the same results.
+
+## What these metrics do not see
+
+**Order.** The correct document in first place and in tenth place count the same for recall@10. If order matters to you, you need MRR or nDCG, which are the topic of [part 2](/blog/mean-reciprocal-rank-vs-ndcg).
+
+**Missing labels.** If a document is correct and nobody marked it, it counts as a mistake. Recall and precision react differently to this, and part 3 has the numbers.
+
+**The answer itself.** Good retrieval does not guarantee a good answer. The model can ignore the right passage or misread it. Measure answers separately, so that you know which half to fix.
+
+## The short version
+
+Use recall@k for RAG, with k equal to what your model really gets. Use hit rate when one passage is enough, and precision when you pay for noise. Calculate the best possible score before you judge your own. Then read the questions that found nothing, because they tell you what to do next.
+
+Next: [MRR vs nDCG](/blog/mean-reciprocal-rank-vs-ndcg), for when it matters how high the right result is.
+
+## References
+
+### Sources
+- [BEIR](https://arxiv.org/abs/2104.08663) - the benchmark both datasets come from
+- [trec_eval](https://github.com/usnistgov/trec_eval) - the reference implementation of these metrics, used to check mine
+- [bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) - the embedding model
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/retrieval-metrics) - metrics, searches and every number above
+
+### Further Reading
+- [RAG chunk size](/blog/rag-chunk-size-benchmark) - why a fixed k misleads you when chunks differ in size
+- [HNSW vs IVFFlat in pgvector](/blog/hnsw-vs-ivfflat-pgvector-benchmark) - another kind of recall: how much an index misses compared with an exact search
+
+---
+
+~Seb 👊

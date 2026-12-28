@@ -1,0 +1,156 @@
+---
+title: 'RAG Evaluation: How Many Test Questions Do You Need?'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'evaluation', 'testing', 'python', 'ai-development']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'With 20 test questions, a RAG evaluation picked the worse search in 1 of 5 tries, although the difference was real. How to size a test set and compare versions.'
+---
+
+You change your search, run your 20 test questions, and the score goes up from 0.66 to 0.71. Is the new version better?
+
+I tested how often that conclusion is wrong. I took two searches with a real difference between them, measured on 300 questions. Then I drew 20 of those questions at random, 5,000 times. **In 22% of the draws, the worse search won.** With 100 questions, it was 3%.
+
+This article shows how many questions you need for your own RAG evaluation, how to compare two versions properly, and what missing labels do to your score.
+
+This is part 3 of a three-part series on measuring retrieval. Part 1 covers [recall@k and precision@k](/blog/recall-at-k-precision-at-k-rag), and part 2 explains [MRR and nDCG](/blog/mean-reciprocal-rank-vs-ndcg).
+
+## How often a small test picks the wrong winner
+
+I used two public test sets from BEIR: SciFact with 300 questions and NFCorpus with 323. On each, I compared keyword search, vector search and a hybrid of both. In three of the comparisons below the difference is real, which means that its 95% interval on the full set does not include zero. In the last one, no difference can be shown.
+
+The table shows how often a random smaller set points to the wrong winner, by nDCG@10:
+
+| Comparison | Difference | 20 questions | 50 questions | 100 questions |
+|---|---|---|---|---|
+| NFCorpus, keyword to hybrid | +0.038 | 6% | 1% | 0% |
+| SciFact, keyword to vector | +0.051 | 22% | 11% | 3% |
+| NFCorpus, keyword to vector | +0.036 | 21% | 9% | 2% |
+| NFCorpus, vector to hybrid | +0.002 | 48% | 48% | 43% |
+
+Two things stand out.
+
+**The size of the difference is not everything.** The first and third row have almost the same difference, and very different error rates. Hybrid search improves many questions a little and harms few. Vector search improves many and also harms many. The more a change moves questions in both directions, the more questions you need.
+
+**When there is no real difference, a test still names a winner.** In the last row, it is close to a coin flip at every size. If you always switch to the version with the higher number, you will keep making changes that do nothing.
+
+I drew the small sets from the full ones, so these error rates are slightly too optimistic, mostly for the larger samples.
+
+## How small a difference can you see?
+
+You can turn this around: with n questions, what is the smallest difference that stands out from chance? In my comparisons, the margin of error for nDCG@10 was:
+
+| Questions | Margin of error |
+|---|---|
+| 20 | 0.05 to 0.14 |
+| 50 | 0.03 to 0.09 |
+| 100 | 0.02 to 0.06 |
+| 200 | 0.02 to 0.04 |
+
+With 50 questions, an improvement of 0.02 is invisible. That does not mean it is not there. It means that your test cannot tell.
+
+To halve the margin, you need four times as many questions. This is why there is no point in going from 50 to 60, and why it is often smarter to look for a bigger improvement than for a bigger test set.
+
+**My recommendation:** start with 50 questions. That is enough to catch large improvements and serious damage, and one person can write them in a day or two. Move to 100 or 200 when you begin to compare smaller changes. If you cannot see a difference with 200 questions, choose the version that is cheaper or simpler.
+
+## Compare question by question
+
+Most people calculate an average for version A, an average for version B, and compare the two. That throws away the most useful information, which is that both versions answered the same questions.
+
+Subtract the scores for each question first. Then calculate how uncertain the average difference is, by drawing questions again and again from your own set:
+
+```python
+import numpy as np
+
+def compare(old, new, rounds=10_000, seed=1):
+    """`old` and `new` hold one score per question, in the same order."""
+    diff = np.array(new) - np.array(old)
+    rng = np.random.default_rng(seed)
+    picks = rng.integers(0, len(diff), (rounds, len(diff)))
+    low, high = np.percentile(diff[picks].mean(axis=1), [2.5, 97.5])
+    return {
+        "difference": diff.mean(), "low": low, "high": high,
+        "better": int((diff > 0).sum()), "worse": int((diff < 0).sum()),
+    }
+```
+
+This method is called a paired bootstrap. Read the result like this:
+
+- **The interval is above zero:** the new version is better, as far as this set can tell.
+- **The interval includes zero:** you do not know. This is not the same as "no difference".
+- **Many better and many worse:** you made a trade. Read both groups before you decide.
+
+For the change from keyword to vector search on SciFact, the result was +0.051, with an interval from 0.016 to 0.087. 82 questions got better, 54 got worse, and 164 did not change. The average looks like a clean win. The 54 are where your next complaint comes from.
+
+## What missing labels do
+
+In a real project, nobody marks every correct document. You mark the ones you know about. A search that finds another good document then gets punished for it.
+
+To see how much this matters, I deleted labels at random on NFCorpus and scored the same vector search again:
+
+| Labels kept | Recall@10 | Precision@10 | MRR@10 | nDCG@10 |
+|---|---|---|---|---|
+| 100% | 0.16 | 0.26 | 0.53 | 0.34 |
+| 50% | 0.15 | 0.14 | 0.35 | 0.21 |
+| 25% | 0.14 | 0.08 | 0.23 | 0.15 |
+
+Recall barely moved. The other three fell by more than half, although the search results are exactly the same.
+
+So a low precision can simply mean that your labels are incomplete. **You cannot compare such scores between two test sets, or before and after you add labels.** You can compare two versions on the same labels.
+
+Even then there is a trap, because real labels are not missing at random. If you found the correct documents with your current keyword search, then your labels contain what keyword search finds. A new vector search will look worse than it is.
+
+The fix is called pooling. Take the top results of **every** version you compare, mix them, and label them without knowing which version found them. When a new version brings up unlabelled documents, label those too, and calculate the old scores again.
+
+## Where the questions should come from
+
+The number of questions only helps if they resemble real ones. In order of value:
+
+1. **Real questions** from logs, support tickets or a search box. Remove personal data first.
+2. **Questions from people who do the work.** Ask them for the last five things they had to look up.
+3. **Questions you write from the documents.** They are easier than real ones, because you reuse the words of the text without noticing.
+4. **Questions generated by a model.** They are quick and have the same problem, often in a stronger form. Read each one before you use it.
+
+I used the third kind in my [chunking tests](/blog/rag-chunk-size-benchmark), and said so there. It is fine for comparing versions. It says little about how well the system works for users.
+
+Include difficult cases on purpose: product codes, abbreviations, spelling mistakes, and questions that your documents cannot answer. For the last group, recall is not defined, because there is nothing to find. Keep them apart, and check that the system says it does not know.
+
+## Keep some questions away from yourself
+
+If you change your search twenty times and check the same 50 questions each time, you will fit your system to those questions. Some of the improvement will be luck that you selected.
+
+Split the set. Use about two thirds while you work, and look at the rest only before a decision that matters, such as a release. If the hidden part does not confirm the improvement, trust the hidden part.
+
+## Put it into your pipeline
+
+A test set pays off when it runs without anyone remembering it. Retrieval tests are cheap, because they need no language model. A run on a small set takes seconds to minutes.
+
+Do not fail a build because the average fell by 0.01. With 50 questions, that is noise. These rules work better:
+
+- **Fail** when the whole interval of the difference is below zero.
+- **Fail** when one of a few questions that must never break finds nothing.
+- **Show** the list of questions that got worse in every pull request, without failing.
+
+Store the results per question, not only the average. You need them for the paired comparison, and they are the first thing you will look for when a score changes.
+
+## The short version
+
+Twenty questions can show that something is broken, and not which of two good versions is better. Start with 50, and compare question by question with an interval. "I cannot tell" is a valid result, and then the cheaper version wins. Never compare scores between different label sets. And read the questions that got worse, because the average will not mention them.
+
+## References
+
+### Sources
+- [BEIR](https://arxiv.org/abs/2104.08663) - the benchmark both datasets come from
+- [Some Common Mistakes in IR Evaluation, and How They Can Be Avoided](http://www.sigir.org/wp-content/uploads/2018/01/p032.pdf) - Norbert Fuhr on testing and reporting results
+- [trec_eval](https://github.com/usnistgov/trec_eval) - the reference implementation of the metrics
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/retrieval-metrics) - the sampling experiment, the label experiment and the raw results
+
+### Further Reading
+- [RAG chunk size](/blog/rag-chunk-size-benchmark) - a comparison with 72 questions, and what it could not show
+- [Test-driven agentic development](/blog/test-driven-agentic-development-guide) - tests as a safety net for AI-written code
+
+---
+
+~Seb 👊

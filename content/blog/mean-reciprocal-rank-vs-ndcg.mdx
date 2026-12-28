@@ -1,0 +1,158 @@
+---
+title: 'Mean Reciprocal Rank vs nDCG: When They Disagree'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'evaluation', 'vector-search', 'python', 'ai-development']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Mean reciprocal rank and nDCG picked different winners on the same results. How both work, with code, plus four mistakes that change the score without an error.'
+---
+
+I compared vector search with hybrid search on 323 health questions. By mean reciprocal rank, hybrid search was better: 0.56 against 0.53. By nDCG, there was no difference: 0.346 against 0.344.
+
+Both metrics looked at the same results. They disagree because they ask different things. **MRR asks how soon the first correct result appears. nDCG asks how good the whole list is.** This article explains both with small examples, and shows four mistakes that change the score without any error message.
+
+This is part 2 of a three-part series on measuring retrieval. Part 1 covers [recall@k and precision@k](/blog/recall-at-k-precision-at-k-rag), and part 3 shows [how many test questions you need](/blog/rag-evaluation-dataset-size).
+
+## Mean reciprocal rank
+
+For each question, find the position of the first correct result and take 1 divided by it. Then average over all questions.
+
+| First correct result | Reciprocal rank |
+|---|---|
+| Position 1 | 1.00 |
+| Position 2 | 0.50 |
+| Position 3 | 0.33 |
+| Position 10 | 0.10 |
+| Not found | 0 |
+
+```python
+def reciprocal_rank(ranked, relevant, k):
+    for rank, doc in enumerate(ranked[:k], 1):
+        if doc in relevant:
+            return 1 / rank
+    return 0.0
+```
+
+MRR ignores everything after the first correct result. That is right for "take me to the page I mean", and for questions with a single answer. The documentation of trec_eval, the standard tool for these metrics, says the same: the measure is most useful when there is only one relevant document or the user only wants one.
+
+Notice how steep the scale is. Moving a result from position 2 to position 1 adds 0.5. Moving it from 10 to 2 adds only 0.4. So MRR is mostly a measure of what happens in the first two or three places.
+
+An MRR of 0.5 also does not mean that the first correct result is usually second. Half of the questions could have it in first place, and the other half could find nothing.
+
+## nDCG
+
+nDCG stands for normalized discounted cumulative gain. Each word is one step:
+
+1. **Gain.** Every result has a grade, for example 2 for "answers the question", 1 for "related" and 0 for "not relevant".
+2. **Discounted.** Divide each grade by a number that grows with the position. A good result counts less when it is further down.
+3. **Cumulative.** Add them up.
+4. **Normalized.** Divide by the score of the best possible order, so that a perfect list gets 1.
+
+```python
+import math
+
+def dcg(grades):
+    return sum(g / math.log2(rank + 1) for rank, g in enumerate(grades, 1))
+
+def ndcg(ranked, relevant, k):
+    """`relevant` maps a document id to its grade."""
+    ideal = sorted(relevant.values(), reverse=True)[:k]
+    return dcg([relevant.get(doc, 0) for doc in ranked[:k]]) / dcg(ideal)
+```
+
+The discount is much gentler than in MRR. Position 2 counts 63% of position 1, and position 10 still counts 29%. So nDCG notices what happens further down the list.
+
+I checked this code against trec_eval on both test sets, and the results agree to three decimal places.
+
+## Three lists, side by side
+
+A question has four correct documents. Document a has grade 2, and b, c and d have grade 1. The letters x, y and z are wrong results.
+
+| Results | Recall@5 | Reciprocal rank | nDCG@5 |
+|---|---|---|---|
+| x, a, y, b, z | 0.50 | 0.50 | 0.475 |
+| a, x, y, z, b | 0.50 | 1.00 | **0.670** |
+| b, x, y, a, c | **0.75** | 1.00 | 0.631 |
+
+Recall prefers the third list, because it finds one more document. Reciprocal rank cannot tell the second from the third. nDCG prefers the second, because the best document comes first.
+
+Which one is right? If your model reads all five results, probably the third. If your user looks at the first result and leaves, the second. **The metric has to match how the results are used.**
+
+## Where they disagree on real data
+
+These are the results on NFCorpus, a public set of 323 health questions with a median of 16 correct documents per question. "Hybrid" combines keyword and vector search with reciprocal rank fusion. The brackets show the 95% interval of the difference.
+
+| Change | MRR@10 | nDCG@10 |
+|---|---|---|
+| Keyword to vector | +0.014 [-0.027, +0.055] | **+0.036** [+0.014, +0.059] |
+| Vector to hybrid | **+0.030** [+0.001, +0.059] | +0.002 [-0.013, +0.017] |
+| Keyword to hybrid | **+0.044** [+0.016, +0.072] | **+0.038** [+0.025, +0.052] |
+
+With MRR you would conclude that vector search is no clear improvement over keywords, and that hybrid search is one over vectors. With nDCG you would conclude the opposite. Vector search brings more good documents into the top ten. Adding keywords then puts a correct one first more often, and leaves the quality of the whole list where it was.
+
+On SciFact, where most questions have one correct document, the two metrics agreed on every comparison. That is what you should expect. With one correct document, both only depend on its position.
+
+## Four mistakes that change the score
+
+**1. Leaving out questions with no correct result.** If your code returns nothing for them, and you average what is left, the failures disappear. On NFCorpus, 99 of 323 questions had no correct document in the top 10. Counted as 0, MRR@10 is 0.53. Skipped, it is **0.77**.
+
+**2. Duplicates.** If you search chunks but your labels are documents, the same document can appear several times and get points each time. I repeated every result three times, and nDCG@10 on SciFact went from 0.71 to **1.40**. A metric with a maximum of 1 should never show that, but only if somebody looks. Remove duplicates before you score.
+
+**3. Comparing scores with a different cutoff.** MRR over 100 results is higher than MRR@10, because late finds also count. Here the difference was small, 0.537 against 0.530. Still, write the cutoff into the name, every time.
+
+**4. Two versions of nDCG.** The code above uses the grade as the gain. Another common version uses 2 to the power of the grade, minus 1, which rewards top grades more. With grades 0 and 1 they are identical. In the second list of my example, the score is 0.670 with one and 0.742 with the other. According to its documentation, trec_eval uses the grade itself. Check what your library does before you compare with a published number.
+
+A few lines catch the first two:
+
+```python
+def check(results, relevant, scores):
+    assert results.keys() == relevant.keys(), "every question needs a score"
+    assert all(len(set(r)) == len(r) for r in results.values()), "duplicates"
+    assert all(0 <= s <= 1 for s in scores.values()), "score out of range"
+```
+
+## Should you avoid MRR?
+
+Some researchers say yes. In [Some Common Mistakes in IR Evaluation](http://www.sigir.org/wp-content/uploads/2018/01/p032.pdf), Norbert Fuhr argues that you should not average reciprocal ranks at all, because the steps between them are not equal. His example has two systems and three questions. System A finds the first correct document at positions 1, 2 and 4, and system B always at position 2. A wins on MRR with 0.58 against 0.50, although its average position is worse, at 2.33 against 2.
+
+[Alistair Moffat disagrees](https://arxiv.org/abs/2207.03103) and defends the usual metrics, and Fuhr and his co-authors have [answered](https://arxiv.org/abs/2212.11735). My practical view: MRR is fine when first place really matters much more than second, such as a search box that opens the top result. When a model reads all the passages you send, that is rarely true, and MRR rewards changes your user will never notice.
+
+## Which one to use
+
+| Your situation | Metric |
+|---|---|
+| One correct answer, and the top result matters most | MRR |
+| The model reads k passages, and order matters little | Recall@k |
+| Several useful documents, with grades | nDCG@k |
+| You tune a reranker | nDCG at the number of results you keep |
+| You want to compare with published results | nDCG@10, the main metric of BEIR |
+
+Choose one main metric before you run the test. If you calculate five and then report the one that improved, you will always find an improvement. The others are there to help you understand why.
+
+Grades are optional. nDCG works with plain 0 and 1, and agreeing on grades takes time. Start without them, and add them when you have results that are "correct, but not what we want to show first".
+
+## The short version
+
+MRR looks at the first correct result, and nDCG at the whole list. They agree when each question has one correct document and can disagree when there are many. For RAG, start with recall@k, add nDCG when order matters, and use MRR when only the first place counts. Count failures as zero, remove duplicates, and write the cutoff into the name.
+
+Next: [how many questions you need](/blog/rag-evaluation-dataset-size) before any of these numbers mean something.
+
+## References
+
+### Sources
+- [Some Common Mistakes in IR Evaluation, and How They Can Be Avoided](http://www.sigir.org/wp-content/uploads/2018/01/p032.pdf) - Norbert Fuhr's case against MRR
+- [Batch Evaluation Metrics in Information Retrieval](https://arxiv.org/abs/2207.03103) - Alistair Moffat's defence of the usual metrics
+- [Response to Moffat's Comment](https://arxiv.org/abs/2212.11735) - the reply
+- [trec_eval source](https://github.com/usnistgov/trec_eval) - definitions of recip_rank and ndcg_cut
+- [BEIR](https://arxiv.org/abs/2104.08663) - the benchmark both datasets come from
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/retrieval-metrics) - metrics, searches and the check against trec_eval
+
+### Further Reading
+- [Recall@k vs precision@k](/blog/recall-at-k-precision-at-k-rag) - the metrics to look at first
+- [RAG chunking strategies](/blog/rag-chunking-strategies-tested) - a comparison that uses a hit rate at a fixed token budget
+
+---
+
+~Seb 👊
