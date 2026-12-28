@@ -1,0 +1,161 @@
+---
+title: 'LLM Citations: Ask for Quotes That Your Code Can Check'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'rag', 'ai-development', 'evaluation', 'javascript']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'LLM citations look like proof. In my test, one sentence in five had no source and 6% of the others pointed to the wrong passage. Quotes let code check them.'
+---
+
+LLM citations are only useful if somebody checks them, and code can do most of it. Do not ask the model for a number like `[2]` alone. Ask it to **copy the sentence** that it relies on. Then a short function can look whether this sentence really exists, and in which passage.
+
+I asked a model 80 questions in both ways. With numbers, 21% of the sentences had no source, and I needed a second model to find out which of the other numbers were wrong. With quotes, simple text comparison was enough: **164 of 175** were exact copies with the right number, and the code found all the others.
+
+This is part 1 of a three-part series on answers you can trust. Part 2 is about [when an LLM should say "I don't know"](/blog/llm-i-dont-know-unanswerable-questions), part 3 about [checking whether an answer is supported](/blog/groundedness-check-llm-answers).
+
+## What a citation is for
+
+A small `[2]` behind a sentence makes an answer look serious. But users read it as a promise: "I have checked this, look here." If the promise is false, the answer is worse than one without any sources, because people check less.
+
+This is not a rare problem. A study at Stanford tested legal research tools that answer with sources, from two large providers. They gave wrong or unsupported answers in **17% to 33%** of the cases. In a test by researchers at Princeton in 2023, even the best models did not fully support their answers in half of the cases on one of the data sets.
+
+A citation can fail in four ways:
+
+1. The number does not exist, for example `[7]` when there are five passages.
+2. The passage exists, but it says something else.
+3. The passage is about the topic, but the sentence says more than it does.
+4. There is no citation where one is needed.
+
+Code can find the first and the fourth. The other two need more.
+
+## The test
+
+I took 80 questions with three passages each from RAGTruth, a public data set. The model was Nemotron 3.5 Lightning, an open model with 30 billion parameters.
+
+First, the usual way: "After each sentence, put the number of the passage that supports it in square brackets." It wrote 397 sentences:
+
+| Sentences | Number |
+|---|---|
+| No source at all | **83** of 397 |
+| A number that does not exist | 0 |
+| The cited passage supports the sentence | 285 of 314 |
+| The cited passage does not, but another one does | **18** of 314 |
+| No passage supports it | 11 of 314 |
+
+MiniCheck, a small model trained for this, decided about the support. It makes mistakes too. I read the 11 sentences without support, and several of them were fine. Take the table as a rough picture.
+
+Two results are still clear:
+
+- **One sentence in five has no source,** although the instruction said "each sentence". It is easy to miss, because the answer as a whole is full of numbers.
+- **The most common wrong citation is not an invention.** The statement is right, and it stands in another passage. A user who opens the link does not find it and loses trust in a correct answer.
+
+There was no invented number. With three passages that is not surprising. It is also the only failure that a simple check of the numbers would find.
+
+A very small model could not do it at all. Qwen2.5 with 1.5 billion parameters left out the source in 114 of 118 sentences. Test this before you plan with a small model.
+
+## Ask for quotes, not for numbers
+
+The second way: first copy one to three sentences word for word, each with the number of its passage, and then answer. The end of the instruction looked like this:
+
+```text
+First copy one to three sentences from the passages that answer
+the question, word for word, each on its own line in this form:
+[2] "copied sentence"
+Then write a line with ANSWER: and a short answer.
+```
+
+The same 80 questions gave 175 quotes:
+
+| Quotes | Number |
+|---|---|
+| Exact copy, right number | **164** |
+| Exact copy, wrong number | 2 |
+| Not in any passage in this form | 9 |
+| Answers without a quote | 2 of 80 |
+
+I read the 9 that were not found. None was invented. In each case, the model had joined real sentences and left something out between them, such as a step of a recipe. The check rejects them, and that is right: a quote with a hole can say something else than the source.
+
+The order matters. The quotes come **before** the answer, so the model has them in front of it when it writes. The price is more output tokens. If you need fields instead of lines, the same works with [structured output](/blog/llm-structured-output).
+
+The check is short. It compares only letters and digits, because models like to change quotation marks and spaces:
+
+```js
+const plain = (text) =>
+  text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+/** Finds the passage that a quote was copied from. `source` counts from 1. */
+export function checkQuote(quote, passages) {
+  const wanted = ` ${plain(quote.text)} `;
+  if (wanted.trim().split(' ').length < 4) return { status: 'not found', source: null };
+
+  const has = (passage) => ` ${plain(passage ?? '')} `.includes(wanted);
+  if (has(passages[quote.source - 1])) return { status: 'exact', source: quote.source };
+
+  const other = passages.findIndex(has);
+  return other === -1
+    ? { status: 'not found', source: null }
+    : { status: 'wrong number', source: other + 1 };
+}
+```
+
+Three decisions in it:
+
+- **A wrong number is repaired.** The quote is real, so the code knows better than the model where it comes from.
+- **The spaces at both ends** stop "3" from matching "30".
+- **Quotes under four words do not count.** "14 days" stands in many places and proves nothing.
+
+Do not accept "almost the same" text. The one word that differs may be the number or the "not".
+
+## What an exact quote does not prove
+
+The source says: "You can't return opened software within 30 days." The model quotes "return opened software within 30 days". Every word is there, the check says "exact", and the meaning is the opposite.
+
+So a checked quote proves that the text exists. It does not prove that it supports the answer. Two things help:
+
+- **Show the whole sentence** from your own copy of the passage, with the quote marked in it. Never show the text that the model has written.
+- **Check the support** in a second step, for example with a small model. That is [part 3](/blog/groundedness-check-llm-answers).
+
+## Let the API do it
+
+Some providers have this built in. With the citations feature of the Claude API, you send your passages as documents, and the reply comes in blocks with the document and the position of each cited sentence. The API takes the quoted text from the document itself. According to the documentation, the citations are guaranteed to point to a real place, and the quoted text does not count as output tokens.
+
+That removes failure 1 and invented quotes. Whether the cited sentence supports the statement is still open, so keep the check of the meaning.
+
+If you use several providers or a local model, the version with quotes works everywhere.
+
+## What the user needs
+
+- **A link to the exact place,** not only to a document with 80 pages. Save the page or the heading with each passage when you import it.
+- **The date of the source.** It is the fastest way to see that a rule is [out of date](/blog/rag-outdated-documents-versions).
+- **Only sources that the user may open.** A quote from a secret document is a leak, even if the link behind it is blocked. The rights belong [into the search](/blog/rag-document-permissions-postgres).
+- **No citation at all** where the check failed. Leave out the sentence, or mark it as unconfirmed.
+
+## My order
+
+1. Ask for quotes first and the answer second.
+2. Check each quote in code, and repair wrong numbers.
+3. Show your own copy of the sentence, with a link to the place.
+4. Count the answers without a valid quote. If this share rises, look at the search first and at the prompt second.
+5. Where a mistake is expensive, add a check of the meaning.
+
+## References
+
+### Sources
+
+- [Scripts for this article](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/grounded-answers)
+- [Hallucination-Free? Assessing legal research tools](https://arxiv.org/abs/2405.20362)
+- [ALCE: Enabling LLMs to Generate Text with Citations](https://arxiv.org/abs/2305.14627)
+- [Claude API: citations](https://platform.claude.com/docs/en/build-with-claude/citations)
+- [RAGTruth, the questions and passages](https://arxiv.org/abs/2401.00396)
+- [MiniCheck, the model that checks support](https://arxiv.org/abs/2404.10774)
+- [Nemotron 3.5 Lightning on OpenRouter](https://openrouter.ai/nvidia/nemotron-3.5-lightning)
+
+### Further Reading
+
+- [Claude API: document types for citations](https://platform.claude.com/docs/en/build-with-claude/citations#document-types)
+
+---
+
+~Seb 👊

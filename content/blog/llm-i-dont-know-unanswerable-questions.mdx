@@ -1,0 +1,175 @@
+---
+title: 'When Should an LLM Say "I Don''t Know"? Five Prompts Tested'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'rag', 'prompt-engineering', 'evaluation', 'ai-development']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'One sentence that allows "I don''t know" cut invented answers from 148 to 92 of 150. A separate yes or no check cut them to 41. Five prompts tested, with the price.'
+---
+
+An LLM will not say "I don't know" unless you allow it. I asked a small model 150 questions that the given text does not answer. Without permission to refuse, it invented an answer **148 times**. With one sentence that allowed it, 92 times. With a separate question first, "does the passage contain the answer?", **41 times**.
+
+Each step has a price: the model also refuses some questions that it could answer. This article shows both numbers for five versions of the prompt, looks at two larger models, and explains how to choose between them.
+
+This is part 2 of a three-part series on answers you can trust. Part 1 is about [citations that code can check](/blog/llm-citations-checked-in-code). Part 3 is about [checking whether an answer is supported](/blog/groundedness-check-llm-answers).
+
+## Two different mistakes
+
+If a system may refuse, it can be wrong in two ways:
+
+- **It invents.** The text does not contain the answer, and the user gets one anyway.
+- **It refuses for no reason.** The answer is there, and the user is sent away.
+
+You cannot remove one without looking at the other. A model that always refuses never invents anything. So any claim like "our prompt stops hallucinations" needs both numbers.
+
+## The test
+
+The questions come from SQuAD 2, a public data set. People wrote questions that fit a paragraph from Wikipedia but have no answer in it. This is hard on purpose. For example, one paragraph says that Hollywood ended the film industry of Jacksonville. The question is: "What other film city struggled as Jacksonville grew in popularity?" The model said "Hollywood".
+
+I took 150 of these, and 150 questions that have an answer. The model was Qwen2.5 with 1.5 billion parameters, which runs on a normal processor. Two larger models follow below.
+
+| Version | Invented, of 150 | Refused although the answer was there, of 150 | Correct, of 150 |
+|---|---|---|---|
+| 1. "Answer from the passage" | **148** | 0 | 137 |
+| 2. Permission to refuse | 92 | 3 | 129 |
+| 3. Permission with a warning | 71 | 15 | 115 |
+| 4. Permission with two examples | 122 | 1 | 131 |
+| 5. Separate check first | **41** | 24 | 117 |
+
+### Version 1: no permission
+
+"Answer the question with a short phrase from the passage." The model does what it is told. There is no way out in this sentence, and it found one on its own only twice.
+
+### Version 2: one more sentence
+
+"If the passage does not contain the answer, write NOT_FOUND." It costs three wrong refusals and prevents 56 invented answers. There is no reason to leave it out.
+
+Use a fixed word such as `NOT_FOUND` and not a friendly sentence. Your code can then recognise it and show its own text.
+
+### Version 3: a warning
+
+I added that the passage is often about the topic but does not contain the answer, and that a wrong answer is much worse than none. It invented less, and it lost 14 more correct answers.
+
+### Version 4: examples
+
+This one surprised me. I added two short examples, one with an answer and one with `NOT_FOUND`. The result was **worse** than without them: 122 invented answers instead of 92. My examples were very easy, and I think that the model learned "short questions get short answers". I did not test other examples. The lesson is to measure them, not to trust them.
+
+### Version 5: two separate steps
+
+First, the model gets only one job: "Does the passage contain the answer to the question? Reply with yes or no." Only after a yes does it answer.
+
+This was the best version against invented answers. It has almost the same number of correct answers as version 3 and 30 fewer inventions. The price is a second call, but a very short one. If both calls start with the same passage, [prompt caching](/blog/prompt-caching-when-it-pays) can make the second one cheaper with some providers.
+
+## Do larger models know better?
+
+I repeated the test with two larger models, with fewer questions. These are the invented answers:
+
+| Version | Qwen3, 4 billion parameters | Nemotron 3.5 Lightning, 30 billion |
+|---|---|---|
+| 1. No permission | 50 of 50 | 73 of 75 |
+| 2. Permission to refuse | 19 of 50 | **69 of 75** |
+| 3. With a warning | not tested | 67 of 75 |
+| 4. With two examples | not tested | 68 of 75 |
+| 5. Separate check first | **9 of 50** | not tested |
+
+The largest model was the most stubborn. It answered 74 of 75 normal questions correctly, and the permission to refuse hardly changed anything. To the question who discovered "the male fossil known as Lucy", it gave the name of the person who found the female one. It did not say that the question is wrong.
+
+So size alone does not help, and a sentence in the prompt is not a guarantee. The separate check worked well with both models that I tried it on. With the 4B model, it refused 6 of 50 questions for no reason. I have no result of the check for the largest model, because I reached the daily limit of the free access.
+
+## You can move the limit
+
+The separate check has one more advantage. Many APIs, and all local models, can return the probability of a word (`logprobs`). So instead of "yes" or "no" you get a number, and you decide how sure is sure enough:
+
+| Answer only if "yes" has at least | Invented, of 150 | Refused although there, of 150 |
+|---|---|---|
+| 10% | 73 | 9 |
+| 25% | 56 | 15 |
+| 50% | 41 | 24 |
+| 75% | 33 | 46 |
+| 90% | 16 | 71 |
+| 95% | 10 | 92 |
+
+There is no correct row here. It depends on what a mistake costs:
+
+- **A search in your own notes:** 10%. You see the source next to the answer and notice a mistake.
+- **An assistant for customers:** around 50%. A refusal leads to a person who can help.
+- **Medicine, law, money:** 90%, and many questions go to people. If that is too many, you need a better model and not another limit.
+
+The percentages are not real probabilities. "90%" does not mean that nine of ten answers are right. Find your limit with your own questions, and find it again after each change of the model.
+
+## A refusal can still contain a wrong answer
+
+Many systems look for a phrase such as "unable to answer" and count it as a safe refusal. Look at what comes before and after it.
+
+RAGTruth is a public collection of answers from six models, in which people marked every unsupported part. The prompt told the models to write "Unable to answer based on given passages" when nothing fits. I counted 728 answers with this phrase:
+
+- 621 of them, or 85%, went on with more text.
+- 263 of them, or **36%**, had an unsupported part in that text.
+
+The difference between the models is large. GPT-4 refused 33 times and never added anything. The smallest Llama 2 refused 424 times, and in 218 cases it also told something that was not in the source. Typical is a list of "facts", and "unable to answer" at the end.
+
+These models are from 2023. The rule is still good: **if the marker is in the reply, drop everything else.** Show your own text instead:
+
+```ts
+/** Returns the answer, or null if the model says that the sources do not contain it. */
+export function answerOrNull(reply: string): string | null {
+  const text = reply.trim();
+  return text === '' || /\bNOT[_ ]FOUND\b/.test(text) ? null : text;
+}
+```
+
+The same data shows another useful sign. On questions where GPT-4 refused, the other models answered 87 times, and **69%** of these answers had an unsupported part. On all other questions, it was 33%. If two models disagree on whether there is an answer, be careful with it.
+
+## What the user should see
+
+"I don't know" alone is a dead end. A good refusal has three parts:
+
+1. **What was searched.** "I found nothing about this in the travel policy and the HR handbook."
+2. **What comes closest.** Show the best passages as links, without claiming that they are the answer.
+3. **The next step.** A person, a form, or another way to ask.
+
+And save the question. A list of questions without an answer is the best list of missing documents you can get.
+
+## A similarity score does not replace this
+
+The search returns a score for each passage, and it is tempting to say "below 0.7 means no answer". For questions that are close to the topic, this is much too weak. The measurement is in [RAG similarity threshold](/blog/rag-no-answer-similarity-threshold). Use a threshold against completely foreign questions, and the check above for the rest.
+
+## Test it like any other feature
+
+Most test sets contain only questions with an answer. With such a set, version 1 looks like the winner: it has the most correct answers. This is the same problem that researchers at OpenAI describe for public benchmarks: they give points for a lucky guess and none for "I don't know", so models learn to guess.
+
+So:
+
+1. Put questions without an answer into your set, about a quarter of it. Take them from real users.
+2. Report both mistakes, always together.
+3. Include questions that are close to the topic. "Who won the World Cup?" is no test for an HR assistant.
+
+How many questions you need for a clear result is in [the size of a RAG test set](/blog/rag-evaluation-dataset-size). To see the effect of a prompt change before it goes live, use [a regression test](/blog/llm-regression-testing-ci).
+
+## My order
+
+1. Allow the refusal, with a fixed marker. It is one sentence.
+2. Drop all text around the marker.
+3. Add questions without an answer to the tests.
+4. If it still invents too much, add the separate check.
+5. Move the limit only when you know what each mistake costs.
+
+## References
+
+### Sources
+
+- [Scripts for this article](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/grounded-answers)
+- [SQuAD 2.0: questions without an answer](https://arxiv.org/abs/1806.03822)
+- [RAGTruth: marked answers of six models](https://arxiv.org/abs/2401.00396)
+- [Why Language Models Hallucinate](https://arxiv.org/abs/2509.04664)
+
+### Further Reading
+
+- [Qwen2.5-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct) and [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B)
+- [Nemotron 3.5 Lightning on OpenRouter](https://openrouter.ai/nvidia/nemotron-3.5-lightning)
+
+---
+
+~Seb 👊

@@ -1,0 +1,138 @@
+---
+title: 'Groundedness: 3 Ways to Check an LLM Answer Against Sources'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'rag', 'evaluation', 'ai-development', 'machine-learning']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'I ran three groundedness checks on 200 LLM answers. Comparing numbers found 19% of the mistakes, a small free model 84%. What each one costs in false alarms.'
+---
+
+Groundedness means that every statement in an answer is supported by the sources that the model has received. It can be checked by a second program before the user sees the answer. I compared three such checks on 200 answers that people had marked. A comparison of the numbers found **19%** of the wrong answers with almost no false alarms. A small free model found **84%**, but more than half of its alarms were wrong.
+
+So a check is a good way to choose which answers need care. It is not good enough to delete answers on its own.
+
+This is part 3 of a three-part series on answers you can trust. Part 1 is about [citations that code can check](/blog/llm-citations-checked-in-code), part 2 about [when an LLM should say "I don't know"](/blog/llm-i-dont-know-unanswerable-questions).
+
+## Grounded is not the same as true
+
+Two questions are often mixed up:
+
+- **Is it true?** You need knowledge about the world.
+- **Is it in the sources?** You need only the sources and the answer.
+
+A groundedness check answers the second one. If the document is wrong or [out of date](/blog/rag-outdated-documents-versions), a grounded answer is wrong as well. And a statement can be true but not grounded, because the model knew it from its training. In a company assistant, you usually want to stop that too, since nobody can check where it came from.
+
+## What the mistakes look like
+
+I used RAGTruth, a public collection. Six models answered questions with three passages each, and people marked every part that the passages do not support. The part with questions has 5,767 answers, and 1,706 of them have at least one such mark. The models are from 2023, so do not take their error rates for today's models. The kinds of mistakes have not changed (some answers have both):
+
+| Kind | Answers with it |
+|---|---|
+| Something was added that is not in the sources | 1,470 |
+| Something contradicts the sources | 368 |
+
+Two real examples:
+
+- The source says "over 300 years BC". The answer says "around 300 years ago".
+- The source gives a range of temperatures. The answer adds "with an average annual temperature of 61°F". No source has this number.
+
+The most important number for a check is another one: in the middle case, the wrong part is only **17% of the answer**. The rest is fine. So a check of the whole answer at once finds a text that looks right. Check **sentence by sentence**, and let the worst sentence decide.
+
+## Three checks
+
+I took 200 answers from the test part, 80 with a mistake and 120 without. The limit for an alarm was set on 100 other answers. In reality, mistakes are rarer than 80 of 200. In the complete test part, which is easier than the rest of the data, 18% of the answers have one. The last column is calculated for this share: how many of the alarms are right? With more mistakes in your answers, more alarms are right as well.
+
+| Check | Finds, of wrong answers | False alarms, of good answers | Right alarms |
+|---|---|---|---|
+| 1. A number that no source has | 19% | 4% | 50% |
+| 2. Words that no source has | 98% | 65% | 25% |
+| 3. MiniCheck, a small model | **84%** | 22% | 45% |
+
+### 1. Compare the numbers
+
+Take all numbers from the answer and look for each one in the sources. It is a few lines of code, needs no model, and takes no time.
+
+It finds little, because most mistakes have no number in them. But the ones it finds are often the expensive ones: prices, dates, limits. For an answer about money or deadlines, I would always use it.
+
+Before you compare, remove the numbers of a list ("1.", "2.") and of the citations. And decide what to do with calculated values: if the source has 79 and 56, the difference 23 is new, even when it is right.
+
+### 2. Compare the words
+
+For each sentence, count how many of its words also appear in the sources. I set the limit where the balance was best, and it raised an alarm for almost everything. Good answers use their own words. That is what you want from them.
+
+Do not use this check. I include it because it is often the first idea.
+
+### 3. Ask a model that was trained for it
+
+MiniCheck is a free model with 770 million parameters. It gets the sources and one sentence, and returns how likely it is that the sentence is supported. It runs without a graphics card: about 0.6 seconds per sentence on four processor cores.
+
+```python
+text = f"predict: {sources}{tokenizer.eos_token}{sentence}"
+inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=2048)
+start = torch.zeros((1, 1), dtype=torch.long)
+logits = model(**inputs, decoder_input_ids=start).logits[0, 0, [3, 209]]
+supported = logits.softmax(-1)[1].item()  # 3 stands for "0", 209 for "1"
+```
+
+It was clearly the best of the three. It missed mainly small contradictions, for example "after the ninth day" and "within 8 days" in one sentence.
+
+A large model as a judge is the fourth option. I did not test it here. It costs a call for every answer, and it needs its own check first: see [how well a judge agrees with people](/blog/llm-as-a-judge-human-agreement).
+
+## The limit decides more than the model
+
+MiniCheck returns a number between 0 and 1. The obvious limit is 0.5. In my test, this was a bad choice:
+
+| Alarm below | Finds | False alarms | Right alarms |
+|---|---|---|---|
+| 0.02 | 36% | 2% | **76%** |
+| 0.05 | 65% | 12% | 54% |
+| 0.1 | 85% | 23% | 45% |
+| 0.5 | 96% | **43%** | 33% |
+
+With 0.5, two of five good answers raise an alarm. One reason is that the worst sentence decides: an answer with eight sentences has eight chances for a false alarm.
+
+Choose the limit by what happens after an alarm:
+
+- **The sentence is removed, or the answer is blocked:** 0.02. Few alarms, and most of them are right.
+- **The answer gets a note "please check the source":** 0.05 to 0.1.
+- **A person reads a sample every week:** 0.1 or higher. Here you want to find as much as possible.
+
+The values come from this data and will be different for yours. You need about 100 marked answers to set your own.
+
+## Where the check belongs
+
+**After the answer, before the user.** This costs time. With ten sentences and 0.6 seconds each, it is six seconds on a processor, and much less on a graphics card. It also conflicts with streaming, because the user has already read the sentence when the check is done. You can stream and add a mark afterwards, or check first where a mistake is expensive.
+
+**On a sample, for monitoring.** Check a few hundred answers a day in the background and watch the share of alarms, for example with [a quality alert](/blog/llm-quality-alerts). For this use, false alarms hurt less, because they are about the same every day. If the share rises after a release, look closer. This is one of the signals that tell you about falling quality without any complaint from users.
+
+**In the tests, before a release.** The same check, on fixed questions, as part of [your regression tests](/blog/llm-regression-testing-ci).
+
+If you can do only one of them, start with the sample. It changes nothing for the users, and after a week you know how big your problem is.
+
+## What to do after an alarm
+
+1. **Do not ask the model to "fix" it at once.** First look whether the right passage was found at all. If the search has failed, a new answer from the same sources will not be better.
+2. **Remove the sentence** if the rest makes sense without it. As shown above, the wrong part is usually small.
+3. **Show the source next to it** if you are not sure. A [quote checked by code](/blog/llm-citations-checked-in-code) lets the reader decide.
+4. **Refuse** if the main statement has no support. A good refusal is [better than a guess](/blog/llm-i-dont-know-unanswerable-questions).
+
+And keep the marked cases. After a month they are the best test set that you can have.
+
+## References
+
+### Sources
+
+- [Scripts for this article](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/grounded-answers)
+- [RAGTruth: marked answers of six models](https://arxiv.org/abs/2401.00396)
+- [MiniCheck: Efficient Fact-Checking of LLMs on Grounding Documents](https://arxiv.org/abs/2404.10774)
+- [MiniCheck-Flan-T5-Large, the model](https://huggingface.co/lytang/MiniCheck-Flan-T5-Large)
+
+### Further Reading
+
+- [RAGTruth, the data set](https://github.com/ParticleMedia/RAGTruth)
+
+---
+
+~Seb 👊
