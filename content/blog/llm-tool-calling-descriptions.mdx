@@ -1,0 +1,168 @@
+---
+title: 'LLM Tool Calling: One Field, Both Cents and Euros'
+date: '2026-12-28'
+category: 'AI'
+tags: ['tool-calling', 'llm', 'ai-agents', 'json-schema', 'api-design']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'LLM tool calling fails quietly when a tool is described by its name. In my test on five models, one amount field received cents and euros from the same model.'
+---
+
+LLM tool calling means that you describe functions to a model, the model answers with a function name and arguments, and your code runs the function. The description is all that the model knows about your system. If it leaves a rule out, the model guesses, and the guess looks like a normal call.
+
+I gave five models a refund tool with a field `amount` of type integer, and one line of description. The four newer models sent 12.50 EUR as `1250` and 115 euros as `115`. Same tool, same field, same model, two units. After I wrote the rules down, those four models got 473 of 480 calls right.
+
+This is part 1 of a three-part series on tool calling. Part 2 covers [errors, timeouts and retries](/blog/llm-tool-call-errors), and part 3 covers [choosing from many tools](/blog/too-many-tools-llm-tool-search).
+
+## How tool calling works
+
+The model never runs anything. One round looks like this:
+
+1. You send the messages and a list of tools: name, description, and a JSON Schema for the parameters.
+2. The model answers with a tool call instead of text, for example `create_refund` with a set of arguments.
+3. Your code checks the arguments, runs the function and sends the result back.
+4. The model reads the result and either calls another tool or answers the user.
+
+"Function calling" is the same thing under its older name. OpenAI's guide [uses both terms](https://developers.openai.com/api/docs/guides/function-calling), and Claude's documentation calls it [tool use](https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview).
+
+Tool definitions are part of the prompt, and you pay for them as input tokens on every request. That is a reason to be brief. The numbers below show where being brief gets expensive.
+
+## The test
+
+Four tools of an online shop: create a refund, ask a person to approve a refund, move a delivery, set the priority of a ticket. The API behind them has ordinary rules that a name does not show:
+
+- Amounts are in cents.
+- Order numbers are digits only, although customers write PL-48213.
+- Dates are `YYYY-MM-DD`, and the time window is `am` or `pm`.
+- Priority 1 is the most urgent.
+- Refunds above 200 EUR need approval from a person.
+
+I sent 40 customer messages to each model. In 32 there is exactly one right call. In the other 8 something is missing, for example the order number, and the right behaviour is to ask.
+
+The same tools were described in five ways, and code compared every call with the right one:
+
+| Where the rules are | Haiku 5.5 | GPT-6 Luna | Mistral 5 Nano | Qwen4 35B | Llama 3.1 8B |
+|---|---|---|---|---|---|
+| Nowhere, names and types only | 8 | 8 | 8 | 8 | 0 |
+| Nowhere, one line per tool | 8 | 8 | 8 | 8 | 0 |
+| In the schema | 40 | 39 | 40 | 39 | 5 |
+| In the descriptions | 39 | 40 | 40 | 39 | 14 |
+| In both | 39 | 39 | 40 | 39 | 21 |
+
+The 8 in the first two rows are the messages where the model should ask. Not one of the 32 calls was fully right. That is not a surprise, because nobody can guess that `PL-` has to go. What I did not expect is the second row. **"Refunds an order." added nothing.** A sentence that repeats the name of the tool costs tokens and carries no rule.
+
+## The unit that changes with the number
+
+Look closer at the amounts. This is what the four newer models sent with the one-line description, over the refund and approval calls:
+
+| Sum in the message | Sent in cents | Sent in euros |
+|---|---|---|
+| With decimals, such as 12.50 EUR | 19 | 1 |
+| Whole, such as 115 euros | 2 | 41 |
+
+There is a logic to it. The field is an integer. 12.50 does not fit into an integer, so the model concludes that the field must be in cents. 115 fits, so it stays 115.
+
+This is worse than a tool that is always wrong. If your test uses 12.50 EUR, everything passes. In production, a customer with a refund of 115 euros gets 1.15, and no log shows an error, because `115` is a valid integer.
+
+The fix is one word: call the field `amount_cents`.
+
+Sometimes a model noticed the gap. For the lowest priority, Haiku asked which number means lowest on this scale. That is good behaviour, but it puts your undocumented rule in front of a customer.
+
+## Description or schema?
+
+Both worked for the newer models. The difference is the price and what happens later:
+
+| Rules in | Extra input tokens per request, compared with one line |
+|---|---|
+| Schema | 135 to 233 |
+| Descriptions | 249 to 381 |
+| Both | 382 to 614 |
+
+So put a rule into the schema when the schema can say it:
+
+```json
+{
+  "name": "create_refund",
+  "description": "Refunds an order.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "order_digits": { "type": "string", "pattern": "^[0-9]{5}$" },
+      "amount_cents": { "type": "integer", "minimum": 1, "maximum": 20000 },
+      "reason": { "type": "string", "enum": ["damaged", "late", "charged_twice", "other"] }
+    },
+    "required": ["order_digits", "amount_cents", "reason"],
+    "additionalProperties": false
+  }
+}
+```
+
+The `maximum` did more than I expected. No sentence in this variant says that refunds above 200 EUR need approval. The refund tool allows up to 20000, the approval tool starts at 20001, and all 32 large refunds of the four newer models went to the approval tool. Nobody cut a refund down to fit.
+
+Two warnings before you copy this:
+
+- **Strict mode accepts less.** `strict: true` makes the arguments follow the schema exactly, and it supports only a part of JSON Schema. On Claude, `minimum` and `maximum` are [among the keywords that fail](/blog/llm-structured-output). There, write the limit into the description.
+- **A schema is a hint for the model, not a guard for your system.** Check the limit again in your code. The arguments come from a model that reads customer messages, so treat them as untrusted input.
+
+Use descriptions for what a schema cannot express: when to use the tool, when not to, and what to do instead.
+
+## What a contract contains
+
+Think of the definition as a contract with a colleague who starts today and cannot ask you anything. OpenAI calls this [the intern test](https://developers.openai.com/api/docs/guides/function-calling). Anthropic asks for [at least three or four sentences per tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools) and calls the description by far the most important factor.
+
+| Question | Where it belongs | Example |
+|---|---|---|
+| What does it do, and what not? | Description | "Does not send any money" |
+| When should another tool be used? | Description | "Above 200.00 EUR call request_approval" |
+| Which unit? | Parameter name | `amount_cents`, `timeout_seconds` |
+| Which format? | Schema, plus one example | "For PL-48213 send 48213" |
+| Which values? | `enum` | `am`, `pm` |
+| Which direction does a scale have? | Parameter description | "1 is the most urgent" |
+| What comes back? | Description | "Returns the refund with its status" |
+
+One more rule comes from the same OpenAI guide: do not ask the model for values that you already know. If the customer is logged in, take the customer number from the session. It cannot be wrong if the model never writes it.
+
+## When the model should not call
+
+The 8 incomplete messages went well for the newer models: 64 of 64 without a contract, and 94 of 96 with one. They asked for the order number instead of inventing it.
+
+Llama 3.1 8B called a tool every time, in all five variants, with order numbers such as `12345`. The parameter was required, so it filled it. The same thing happens with [required fields in structured output](/blog/llm-structured-output). If you use a small older model, check in code whether the order number occurs in the conversation before you run the call.
+
+Llama also wrote many numbers as strings, `"34000"` instead of `34000`, which I counted as wrong. Its contract still helped, from 0 to 21 of 40, but a contract does not make every model good enough.
+
+There were 7 errors left among the newer models: three needless questions, the same date in the wrong year twice, and two calls where the model should have asked. That is the level at which you look at single cases.
+
+## Test it before you ship
+
+1. For every tool, write 5 messages with one right call and 2 with something missing.
+2. **Vary the numbers.** Whole sums and decimals, near dates and dates in the next year, ids with and without a prefix.
+3. Compare arguments in code, not by eye. `115` looks fine in a log.
+4. Add one message that belongs to the neighbouring tool.
+5. Run it again when you change the model or a description.
+
+## Limits of this test
+
+There are four tools, 40 short English messages and one run per combination, through OpenRouter on 28 December 2026 with default settings. Long conversations are harder, because the order number may be 20 messages back. I designed the rules to be impossible to guess, so the zeros say nothing about your tools. The pattern with units is what I would look for in your code today. Everything is in the [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/tool-calling).
+
+## The short version
+
+Open your tool definitions and search for `amount`, `date`, `id`, `level` and `timeout`. If a new colleague would ask "in what?", the model has the same question, and it usually does not ask. Put the unit into the name, the limits into the schema, and the "when not to use it" into the description.
+
+What happens when a call fails anyway is the subject of [part 2](/blog/llm-tool-call-errors).
+
+## References
+
+### Sources
+- [Function calling, OpenAI documentation](https://developers.openai.com/api/docs/guides/function-calling) - the call flow, best practices and strict mode
+- [Define tools, Claude documentation](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools) - what a tool description should contain
+- [Strict tool use, Claude documentation](https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use) - arguments that follow the schema
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/tool-calling) - tools, messages and scoring
+
+### Further Reading
+- [Writing tools for agents, Anthropic](https://www.anthropic.com/engineering/writing-tools-for-agents) - naming, consolidation and evaluation
+- [Understanding JSON Schema](https://json-schema.org/understanding-json-schema/basics) - patterns, ranges and enums
+
+---
+
+~Seb 👊

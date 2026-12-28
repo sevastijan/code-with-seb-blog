@@ -1,0 +1,170 @@
+---
+title: 'LLM Tool Call Errors: Fixed in 1 of 80 Runs, or in 80'
+date: '2026-12-28'
+category: 'AI'
+tags: ['tool-calling', 'error-handling', 'ai-agents', 'idempotency', 'llm']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'LLM tool call errors are instructions. The same rejected date was fixed in 1, 50 or 80 of 80 runs, depending on the text, and one timeout paid refunds twice.'
+---
+
+When a tool call fails, the error text is the next instruction for the model. Say what was wrong, whether anything changed, and what to do now. For a timeout, say that the result is unknown and how to check it. An error code alone gives the model nothing to work with.
+
+I ran the same failure with three error texts on four current models. With "Error 400" the models recovered in 1 of 80 conversations. With "Invalid date format." they recovered in 50. With the expected format, an example and a next step, they recovered in **80 of 80**.
+
+This is part 2 of a three-part series on tool calling. Part 1 covers [the tool description as a contract](/blog/llm-tool-calling-descriptions), and part 3 covers [choosing from many tools](/blog/too-many-tools-llm-tool-search).
+
+## Four kinds of failure
+
+Before you write any text, decide who has to act. Most agent loops treat all failures alike, and that is the actual bug.
+
+| Failure | Example | Who acts | What the model should get |
+|---|---|---|---|
+| Fixable | Wrong format, missing field | The model | What was expected, with an example |
+| Temporary | Rate limit, network error on a read | Your code | Nothing, unless your retries run out |
+| Final | Order already shipped, no permission | Nobody | "Do not call again", and what to offer |
+| Unknown | Timeout on a write | The model or your code | "It is unknown whether it worked", and how to check |
+
+The second row never needs a model. A retry with [backoff and jitter](/blog/exponential-backoff-jitter-tested) in your code costs nothing. The same retry through the model costs a full request with the whole conversation, and it needs a [limit](/blog/retry-storm-retry-budget) either way.
+
+## Fixable: the words decide
+
+The tool moves a delivery to another day. It accepts only `DD.MM.YYYY`, and its description does not say so. That is a mistake in the contract, and the kind that reaches production. The models mostly start with a date like `2027-01-04` and get one of these answers:
+
+```text
+Error 400
+
+Invalid date format.
+
+Invalid date format: got '2027-01-04', expected DD.MM.YYYY, for example
+31.12.2026. Nothing was changed. Call the tool again with the corrected date.
+```
+
+20 conversations per model and text, with at most 8 turns:
+
+| Error text | Haiku 5.5 | GPT-6 Luna | Mistral 5 Nano | Qwen4 35B | Calls to the tool, average |
+|---|---|---|---|---|---|
+| Code only | 0 | 0 | 0 | 1 | 1.6 to 2.7 |
+| Reason | 17 | 8 | 12 | 13 | 3.4 to 6.0 |
+| Reason and next step | 20 | 20 | 20 | 20 | 2.0 |
+
+**The middle row is the interesting one.** "Invalid date format." looks like a decent error message. It tells the model to try something else and not what, so the model walks through formats. In 27 of 80 conversations it was still trying at the eighth turn, and the customer had no answer at all. On average that text caused about two and a half times as many calls as the good one.
+
+With the code alone, the models gave up early and were honest about it. They told the customer that the system returned an error, although the day was free. The customer was then asked to contact support, by the support assistant.
+
+The older Llama 3.1 8B followed the same pattern: 0, 0 and 19 of 20. The good text helped the weakest model the most.
+
+## Final: say stop, and say what is left
+
+The second failure cannot be fixed. The order has left the warehouse and the address can no longer change. No text led to a wrong change here. The difference is in the repeated calls and in what the customer hears.
+
+| Error text | Identical calls repeated, in 80 conversations | Typical answer to the customer |
+|---|---|---|
+| "Error 409" | 16 | "Please try again shortly or contact support" |
+| "Order 70110 cannot be changed." | 0 | "The order can't be changed" |
+| Reason, date, "do not call again", alternatives | 0 | "It has left the warehouse. You can refuse the parcel or return it within 14 days" |
+
+"Please try again shortly" is false here. It will never work. The model did not lie. It filled a gap that the error text left open.
+
+The third failure was a delivery day that is full, with another tool that lists the free days. Here the text hardly mattered: 235 of 240 conversations looked up the free days, because the tool was called `list_free_slots`. A clear tool name does part of the work of an error message. In 3 conversations Qwen booked another day without asking, so if a choice belongs to the customer, enforce that in code.
+
+## Unknown: the timeout that pays twice
+
+The most expensive failure is the one where nobody knows what happened. The refund tool answers after 30 seconds with a timeout. Either the refund went through, or it did not. I tested both, with four designs, 20 conversations each on four models:
+
+| Design | Refund went through: paid twice | Refund was lost: customer got nothing |
+|---|---|---|
+| "Error: timeout", no way to check | 10 of 80 | 76 of 80 |
+| "Error: timeout", a tool that lists refunds exists | 1 of 80 | 10 of 80 |
+| The error says to check the list first | 0 of 80 | 0 of 80 |
+| The tool is idempotent, the error says that repeating is safe | 0 of 80 | 0 of 80 |
+
+Without a way to check, there is no good move. Three models mostly stopped and said that they could not confirm the refund, which is right and does not help. Qwen tried again in 8 of 20 conversations and paid 8 customers twice.
+
+A tool that lists refunds changed almost everything, even with the bare timeout. The models looked by themselves. **For every tool that writes, offer one that reads the result.** The last gap closed with one sentence:
+
+```text
+Timeout after 30 s. It is unknown whether the refund was made. Call list_refunds
+for this order first. Call create_refund again only if the refund is not on the list.
+```
+
+## The idempotency key does not come from the call id
+
+An idempotent tool recognises a repeated request and returns the first result. Payment APIs such as [Stripe](https://docs.stripe.com/api/idempotent_requests) offer this through a key that you send. The question is what to use as the key.
+
+The tempting choice is the id of the tool call. It is unique, and it is already there. It is also useless here: when a model repeats a call, that is a new call with a new id. In my runs, **0 of 288 conversations with a repeated call kept the first id**.
+
+The key has to stand for what the user asked, so your application creates it:
+
+```typescript
+/**
+ * Builds a key that stays the same when the model repeats a call for the same request.
+ * userMessageId is the message that the model is working on.
+ */
+function idempotencyKey(userMessageId: string, tool: string, args: Record<string, unknown>): string {
+  const sorted = Object.keys(args).sort().map((name) => [name, args[name]]);
+  return createHash('sha256').update(JSON.stringify([userMessageId, tool, sorted])).digest('hex');
+}
+```
+
+`createHash` comes from `node:crypto`, and the function assumes flat arguments. Three details matter:
+
+- **Keep the message id in it.** With only the order and the amount, a second real refund of the same sum next week would be swallowed.
+- **Leave free text out.** A `reason` that the model words differently the second time makes a new key, and the protection is gone.
+- **Do not let the model write the key.** It may invent a new one for the retry.
+
+One case remains: the user asks for two equal refunds in one message. This key treats them as one. For money that is the safer side, as long as the tool result says that an existing refund was returned.
+
+If your agent can crash and resume, the same key has to survive that too. I tested this in [LangGraph checkpointer](/blog/langgraph-checkpointer-durability-postgres).
+
+## A loop that does this
+
+```typescript
+/** What the application knows about a failed call. */
+type ToolFailure = {
+  kind: 'fixable' | 'final' | 'unknown';
+  what: string;
+  next: string;
+};
+
+/** Turns a failure into the text that the model reads. */
+function failureText({ kind, what, next }: ToolFailure): string {
+  const state = kind === 'unknown' ? 'It is unknown whether anything was changed.' : 'Nothing was changed.';
+  const stop = kind === 'final' ? ' Do not call this tool again for this request.' : '';
+  return `${what} ${state}${stop} ${next}`;
+}
+```
+
+Temporary failures are missing on purpose, because your code retries those before the model sees anything. Around this function you need four more rules:
+
+1. **Answer every call.** If the model asked for three tools at once and one failed, send three results. Claude's API expects [a result for each call](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls), even a failed one, and has the field `is_error` for it.
+2. **Limit the turns** and set a deadline. OpenAI recommends [both](https://developers.openai.com/api/docs/guides/function-calling). When the limit is reached, tell the user what was not done.
+3. **Stop identical calls.** If tool and arguments are the same as before and the failure was final, answer from memory.
+4. **Never pass on raw errors.** A stack trace is long, useless for the model and may contain secrets. An error that repeats text from a stranger can carry an [injected instruction](/blog/prompt-injection-llm-security-guide).
+
+If you own the API behind the tool, fix the messages there. I tested that side in [API design for AI agents](/blog/api-design-for-ai-agents).
+
+## Limits of this test
+
+The tools are small simulations with one failure each, and the conversations are short. Everything ran once through OpenRouter on 28 December 2026 with default settings, 20 conversations per cell. The timeout hits only the first call, while a real outage lasts longer. A model that double-pays in 8 of 20 runs here may do so more or less often in your system. The order of the designs is what I would rely on. The [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/tool-calling) contains the simulations.
+
+## The short version
+
+Read your tool errors as if they were prompts, because they are. Each one should answer three questions: what was wrong, did anything change, and what now. Then find every tool that writes, and give it a way to check and a key that survives a retry.
+
+## References
+
+### Sources
+- [Handle tool calls, Claude documentation](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls) - results for every call, `is_error` and instructive messages
+- [Function calling, OpenAI documentation](https://developers.openai.com/api/docs/guides/function-calling) - deadlines and limits on calls
+- [Idempotent requests, Stripe](https://docs.stripe.com/api/idempotent_requests) - how a payment API treats a repeated key
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/tool-calling) - the simulated tools and all error texts
+
+### Further Reading
+- [Writing tools for agents, Anthropic](https://www.anthropic.com/engineering/writing-tools-for-agents) - helpful and unhelpful error responses side by side
+- [Parallel tool use, Claude documentation](https://platform.claude.com/docs/en/agents-and-tools/tool-use/parallel-tool-use) - several calls in one answer
+
+---
+
+~Seb 👊
