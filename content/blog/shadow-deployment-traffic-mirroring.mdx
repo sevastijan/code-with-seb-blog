@@ -1,0 +1,196 @@
+---
+title: 'Shadow Deployment: Test on Real Traffic Without Slowing It'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['deployment', 'testing', 'nginx', 'envoy', 'llm']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Shadow deployment copies real requests to a new version and hides its answers. I tested five ways to copy, and two of them made users wait for the shadow.'
+---
+
+A shadow deployment runs a new version next to the current one, copies real requests to it, and throws its answers away. Users see only the current version. You learn how the new one behaves on real traffic, with one condition: the copy must never slow down or change the original.
+
+That condition is easy to break. I put a slow shadow behind five ways of copying. With nginx's `mirror` in its simplest form, users waited **9 seconds** in the median instead of 11 ms.
+
+This is part 2 of a two-part series on safe rollouts. Part 1 covers [canary releases for prompts and models](/blog/canary-release-llm-prompts).
+
+## Shadow, canary or evaluation?
+
+| | Evaluation | Shadow | Canary |
+|---|---|---|---|
+| Input | Saved examples | Real requests | Real requests |
+| Who sees the new answer | Nobody | Nobody | A few users |
+| Finds | Known problems | Unknown inputs, load, latency | What users do with it |
+| Extra cost | Small | Up to double | None |
+| Side effects | None | **Must be blocked** | Real |
+
+A shadow cannot tell you whether people like the new answers, because nobody saw them. It fits between the evaluation and the canary: is this version stable, fast enough and different only where we expect it?
+
+You will also see the names shadow testing, shadow traffic, traffic mirroring, dark launch and tee. They describe the same idea.
+
+## Five ways to copy a request
+
+The setup: the current version answers in 10 ms. The shadow has a problem and needs 2 seconds. A client sends 50 requests a second for 6 seconds, over 25 open connections.
+
+| Method | Median | 99th percentile | Copies received |
+|---|---|---|---|
+| No copy | 11 ms | 13 ms | 0 |
+| Own proxy, waits for both | 10,943 ms | 18,434 ms | 300 |
+| Own proxy, does not wait | 12 ms | 14 ms | 300 |
+| Own proxy, at most 20 copies at once | 11 ms | 13 ms | 63 |
+| nginx `mirror`, basic configuration | **8,961 ms** | 16,434 ms | 300 |
+| Envoy `request_mirror_policies` | 11 ms | 15 ms | 300 |
+
+The times above 2 seconds come from the queue. Each connection could finish only one request every 2 seconds, and new ones kept arriving.
+
+The [whole setup](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/canary-shadow/shadow) starts with one Docker Compose command.
+
+## Why nginx made users wait
+
+The [documentation](https://nginx.org/en/docs/http/ngx_http_mirror_module.html) says that nginx creates background subrequests and ignores their responses. That is true, and the first request on a connection is fast. But nginx does not take the next request from the same connection until the copy has finished.
+
+Two requests on one connection show it:
+
+| Configuration | First request | Second request |
+|---|---|---|
+| Basic `mirror` | 12 ms | 2,003 ms |
+| With a 100 ms limit for the copy | 12 ms | 100 ms |
+
+A test with `curl` and one request looks perfect. Browsers and load balancers keep connections open, so the problem appears in production, on the day when the shadow is slow.
+
+If you use nginx, limit the copy:
+
+```nginx
+# A variable in proxy_pass needs a resolver; this is the one inside Docker networks.
+resolver 127.0.0.11;
+
+location / {
+  mirror /shadow;
+  proxy_pass http://primary:8080;
+}
+
+location = /shadow {
+  internal;
+  proxy_connect_timeout 50ms;
+  proxy_read_timeout 100ms;
+  proxy_pass http://shadow:8080$request_uri;
+}
+```
+
+This caps the damage and does not remove it. It also cuts off every shadow answer slower than 100 ms, so a slow language model is a bad match for it. nginx is a good choice for copying to something that accepts the request quickly, such as a queue.
+
+Envoy did not have this problem. Its [mirroring](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route_components.proto#envoy-v3-api-msg-config-route-v3-routeaction-requestmirrorpolicy) is "fire and forget", and Istio uses the same mechanism.
+
+## Copying in your own code
+
+Often you want to copy only some requests, or remove personal data first. Then the application is the right place. Three rules:
+
+1. **Do not wait for the copy.**
+2. **Catch its errors.** In Node.js, an unhandled rejection from the shadow would stop the whole process.
+3. **Limit how many run at once**, and drop the rest.
+
+```javascript
+const LIMIT = 20;
+let running = 0;
+
+function copyToShadow(request) {
+  if (running >= LIMIT) { metrics.increment('shadow.dropped'); return; }
+  running++;
+  fetch(SHADOW_URL, { ...request, signal: AbortSignal.timeout(5000) })
+    .then(saveForComparison)
+    .catch(() => metrics.increment('shadow.failed'))
+    .finally(() => { running--; });
+}
+```
+
+The third rule is the one people skip. Without a limit, a shadow that hangs collects open requests in your production process: 50 requests a second and a timeout of 60 seconds make 3,000 of them. With the limit of 20, my proxy dropped 237 of 300 copies, and the user noticed nothing.
+
+A sample is enough. You are looking for differences, not keeping a complete record.
+
+## The shadow must not act
+
+A copied request to an order endpoint creates a second order. Before you copy anything that writes, decide what happens to each side effect:
+
+| Side effect | In the shadow |
+|---|---|
+| Database writes | Own database, or a transaction that always rolls back |
+| E-mail, payment, webhook | A fake client that records the call |
+| Queue | Own queue |
+| Cache | Own prefix, or it fills the cache of the current version |
+| Tools of an AI agent | Reads allowed, writes recorded and not executed |
+
+Give the shadow **credentials that cannot write** to production. A flag in the code will be forgotten in one place, and a missing permission will not.
+
+The last row deserves a warning. An agent decides its next step from the result of the previous one. If its write is only recorded, everything after it runs in an imaginary world. Compare the steps up to the first write, and stop there.
+
+Copied requests contain real personal data as well. The shadow environment needs the same access rules and the same deletion dates as production.
+
+## Comparing answers that are never equal
+
+I compared 2,000 pairs of answers from two versions. The candidate had two real bugs. A comparison of whole answers reported that **100% were different**, which tells you nothing.
+
+The trick is to compare the current version **with itself** first:
+
+| Field | Current vs current | Current vs candidate | Verdict |
+|---|---|---|---|
+| `id` | 100% | 100% | Always changes, ignore |
+| `at` | 100% | 100% | Always changes, ignore |
+| `tags` | 48.9% | 48.3% | Random order, ignore |
+| `total` | 0% | **43.4%** | Real difference |
+| `shipping` | 0% | **5.4%** | Real difference |
+
+The first column is the noise. Only a field that differs more than its own noise is interesting. Here, one bug cut off cents instead of rounding them, and the other moved a limit from "more than 5" to "5 or more".
+
+The idea comes from [Diffy](https://github.com/opendiffy/diffy), a tool from Twitter that runs two copies of the old version next to the new one for this reason.
+
+### The same trick for language models
+
+Two answers from the same model to the same question rarely match word for word. So ask a more useful question, such as "do these two answers give the customer the same information?", and let a second model or a rule decide.
+
+Then measure it twice:
+
+1. Current against current: how often does the judge say "different"?
+2. Current against candidate: how often does it say so now?
+
+If the first number is 15% and the second 17%, you have mostly noise. If it is 15% and 40%, read thirty of the different pairs yourself. Different does not mean worse, and only reading shows which one it is.
+
+Compare the numbers that need no judge too: length, cost, latency, number of tool calls, and the share of answers that pass [the format check](/blog/llm-structured-output).
+
+## What it costs
+
+A full shadow doubles the bill for the model. A sample of 5% adds 5%. You usually do not need more: a difference that appears in 1% of the answers shows up about 10 times in 1,000 copies.
+
+You can also save requests and run them later, in a batch. It is cheaper and simpler, and nothing can slow down production. You lose the real load and the exact state of the data at that moment. For a prompt change, that is often a fair trade.
+
+Watch the limits of the provider. If the shadow uses the same account, it uses [the same rate limit](/blog/llm-rate-limiting-tokens-per-minute), and a copy can cause a real request to be rejected. Use a separate project or key with its own limit.
+
+## When to skip it
+
+- The change is small and easy to roll back. Go to the canary.
+- Most requests write something. Isolating all of it costs more than a careful canary.
+- You only want to know what users prefer. A shadow cannot answer that.
+
+A shadow is worth the work for replacing a service, moving to a new model, or changing a calculation that must stay equal.
+
+## The short version
+
+Copy a sample, never wait for it, limit how many copies run, and give the shadow no permission to write. Test your proxy with a slow shadow and two requests on one connection. Compare the old version with itself before you compare it with the new one.
+
+When the differences are the ones you wanted, continue with [a canary release](/blog/canary-release-llm-prompts).
+
+## References
+
+### Sources
+- [nginx mirror module](https://nginx.org/en/docs/http/ngx_http_mirror_module.html) - background subrequests and ignored responses
+- [Envoy request mirroring](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route_components.proto#envoy-v3-api-msg-config-route-v3-routeaction-requestmirrorpolicy) - the policy and its options
+- [Diffy](https://github.com/opendiffy/diffy) - comparing with the noise of the old version
+- [Google SRE workbook: canarying releases](https://sre.google/workbook/canarying-releases/) - traffic teeing next to canaries
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/canary-shadow) - proxies, client and comparison
+
+### Further Reading
+- [Istio: mirroring](https://istio.io/latest/docs/tasks/traffic-management/mirroring/) - the same in a service mesh
+
+---
+
+~Seb 👊

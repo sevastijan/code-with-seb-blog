@@ -1,0 +1,177 @@
+---
+title: 'Canary Release for Prompts and Models: How Many Answers You Need'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['deployment', 'llm', 'canary-release', 'feature-flags', 'ai-agents']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'A canary release for a prompt or model needs a quality signal, and enough answers to trust it. Simulations of sample size, repeated checks and a stop rule.'
+---
+
+A canary release sends a small share of users to a new version, compares it with the old one, and continues or rolls back. For a prompt or a model, the usual signals say nothing: a worse answer still returns HTTP 200. You need a quality signal, and a rule for how many answers are enough.
+
+With 5% of the traffic and 8% bad answers today, a rise to 10% takes about **1,300 canary answers** to notice, which is 26,000 in total. A rise to 24% takes 28. This article shows where these numbers come from and how to choose a rule that does not cry wolf.
+
+This is part 1 of a two-part series on safe rollouts. Part 2 covers [shadow deployment](/blog/shadow-deployment-traffic-mirroring), which tests a version without showing it to anyone. For flags in general, see [the feature flags guide](/blog/feature-flags-progressive-rollouts-nextjs-guide).
+
+## What a version is
+
+The behaviour of an LLM feature depends on more than the prompt. Release these together, under one name:
+
+- the prompt and its examples,
+- the exact model identifier, never an alias such as "latest",
+- parameters: temperature, effort, output limit,
+- the tool definitions and the output schema,
+- retrieval settings, such as the number of documents.
+
+```typescript
+export const releases = {
+  'answers-v7': { model: 'provider/model-2026-06-01', prompt: promptV7, maxTokens: 800, documents: 5 },
+  'answers-v8': { model: 'provider/model-2026-11-15', prompt: promptV8, maxTokens: 800, documents: 5 },
+} as const;
+```
+
+Write the release name into every log line, trace and saved answer. Without it you cannot compare anything later.
+
+Change one thing at a time when you can. If the prompt and the model change together and quality drops, you will not know which one to fix.
+
+## Assign users, not requests
+
+A user who gets a different version on each message sees a product with a split personality. Assign by user, or by conversation, and keep it stable:
+
+```typescript
+const bucket = (key: string) =>
+  createHash('sha256').update(key).digest().readUInt32BE(0) % 10_000 / 100;
+
+const inRollout = (userId: string, release: string, percent: number) =>
+  bucket(`${release}:${userId}`) < percent;
+```
+
+The release name inside the hash is easy to forget. I generated 100,000 users and two canaries of 5%:
+
+| Hash input | Users in the first canary who are also in the second |
+|---|---|
+| User only | 100% |
+| Release name and user | 5.8% |
+
+Without the name, the same people test everything you ever release. They get all the bugs, and your measurements always come from the same group.
+
+When the share grows from 5% to 25%, everyone from the first group stays in. Nobody goes back and forth.
+
+**A conversation keeps its version.** If the canary starts in the middle of a conversation, the new prompt has to continue a history that it did not write. Store the release with the conversation and use it until the end.
+
+Do not run two canaries on the same feature at once, even with separate hashes. Google's SRE workbook [advises one at a time](https://sre.google/workbook/canarying-releases/), because their signals mix.
+
+## Choose a signal that sees quality
+
+| Signal | Sees | Misses | Delay |
+|---|---|---|---|
+| Errors, latency | Crashes, timeouts | Everything about the answer | Seconds |
+| Schema and rule checks | Broken format, missing source, forbidden content | Wrong facts | Seconds |
+| Cost for each answer | Longer output, more tool calls | Quality | Seconds |
+| User action: edits, repeats, asks for a person | Real usefulness | Users who leave silently | Minutes to days |
+| A second model as a judge | Tone, completeness, use of sources | Its own blind spots | Minutes |
+
+Start with the checks you can write as code, because they are cheap and never change their mind. [Validating structured output](/blog/llm-structured-output) already gives you several. Then add one signal that comes from users.
+
+Turn the main one into a yes or no question: was this answer bad? A share of bad answers is easy to compare and easy to explain. An average score of 4.1 against 4.2 is neither.
+
+## How many answers do you need?
+
+I calculated the sample for a canary with 5% of the traffic. Today, 8% of the answers are bad. The check should give at most 5% false alarms and find a real problem in 80% of cases. A simulation confirmed the calculation, with 76% to 81% found.
+
+| Bad answers rise from 8% to | Canary answers | All answers at 5% traffic |
+|---|---|---|
+| 9% | 4,982 | 99,640 |
+| 10% | 1,291 | 25,820 |
+| 12% | 344 | 6,880 |
+| 16% | 96 | 1,920 |
+| 24% | 28 | 560 |
+
+Now compare the last column with your traffic. With 1,000 answers a day, a rise to 12% takes a week at 5%. Noticing a rise to 9% would take more than three months, so a canary will not find it.
+
+What to do with little traffic:
+
+- **Use a larger share.** At 50% the same test needs far fewer answers in total. The risk is higher, so do it after an evaluation on saved examples.
+- **Look only for large problems** in the canary, and leave small ones to the evaluation. The [size of the evaluation set](/blog/rag-evaluation-dataset-size) follows the same arithmetic.
+- **Choose a more common event.** "The user repeated the question" happens more often than "the user complained".
+
+One caution: these numbers count independent answers. Twenty answers to one heavy user are not twenty independent pieces of evidence. If a few users dominate, count users and not answers.
+
+## The trap of looking every hour
+
+A dashboard invites you to check the canary every hour and roll back when it turns red. I simulated 4,000 canaries of 3,000 answers and compared three rules. The baseline of 8% was treated as known:
+
+| Rule | No change, rolled back anyway | Rise to 12%, rolled back | Rise to 24%, rolled back |
+|---|---|---|---|
+| One check at the end | 5.5% | 100% | 100% |
+| The same check after every 100 answers | **25.6%** | 100% | 100% |
+| Sequential test | 4.7% | 79.8% | 100% |
+
+The second row is the trap. Each check has a 5% chance of a false alarm, and thirty checks have many chances. **One good release in four was rolled back for nothing.** After a few of those, a team learns to ignore the alarm.
+
+The single check is correct and slow: every bad answer among the 3,000 has already reached a user.
+
+The [sequential test](https://en.wikipedia.org/wiki/Sequential_probability_ratio_test) is made for looking after each answer. It adds up evidence for "12% bad" against "8% bad" and stops at a limit. In half of the runs it decided within 43 answers when the rate was 24%, and within 170 when it was 12%. It missed a fifth of the rises to 12%, because I set it that way.
+
+It fits in a few lines:
+
+```javascript
+const BASELINE = 0.08; // bad answers today
+const LIMIT = 0.12;    // the rise we refuse to accept
+const STOP = Math.log(0.8 / 0.05);  // find 80% of problems, 5% false alarms
+const PASS = Math.log(0.2 / 0.95);
+
+let evidence = 0;
+export function record(isBad) {
+  evidence += isBad
+    ? Math.log(LIMIT / BASELINE)
+    : Math.log((1 - LIMIT) / (1 - BASELINE));
+  if (evidence >= STOP) return 'roll back';
+  if (evidence <= PASS) return 'next step';
+  return 'continue';
+}
+```
+
+The formula assumes that you know today's rate well. Measure it on the old version during the same days, because Monday's questions differ from Sunday's.
+
+## A rollout plan
+
+1. **Evaluation on saved examples.** It costs nothing in trust, and it catches the obvious.
+2. **Shadow traffic**, if the feature has no side effects. This is [part 2](/blog/shadow-deployment-traffic-mirroring).
+3. **Your own team**, for a day.
+4. **5%**, with automatic rollback on errors, cost and broken format, and the sequential test on quality.
+5. **25%, then 50%**, with the same rule started again at each step.
+6. **100%**, with the old release ready for at least a week.
+
+Rolling back must mean changing one value, without a deployment. Keep the old model available too. A provider can retire it while you still need it, so check [its deprecation date](/blog/fable-5-suspension-llm-vendor-risk-architecture) before you start.
+
+## What people forget
+
+- **Caches.** A cached answer from the old version hides the new one. Put the release name into the cache key.
+- **Prompt caching at the provider.** A new prompt starts with a cold cache, so the first hours look slower and more expensive than they will be.
+- **Saved data.** If the canary writes a new format, the old version must be able to read it after a rollback. [Versioning the schema](/blog/json-schema-versioning-llm) solves that.
+- **Rate limits.** A new model often has its own quota. 5% of the traffic fits, and 50% may not.
+- **The end.** Delete the old release and the flag, or the next change has to work with three versions.
+
+## The short version
+
+Release the prompt, model and settings as one named version. Assign users with a hash that includes that name. Turn quality into a yes or no signal, check the table before you promise what the canary will find, and do not judge it every hour with a test made for one look.
+
+When you cannot risk even 5% of users, send them nothing: run the new version [in the shadow](/blog/shadow-deployment-traffic-mirroring).
+
+## References
+
+### Sources
+- [Google SRE workbook: canarying releases](https://sre.google/workbook/canarying-releases/) - population, duration, metrics and one canary at a time
+- [Canary Release](https://martinfowler.com/bliki/CanaryRelease.html) - the pattern on Martin Fowler's site
+- [Sequential probability ratio test](https://en.wikipedia.org/wiki/Sequential_probability_ratio_test) - the rule and its limits
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/canary-shadow) - the assignment test and the simulations
+
+### Further Reading
+- [How not to run an A/B test](https://www.evanmiller.org/how-not-to-run-an-ab-test.html) - Evan Miller on repeated checks
+
+---
+
+~Seb 👊
