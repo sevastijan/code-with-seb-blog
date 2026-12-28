@@ -1,0 +1,240 @@
+---
+title: 'LLM Regression Testing: Block Bad Prompts in CI'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'testing', 'ci-cd', 'prompts', 'evaluation']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'LLM regression testing in CI, tried on five prompt changes. The clearer prompt was the worst one, and the average hid it. A gate script with four simple rules.'
+---
+
+LLM regression testing means that every change of a prompt runs against the same fixed cases, and the result is compared **case by case** with the version in production. If too many cases break, the pull request is blocked, like after a failed unit test.
+
+I tried it on five changes to a prompt that sorts bank support messages. Two of them had to be stopped. One returned perfect JSON with useless content in all 200 cases. The other was the version with the clearest explanations, and its total score hid the problem: 11 of 20 messages about a card that is still on its way went to the wrong team.
+
+This article builds the gate that catches both. It is one file of JavaScript without a library.
+
+This is part 1 of a two-part series. Part 2 deals with [tests that pass one time and fail the next](/blog/flaky-llm-tests-ci).
+
+## The test
+
+The prompt gets a message and returns one of ten topics and a flag:
+
+```json
+{"topic": "lost_card", "urgent": true}
+```
+
+The 200 cases are real questions from [BANKING77](https://huggingface.co/datasets/PolyAI/banking77), a public data set, with 20 for each topic. The model is Qwen2.5 1.5B, which runs on an ordinary processor, so the whole test costs nothing. A larger model makes fewer mistakes. The way to find them stays the same.
+
+| Change to the prompt | Correct of 200 | Broke | Repaired |
+|---|---|---|---|
+| Version in production | 174 | | |
+| Other words, same meaning | 176 | 4 | 6 |
+| A friendly tone added | 177 | 4 | 7 |
+| A new rule for stolen cards | 175 | 4 | 5 |
+| Explanations for six topics | 168 | 15 | 9 |
+| Shorter, without the list of topics | 0 | 174 | 0 |
+
+"Broke" are cases that were right before and are wrong now. "Repaired" is the other direction.
+
+## The average hides what happened
+
+Look at the first changes. The scores 174, 175, 176 and 177 look like small steps forward. Behind them, 9 to 11 cases changed sides each time, some for the better and some for the worse. With such numbers you cannot say that one of these versions is better.
+
+The row with the explanations is the interesting one. Somebody added sentences like "lost_card: the card itself is gone" to help the model. It is a sensible change that most reviewers would approve. The score fell from 174 to 168, and that is still small enough to be chance.
+
+But the changes were not spread evenly:
+
+| Topic | Broke | Repaired |
+|---|---|---|
+| **A new card that has not arrived** | **11** | **0** |
+| All nine other topics | 4 | 9 |
+
+For ten of these eleven messages the new answer was "lost card". A card that did not arrive *is* gone, if you read the explanation literally. The customers who wait for their first card would now be told how to block it.
+
+No average shows this. A rule that looks at each topic does.
+
+## The gate: four rules
+
+The rules go from cheap to careful. The first one that fails stops the change.
+
+### 1. The answer must be usable
+
+Parse the JSON, check the fields, and check that the topic is **on the list**:
+
+```js
+export function parse(text, topics) {
+  try {
+    const data = JSON.parse(text);
+    const valid = typeof data?.topic === 'string' && typeof data?.urgent === 'boolean' && topics.has(data.topic);
+    return valid ? data : null;
+  } catch {
+    return null;
+  }
+}
+```
+
+The shortened prompt shows why the last part matters. All its 200 answers were correct JSON with the correct fields. They contained 86 different topics, such as `Card Lost` and `card processing`. A check of the format alone lets that in.
+
+If your provider supports a schema with fixed values, use it, and this rule becomes a formality. How well that works is in [structured output](/blog/llm-structured-output).
+
+### 2. Some cases must never break
+
+Mark a few cases as `critical`: the ones where a mistake costs money or trust. A stolen card is one. For these, a single broken case blocks the change, without any statistics.
+
+Keep this list short, about five to ten cases, and choose cases that the current version always gets right. Otherwise they will block people for no reason, and soon nobody takes the gate seriously.
+
+### 3. More cases broke than chance explains
+
+Only the cases that changed sides carry information. If a change does nothing, a case breaks as often as another one is repaired, like the two sides of a coin. So ask: how likely is it to see this many broken ones by chance?
+
+```js
+/** The chance of at least `broken` broken cases among `changed` changed ones. */
+export function signTest(broken, changed) {
+  let term = 0.5 ** changed;
+  let sum = 0;
+  for (let k = 0; k <= changed; k++) {
+    if (k >= broken) sum += term;
+    term = (term * (changed - k)) / (k + 1);
+  }
+  return Math.min(1, sum);
+}
+```
+
+This is called a sign test. Below 5%, the gate blocks. For the version with the explanations, 15 broken and 9 repaired give 15%, so this rule lets it pass.
+
+### 4. The same question for each topic
+
+Now the test runs again inside every group of cases. Eleven broken and none repaired give 0.05%, and the gate stops:
+
+```text
+{"status":"fail","reason":"worse for: card_delivery","correctBefore":174,"correctAfter":168}
+Read these first: card_delivery-01, card_delivery-02, card_delivery-03, card_delivery-06
+```
+
+There is one trap. With ten groups you ask ten times, and each question can give a false alarm. So divide the limit by the number of groups: 5% becomes 0.5% per topic.
+
+Groups can be anything that matters to you: the topic, the language, the type of customer, long and short messages. Choose them before you look at the results.
+
+## How well do these rules work?
+
+One lucky catch proves little, so I simulated 5,000 rounds for each rule. The simulation uses the measured noise of this prompt, and it moves 2.5% of the cases in each direction, as the harmless edits did. The table shows how often a rule blocks with 200 cases:
+
+| Rule | Harmless edit | 5% of cases damaged | 10% damaged | Half of one topic damaged |
+|---|---|---|---|---|
+| The score must not fall | **46%** | 97% | 100% | 96% |
+| It may fall by 2 points | 13% | 83% | 99% | 79% |
+| It may fall by 5 points | 0.4% | 36% | 91% | 30% |
+| Sign test | 4% | 52% | 94% | 50% |
+| Sign test, total and per topic | 3% | 53% | 94% | 60% |
+
+Three things to take from it:
+
+- **"The score must not fall" is unusable.** It blocks almost every second harmless edit. People learn to press "run again", and then the gate is only decoration.
+- **There is no free lunch.** The rule with 2 points finds more damage, and it stops every eighth harmless edit. The sign test keeps false alarms under 5% by design, whatever the number of cases. Its limit does not have to be guessed again when you add more.
+- **More cases help more than a better rule.** With 500 cases, the last rule finds the damaged topic in 98% of the rounds. With 50, it finds it in 10%.
+
+So with 200 cases this gate stops serious damage and misses about half of the medium kind. That is worth having, and it is not a proof that a change is safe.
+
+## The pipeline
+
+The gate has three possible results, and the third is easy to forget:
+
+- **0:** the change may go in.
+- **1:** the change made something worse.
+- **2:** the check itself did not work. The provider was down, or an answer is missing.
+
+If a timeout counts as a wrong answer, a bad day at your provider looks like a bad prompt. Keep them apart, and people will know if they have to fix the prompt or press "run again".
+
+```yaml
+name: prompt-gate
+on: pull_request
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: changes
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if git diff --quiet "origin/$BASE...HEAD" -- prompts eval; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.changes.outputs.run == 'true'
+        run: node eval/run.mjs --out candidate.json
+        env:
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+      - if: steps.changes.outputs.run == 'true'
+        run: node eval/gate.mjs eval/baseline.json candidate.json
+```
+
+`eval/run.mjs` is your own script that sends every case to the model and saves the answers. Four details in this file have a reason:
+
+- **It starts on every pull request and decides inside.** With a `paths` filter, a required check that is skipped [stays pending](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks) and blocks the merge forever.
+- **It runs only when the prompt, the cases or the model name change.** The model name belongs in a file in the `prompts` folder. A new model is the largest prompt change of all.
+- **Pull requests from forks have no key.** GitHub [does not pass secrets](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows) to them. For an open repository, start the check by hand after you have read the change.
+- **There is a time limit.** Set a spending limit for this key at your provider too.
+
+### Where the baseline comes from
+
+`baseline.json` holds the answers of the version in production. Save it in the repository and replace it in the same pull request that changes the prompt. Then the reviewer sees the new answers next to the new prompt, and [Git keeps the history](/blog/prompt-versioning-git-vs-registry).
+
+One thing can go wrong: the provider updates the model behind the same name, and your baseline describes a model that no longer exists. So run the unchanged prompt against the baseline once a week. If that fails, the model has changed and not your code.
+
+## The cases decide how good the gate is
+
+A gate sees only what is in its cases. Three habits keep them useful:
+
+- **Every complaint becomes a case.** When a user reports a wrong answer, add the message with the right answer before you fix the prompt. Remove [personal data](/blog/pii-redaction-llm-masking) first.
+- **Every group needs enough cases.** With 20 per topic, a topic has to lose about eight before rule 4 is sure. With 5 per topic, it can never be sure.
+- **Read the broken cases, not the score.** The script prints them for this reason. Five minutes of reading tells you more than any number here.
+
+How many cases you need in total depends on the size of the damage you want to notice. I measured that for search in [how many test questions you need](/blog/rag-evaluation-dataset-size).
+
+This test checks one field. The `urgent` flag has no correct answers in the data set, so a change could ruin it and my gate would stay green. Write down what your gate does not check. For free text, where no single answer is right, check facts that must appear and words that must not, before you let another model judge.
+
+## Do you need a tool for this?
+
+[Promptfoo](https://www.promptfoo.dev/docs/integrations/ci-cd/) and similar tools run cases, store results and show a comparison in the browser. They save time when several people work on many prompts. Their simplest setup is a fixed limit, such as "at least 95% must pass". In my test, a limit of 80% would have let the bad version in, because 168 of 200 is 84%.
+
+So take a tool for running and showing, and check which question its gate asks. "Is the score high enough?" is easy to answer. "What did this change break?" is the question you have.
+
+## Start small
+
+1. Collect 50 real messages with the right answers.
+2. Mark the five that must never break.
+3. Save the answers of the current prompt as the baseline.
+4. Run the gate in every pull request, first without blocking.
+5. After two weeks, look at what it would have stopped, and then switch it on.
+
+A gate in front of the merge does not replace care after it. New messages will look different from your cases, so send a new prompt to [a small part of the traffic](/blog/canary-release-llm-prompts) first.
+
+The script, its tests, the cases and all answers are in the [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/ai-quality-gate).
+
+## References
+
+### Sources
+
+- [Gate script, cases and all answers for this article](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/ai-quality-gate)
+- [BANKING77 data set, CC BY 4.0](https://huggingface.co/datasets/PolyAI/banking77)
+- [Qwen2.5 1.5B Instruct](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct)
+- [GitHub: troubleshooting required status checks](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks)
+- [GitHub: events that trigger workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows)
+- [Promptfoo: CI/CD integration](https://www.promptfoo.dev/docs/integrations/ci-cd/)
+
+### Further Reading
+
+- [Efficient Intent Detection with Dual Sentence Encoders](https://arxiv.org/abs/2003.04807), the paper behind BANKING77
+- [Sign test](https://en.wikipedia.org/wiki/Sign_test)
+
+---
+
+~Seb 👊

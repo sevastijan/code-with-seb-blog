@@ -1,0 +1,179 @@
+---
+title: 'Flaky LLM Tests: Why Retrying Until Green Hides Bugs'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'testing', 'ci-cd', 'flaky-tests', 'evaluation']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Flaky LLM tests fail without any change in the code. Three tries turn a feature that works 60% of the time into a test that passes 94%. What to do instead.'
+---
+
+A flaky LLM test passes and fails without any change in your code. The usual cure is to try again until it passes, and with a language model that is the worst choice. If a feature works 6 times out of 10, a test with up to three tries passes **94% of the time**. The pipeline is green, and four of ten users get a wrong answer.
+
+The better way depends on what the test found. Repeat a request that failed for technical reasons. Never repeat a wrong answer until it is right. Count how often it is right instead.
+
+I ran the same 200 cases ten times with the same prompt to see where the changes come from.
+
+This is part 2 of a two-part series. Part 1 builds the [gate that compares two versions of a prompt](/blog/llm-regression-testing-ci).
+
+## How unstable is a prompt that nobody changed?
+
+The test is the one from part 1: a small local model, Qwen2.5 1.5B, sorts 200 bank support messages into ten topics. This time at temperature 0.7, ten runs, with nothing changed between them.
+
+| What I looked at | Result |
+|---|---|
+| Correct answers per run | 172 to 176 of 200 |
+| Cases that were right in all ten runs | 164 |
+| Cases that were wrong in all ten runs | 19 |
+| Cases that were sometimes right | **17** |
+
+The total score is calm. It moves by two points. The single cases are not: 17 of 200 change their result from run to run.
+
+So a test suite with 200 separate tests, each of which must pass, would almost never show the same list of failures twice. The same 200 answers as one score are a stable measurement. **That is the first fix: do not turn every case into its own pass-or-fail test.**
+
+Temperature 0 makes this better and does not end it. With hosted models, the same request can still [give different texts](/blog/llm-temperature-0-not-deterministic). Test with the settings you use in production. If production runs at 0.7, a test at 0 describes another product.
+
+## What retrying really does
+
+Here is the arithmetic for one case that is right with a certain chance:
+
+| Right in one try | Up to 3 tries, one success is enough | 2 of 3 must be right | All 3 must be right |
+|---|---|---|---|
+| 95% | 100% | 99% | 86% |
+| 90% | 100% | 97% | 73% |
+| 80% | 99% | 90% | 51% |
+| 60% | **94%** | 65% | 22% |
+| 40% | **78%** | 35% | 6% |
+| 20% | 49% | 10% | 1% |
+
+Retrying does not measure whether something works. It measures whether it *can* work. A test at 40% is broken for most users, and it passes in four of five builds.
+
+This is not only theory. In my runs, the message "How long do card transactions take to clear?" got the right topic in 4 of 10 runs. In the other runs it went to card delivery or to misused cards. With three tries, the test for it would be green most of the time, and nobody would look at the prompt.
+
+For ordinary tests, the same habit is known to hide real bugs. A [study of Chromium's pipeline](https://arxiv.org/abs/2302.10594) tried methods that predict which tests are flaky. A team that ignored the failures of those tests would have missed about 76% of the real regressions. With a language model it is worse, because the instability is not in the test. It is in the feature.
+
+## Two kinds of failure
+
+Split the failures first. They need opposite reactions:
+
+| What happened | Example | Reaction |
+|---|---|---|
+| The request failed | timeout, 429, 500, connection lost | Repeat, with a pause |
+| The answer was cut off | token limit reached | Fix the limit, count as wrong |
+| The answer was wrong | wrong topic, invalid JSON | **Never repeat.** Count it |
+
+In code it is a small difference: the loop is around the request and not around the check.
+
+```js
+/** Repeats a request only when no answer came back. */
+async function ask(message, tries = 4) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await callModel(message);
+    } catch (error) {
+      const temporary = error.status === 429 || error.status >= 500 || error.name === 'TimeoutError';
+      if (!temporary || attempt === tries) throw error;
+      await sleep(2 ** attempt * 500 * (0.5 + Math.random()));
+    }
+  }
+}
+
+const answer = await ask(item.message);
+const correct = parse(answer)?.topic === item.expected; // One look, no second chance.
+```
+
+If requests still fail after four tries, stop the whole check with its own exit code. "I could not measure" is a different message than "this got worse", and part 1 uses the code 2 for it. More about pauses and their traps is in [retry with backoff](/blog/exponential-backoff-jitter-tested).
+
+One exception exists. If your **product** repeats invalid answers, then the test should do it too, with the same number of tries. Test the function that your users get, including its safety net. Then also log how often the net was needed, or it will hide a slow decline.
+
+## Ask the same question more often, or ask more questions?
+
+When a score is not stable enough, there are two ways to spend money: run each case several times, or add new cases. I compared the margin of error for the same number of requests:
+
+| Cases | Runs of each | Requests | Margin of the score |
+|---|---|---|---|
+| 50 | 1 | 50 | ±10.0 points |
+| 50 | 3 | 150 | ±9.0 points |
+| 50 | 6 | 300 | ±9.2 points |
+| 150 | 1 | 150 | ±5.3 points |
+| 300 | 1 | 300 | **±3.7 points** |
+
+Repeating barely helped. The reason is in the first table: most cases are always right or always wrong, so asking them again tells you nothing new. The uncertainty comes from *which* 50 cases you happened to choose.
+
+**So add cases first.** Repeat a case only in two situations:
+
+- You need an answer about this one case, for example a critical one.
+- You have the messages of one important customer and there are no more of them.
+
+This result depends on the feature. For long texts, or an agent with many steps, a single case varies much more, and then repeating is worth more. Measure it: run your set five times and count the cases that change.
+
+## Critical cases need a rate
+
+Part 1 has a rule that one broken critical case blocks the change. With an unstable feature, such a case will sometimes fail by chance, and somebody will ask for a retry. Give these cases a fixed number of runs instead, and decide before what is enough:
+
+```js
+/** Runs one case a fixed number of times and returns how often it was right. */
+async function rate(item, runs) {
+  const answers = await Promise.all(Array.from({ length: runs }, () => ask(item.message)));
+  return answers.filter((answer) => parse(answer)?.topic === item.expected).length / runs;
+}
+
+const enough = (await rate(item, 10)) >= 0.9;
+```
+
+The important word is *fixed*. All ten runs happen, and all ten count. "Up to ten, stop at the first success" looks similar and is the mistake from the table above.
+
+Ten runs are a rough measure. A case that is right 70% of the time still reaches 9 of 10 in about 15% of the builds. For something that must not go wrong, do not rely on a rate at all. Put a rule in the code around the model, such as a list of allowed actions.
+
+## Unstable cases are a to-do list
+
+The 17 cases that change their result are the most useful output of the whole test. The model is undecided there, and small things push it to one side. Look at some of them:
+
+- "How long do card transactions take to clear?" It is a general question, and my list has no topic for general questions.
+- "My card has been compromised." Lost or misused? People would disagree too.
+- "I just finished sending money, but it's not logging on the recipient side." Pending or missing?
+
+None of these is a bad day of the model. They are holes in my definition of the topics. The repair is a better definition, a new topic or a question back to the customer. A retry would have covered all three.
+
+There was one more finding. The answer also has a field `urgent`, described as "the customer can lose money right now". It changed at least once in ten runs for **85 of 200 messages**, five times more often than the topic. The topic comes from a list. "Can lose money right now" leaves room for opinion. If a field is this unstable, the instruction is not clear, and no test setup will fix that.
+
+## Quarantine without a graveyard
+
+Sometimes a case is unstable and you cannot repair it today. Take it out of the blocking set, with three conditions:
+
+- It still runs, and its rate is shown in every report.
+- It has an owner and a date. After the date it blocks again.
+- There is a limit, for example 5% of all cases. If the limit is reached, repairing comes before new prompts.
+
+Without them, the quarantine becomes the place where uncomfortable cases go to be forgotten.
+
+## The short version
+
+- Test one score over many cases, not many separate tests.
+- Repeat failed requests, never wrong answers.
+- Fix the number of runs before you start, and count all of them.
+- Add new cases before you repeat old ones.
+- Read the unstable cases. They show where your instructions are unclear.
+
+Then compare the new version with the old one by [counting the cases that broke](/blog/llm-regression-testing-ci). A score alone cannot tell you that.
+
+The ten runs, the simulation and the script are in the [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/ai-quality-gate).
+
+## References
+
+### Sources
+
+- [Ten runs, simulation and scripts for this article](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/ai-quality-gate)
+- [The Importance of Discerning Flaky from Fault-triggering Test Failures](https://arxiv.org/abs/2302.10594), a case study on Chromium
+- [BANKING77 data set, CC BY 4.0](https://huggingface.co/datasets/PolyAI/banking77)
+- [Qwen2.5 1.5B Instruct](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct)
+
+### Further Reading
+
+- [Google: flaky tests at Google](https://testing.googleblog.com/2016/05/flaky-tests-at-google-and-how-we.html)
+- [Defeating nondeterminism in LLM inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/)
+
+---
+
+~Seb 👊
