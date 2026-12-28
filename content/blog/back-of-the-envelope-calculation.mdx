@@ -1,0 +1,169 @@
+---
+title: 'Back-of-the-Envelope Calculation: From Users to Servers'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['system-design', 'performance', 'capacity-planning', 'architecture', 'nodejs']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'A back-of-the-envelope calculation turns users into requests per second and servers. Four steps, and a load test that shows why a server at 95% load is so slow.'
+---
+
+A back-of-the-envelope calculation takes four steps: users to requests per day, requests to the busiest second, that number to open requests, and open requests to servers. It takes five minutes. The goal is the right order of magnitude, so that you know if you need one server or fifty.
+
+Most estimates go wrong in the same two places: the average hides the peak, and a server at 95% load is much slower than one at 50%. I measured the second one on a real server.
+
+This is part 1 of a two-part series. Part 2 estimates [the cost of a language model](/blog/llm-cost-estimation).
+
+## Step 1: requests per day
+
+Take a booking tool for offices with 50,000 users. These are assumptions, and you should write them down as such:
+
+| Assumption | Value |
+|---|---|
+| Users who come on a working day | 20% = 10,000 |
+| Pages for each of them | 10 |
+| Requests to the backend for each page | 5 |
+| **Requests per day** | **500,000** |
+
+Two of these numbers are often forgotten. Not every registered user comes every day, and one page sends several requests.
+
+Round everything. A day has 86,400 seconds, and 100,000 is close enough. So 500,000 requests a day are about 5 per second on average.
+
+## Step 2: the busiest second
+
+Nobody books a meeting at 3 am. I simulated days with different traffic, once spread evenly and once with a typical office curve, where the busiest hour has 13% of the day:
+
+| Requests per day | Average per second | Busiest hour | Busiest second |
+|---|---|---|---|
+| 100,000 | 1.2 | 3.6 | **13** |
+| 1,000,000 | 12 | 36 | **60** |
+| 10,000,000 | 116 | 361 | **430** |
+
+The curve is made up, so replace it with yours. The pattern stays the same. For small products, the busiest second is ten times the average, because a few people click at the same moment by chance. For large ones, the factor falls to about four.
+
+As a rule: multiply the average by 10 below one million requests a day, and by 5 above. Then add your special events. A newsletter, a sale or a push message can bring more than any curve.
+
+For the booking tool: 5 per second on average, so plan for 50.
+
+## Step 3: how many requests are open
+
+This is the step that most guides leave out, and it has a formula. Little's law says:
+
+```text
+open requests = requests per second x duration in seconds
+```
+
+With 50 requests per second and 200 ms each, 10 requests are open at any moment. That number decides many settings:
+
+| If the duration is | Open requests at 50 per second | What it means |
+|---|---|---|
+| 20 ms | 1 | One process is bored |
+| 200 ms | 10 | A database pool of 10 is too small |
+| 10 s (a language model) | **500** | Connections, memory and limits matter now |
+
+The 10 is an average. If a pool has exactly 10 connections, it is always full, and requests start to wait. Step 4 shows how much room you need: about 17 connections for an average of 10.
+
+The last row is why AI features surprise people. The traffic is the same, but each request stays for 10 seconds. The CPU does nothing, and 500 connections are open.
+
+It also explains outages. If the database becomes ten times slower, ten times more requests are open. The traffic did not change, and the pool is empty.
+
+## Step 4: servers, and why 100% is not the goal
+
+Suppose a request needs 10 ms of CPU. One core can do 100 per second. So 50 per second need half a core, and the calculation is finished?
+
+I built exactly this server and sent traffic at random moments, as real users do:
+
+| Load | Median | 95% faster than | 99% faster than | Open requests |
+|---|---|---|---|---|
+| 50% | 13 ms | 36 ms | 54 ms | 0.9 |
+| 70% | 18 ms | 64 ms | 91 ms | 1.8 |
+| 80% | 25 ms | 91 ms | 139 ms | 2.9 |
+| 90% | 52 ms | 194 ms | 285 ms | 6.6 |
+| 95% | **140 ms** | **354 ms** | **554 ms** | 15.9 |
+
+Every request needs the same 10 ms. The rest is waiting behind others. From 50% to 90%, the traffic grows by less than two, and the median time by four. At 95%, half of the answers take 14 times longer than the work itself.
+
+There is no broken part here. That is how queues behave, and it is the reason to plan for about 60% load at the peak.
+
+### Your load test may hide this
+
+I ran the same test with requests at even distances, one every 11 ms:
+
+| Load | Arrival | Median | 99% faster than |
+|---|---|---|---|
+| 90% | Random | 52 ms | 285 ms |
+| 90% | Even | **10 ms** | **12 ms** |
+
+With even traffic, the server looks perfect at 90%. Nobody ever waits, because each request comes when the previous one is done. Many simple load tests work like this. Use a tool that can send random arrivals, or you will measure a world without users.
+
+## The result for the example
+
+```text
+50,000 users
+500,000 requests a day      -> 5 per second on average
+x 10 for the busiest second -> 50 per second
+x 10 ms of CPU              -> 0.5 core
+/ 0.6 maximum load          -> 0.8 core
++ one spare                 -> 2 small servers
+```
+
+Two small servers, and the second one is there for failures and updates. No cluster, no message queue and no cache. That is the most useful result of an estimate: it tells you what you do **not** need.
+
+## Storage and traffic in two lines
+
+```text
+storage = new records per day x size x days you keep them x 2 for indexes
+network = requests per second x size of the answer x 8 bits
+```
+
+For 20,000 bookings a day with 500 bytes, kept for three years: 20,000 x 500 x 1,000 x 2 = 20 GB. That fits on one disk, and you can stop thinking about it.
+
+Pictures and videos change this. Calculate them separately, because they are usually larger than everything else together.
+
+## Numbers worth remembering
+
+| Fact | Value |
+|---|---|
+| Seconds in a day | about 100,000 |
+| 1 million requests a day | 12 per second on average |
+| Round trip in one data centre | about 0.5 ms |
+| Round trip from Europe to the US | about 100 ms |
+| Lookup by key in PostgreSQL | well below 1 ms |
+
+The last one is measured: one PostgreSQL with two cores answered [36,000 lookups per second](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/system-design) from 20 million rows.
+
+## Check the estimate later
+
+An estimate is a guess with a date. After the start, compare it with reality, and look first at the assumptions with the largest effect. These are usually the share of active users and the requests for each page, since nobody could measure them before.
+
+Three habits help:
+
+1. **Write the assumptions next to the result**, for example in an [architecture decision record](/blog/architecture-decision-record-example).
+2. **Give a range.** "Between 20 and 100 per second" is honest, and both ends lead to the same two servers.
+3. **Write down when the answer changes.** "Above 300 per second we need a third server" is better than a precise number.
+
+If the low and the high end lead to different designs, then the estimate is not good enough. Measure that one number and leave the others.
+
+## The short version
+
+Users, requests, the busiest second, open requests, servers. Multiply the average by 5 to 10, use Little's law for everything that waits, and stay below 60% load at the peak.
+
+Then compare the result with the plan. In many projects, the plan has more parts than the traffic needs.
+
+Next: [the same method for a language model](/blog/llm-cost-estimation), where the bill grows faster than the number of messages.
+
+## References
+
+### Sources
+- [Google SRE book: addressing cascading failures](https://sre.google/sre-book/addressing-cascading-failures/) - what happens when queues fill up
+- [Little's law](https://en.wikipedia.org/wiki/Little%27s_law) - the formula and its conditions
+- [k6: open and closed models](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/) - how load tests create requests
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/estimation) - the simulation and the load test
+
+### Further Reading
+- [Jeff Dean's latency numbers](https://gist.github.com/jboner/2841832) - the famous list, old but still useful for ratios
+
+---
+
+~Seb 👊
