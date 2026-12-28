@@ -1,0 +1,169 @@
+---
+title: 'RAG Returns Outdated Documents? Similarity Ignores Dates'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'embeddings', 'postgresql', 'vector-search', 'ai-engineering']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'With two versions of a rule, vector search put the new one first in 11 of 24 cases. Why RAG returns outdated documents, and a date filter that got all 24.'
+---
+
+"How many vacation days can I carry over?" The assistant answers "five" and shows a source. The source is real, and it says five. It is also from 2024. Since January 2026, the answer is ten.
+
+This is one of the most annoying errors in RAG, because everything looks right. The passage fits the question, and the model quotes it correctly.
+
+I tested how often vector search prefers the new version. With 24 rules in two versions, the new one was first in **11 of 24** cases. You could throw a coin.
+
+This is part 3 of a three-part series. Part 1 covers [permissions in the search](/blog/rag-document-permissions-postgres), and part 2 [leaks after the filter](/blog/rag-access-control-leaks-cache).
+
+## Why the search cannot know
+
+An embedding turns the meaning of a text into numbers. These two sentences mean almost the same:
+
+```text
+Employees can carry over 5 unused vacation days into the next year.
+Employees can carry over 10 unused vacation days into the next year.
+```
+
+Both answer the question equally well. Nothing in the text says that one is no longer valid. The similarity of the two versions to the question differed by only 0.006 in the middle.
+
+## Does it help to write the date into the text?
+
+It is a common tip: add "Valid from January 2026" to the start of each passage. I tried it with two small embedding models, bge-small and nomic:
+
+| Text and question | bge: new one first | nomic: new one first |
+|---|---|---|
+| No date | 11 of 24 | 13 of 24 |
+| Date in the text | 13 of 24 | 15 of 24 |
+| Date in the text, question with "currently" | 16 of 24 | 15 of 24 |
+| Date in the text, question with "in 2026" | 20 of 24 | **24 of 24** |
+
+The date alone changes little. The word "currently" does not help much either, because the model does not know what day it is.
+
+Only when the **question** contains the year, the matching text wins. But people do not write the year when they ask about vacation days.
+
+The sample is small, and the rules are short sentences that I wrote for this test. The exact numbers will be different for you. The reason behind them will not.
+
+A date in the text is still useful, but for a later step: the model can see it and mention it in the answer.
+
+## The solution: a filter, not a hint
+
+"Is this rule valid today?" is not a question of similarity. It has a clear answer, yes or no. Such questions belong in columns:
+
+```sql
+create table passages (
+  id int generated always as identity primary key,
+  document_id int not null,
+  content text not null,
+  valid_from date not null,
+  valid_to date,
+  embedding halfvec(384) not null
+);
+
+select content
+from passages
+where valid_from <= $2
+  and (valid_to is null or valid_to > $2)
+order by embedding <=> $1
+limit 10;
+```
+
+`$2` is normally today. With this filter, the right version was first in **24 of 24** cases.
+
+It can also look back. With a date in June 2025, the same query found the old version for all 24. That is useful for questions such as "which rule was valid when I sent the invoice?"
+
+`valid_to` is the first day on which the text is **no longer** valid. The new version starts on the same day. With "less than" on one side and "less or equal" on the other, there is never a day with two versions or with none.
+
+## Who sets the end date?
+
+The query is easy. The hard part is that nobody tells you when a document becomes old. Three cases:
+
+**1. The same document gets a new version.** This is the easy one. Your import knows the ID of the document in the source system. In one transaction, end the old passages and add the new ones:
+
+```sql
+begin;
+update passages set valid_to = $2 where document_id = $1 and valid_to is null;
+insert into passages (document_id, content, valid_from, embedding) values ($1, $3, $2, $4);
+commit;
+```
+
+If you do not need the history, delete the old passages. Less data is easier to get right.
+
+**2. A document is deleted in the source.** Many imports only add and change. They never notice that something is gone. Compare the list of all IDs regularly, and remove what is missing. But add a limit: if half of all documents have disappeared, the source probably had an error, so stop and send an alert.
+
+**3. A new file replaces an old one, and nothing connects them.** "Travel policy 2026.pdf" is next to "Travel policy FINAL v2.pdf". No program can solve this safely. You can find candidates, because the texts are very similar and in the same folder. Then a person decides. Show the owner of the folder a list of such pairs.
+
+For the third case, an honest answer helps. Always show the date of the source next to the answer, so that people can notice an old one.
+
+## Hard conditions and soft wishes
+
+Not every property should be a filter. I use this rule: what **must** be true goes into the filter. What would be **nice** goes into the order.
+
+| Property | Filter or order |
+|---|---|
+| The person may read it | Filter |
+| Valid today | Filter |
+| Published, not a draft | Filter |
+| Country, if the rules differ | Filter |
+| Newer news are better | Order |
+| In the language of the person | Order, usually |
+| From the official handbook | Order |
+
+A filter that is too strict hides the only good answer, and the person sees "I found nothing". An order that is too weak shows something wrong. For permission and validity, the first is the smaller damage. For wishes, it is the opposite.
+
+For news or support tickets, where old texts are less useful but not wrong, you can lower the score with age:
+
+```sql
+with found as materialized (
+  select id, content, published_at, embedding <=> $1 as distance
+  from articles
+  order by embedding <=> $1
+  limit 50
+)
+select id, content
+from found
+order by distance + 0.05 * (1 - exp(-extract(epoch from now() - published_at) / 86400 / 180))
+limit 10;
+```
+
+First, the index finds 50 candidates, and then the age changes their order. The number 0.05 is the highest penalty, and 180 days decide how fast it grows. These are examples and not recommendations. Find your own values with a set of questions, as described in [how many questions a RAG test needs](/blog/rag-evaluation-dataset-size).
+
+## Filters from the question
+
+Sometimes the person names the condition: "What did our travel policy say in 2024?" or "only contracts with company X".
+
+A model can turn this into a filter. Let it fill a small form with fixed fields, such as a date and a type of document, and check the values with a schema. Three rules keep it safe:
+
+1. The model may make the filter **narrower**, never wider. Permission and company come from the session.
+2. If a value does not exist, for example an unknown type, ignore it and say so.
+3. Show the filter in the answer: "Valid on 1 June 2024". Then the person notices a misunderstanding.
+
+If you do not have many such questions, a simple date field next to the search box does the same without a model.
+
+## Clean data beats clever search
+
+The metadata must be there before you can filter. When you import a document, save at least: the ID in the source system, the type, the owner, the date from which it is valid, the status, the language, and the time of the last check.
+
+If a value is missing, decide what it means, and choose the safe side. For the status, "unknown" should mean "not published".
+
+And count the gaps. If 40% of your documents have no date, that is a more important number than any search metric.
+
+## The short version
+
+Similar does not mean valid. Two versions of the same rule look the same to vector search, and a date in the text helps only if the question contains it too. Save from when to when a passage is valid, filter by it, and end the old version in the same transaction that adds the new one. Use filters for what must be true, and the order for what would be nice.
+
+## References
+
+### Sources
+- [pgvector: filtering](https://github.com/pgvector/pgvector#filtering) - conditions together with a vector index
+- [bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) and [nomic-embed-text-v1.5](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5) - the models in the test
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rag-permissions) - all 24 rules and questions
+
+### Further Reading
+- [pgvector filtering](/blog/pgvector-filtering-iterative-scan) - why a filter can return too few rows
+- [Changing the embedding model](/blog/change-embedding-model-without-downtime) - another reason to know the version of each passage
+
+---
+
+~Seb 👊

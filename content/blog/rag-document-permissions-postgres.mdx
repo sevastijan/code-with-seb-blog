@@ -1,0 +1,179 @@
+---
+title: 'RAG Document Permissions: Filter Inside the Search'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'security', 'postgresql', 'pgvector', 'ai-engineering']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Removing forbidden passages after the search left 48% of questions with nothing. RAG document permissions belong inside the query, and here is how to do it.'
+---
+
+An assistant that answers from company documents has one dangerous question to handle: "How much does my manager earn?"
+
+If the search finds the salary list, the model will use it. A line in the prompt such as "do not reveal confidential data" is a request, not a lock. The only safe model is one that **never received the text**.
+
+So you check permissions before the model. But where exactly? I compared three places with 8,816 documents and 300 people. The simple way, removing forbidden passages after the search, was safe and nearly useless: **48% of the questions got no passage at all**.
+
+This is part 1 of a three-part series. Part 2 is about [what still leaks after this filter](/blog/rag-access-control-leaks-cache), and part 3 about [documents that are out of date](/blog/rag-outdated-documents-versions).
+
+## The data model
+
+People are in groups. Folders are open for groups. Documents are in folders, and each document is cut into passages for the search:
+
+```sql
+create table members (user_id int, group_id int, primary key (user_id, group_id));
+create table folder_groups (folder_id int, group_id int, primary key (group_id, folder_id));
+create table documents (id int primary key, folder_id int not null);
+create table chunks (
+  id int primary key,
+  document_id int not null references documents,
+  content text not null,
+  embedding halfvec(384) not null
+);
+```
+
+This is close to how Google Drive, SharePoint and most company systems work. Yours may have rights for single files or folders in folders. The idea stays the same.
+
+In my test, there are 200 folders, sorted by topic, and each is open for one to three of 40 groups. Half of the people can see less than 14% of all documents. That is normal in a company: most documents are not for you.
+
+## Way 1: search first, then remove
+
+```sql
+select id from (
+  select id, document_id from chunks
+  order by embedding <=> $1 limit 10
+) found
+where document_id in (/* documents that this person may read */);
+```
+
+It looks correct, and nothing forbidden gets out. But look at what is left, for 200 questions from random people:
+
+| Version | Passages left | Questions with nothing | Correct passages found |
+|---|---|---|---|
+| Take 10, then remove | 1.3 | **48%** | 13% |
+| Take 40, then remove | 4.5 | 16% | 39% |
+
+"Correct" means the 10 best passages that this person may see.
+
+The search finds the 10 best passages in the whole company. If a person can see 14% of the documents, most of these 10 are forbidden. The model gets one passage or none, and answers "I found no information". The information is there, a little further down the list.
+
+This version has a second problem. An empty answer tells the person something: there **are** documents about this topic, only not for them. More about that in part 2.
+
+## Way 2: filter inside the search
+
+Put the condition into the same query:
+
+```sql
+select c.id, c.content
+from chunks c
+where c.document_id in (
+  select d.id
+  from documents d
+  join folder_groups fg using (folder_id)
+  join members m using (group_id)
+  where m.user_id = $2
+)
+order by c.embedding <=> $1
+limit 10;
+```
+
+Now the database looks for the 10 best passages **among the allowed ones**. In my test, every question got 10 passages, and they were the correct ones.
+
+The rights are in one place. If somebody loses access to a folder, you delete one row, and the next search knows it.
+
+## Way 3: copy the groups to each passage
+
+The join costs time. You can store the allowed groups on each passage:
+
+```sql
+alter table chunks add column groups int[] not null default '{}';
+create index chunks_groups on chunks using gin (groups);
+
+select id, content
+from chunks
+where groups && $2::int[]
+order by embedding <=> $1
+limit 10;
+```
+
+`&&` means "have at least one group in common". `$2` contains the groups of the person.
+
+Notice the default value. An empty list means that **nobody** sees the passage. If the import forgets to set the groups, the document is missing, and somebody will complain. The other way round, it would be open for everybody, and nobody would complain.
+
+## The comparison
+
+| Version | Correct passages found | Median time |
+|---|---|---|
+| Take 10, then remove | 13% | 2.3 ms |
+| Take 40, then remove | 39% | 2.5 ms |
+| Groups on the passage | 97% | 2.7 ms |
+| Groups on the passage, iterative scan | **100%** | 3.4 ms |
+| Join through folders | **100%** | 5.3 ms |
+
+The times are from my laptop and a small table. Use them to compare, and not as a promise.
+
+The 97% in the third row is a known problem of vector indexes. The index first finds the nearest passages and then checks the condition, so a strict condition can leave too few. `hnsw.iterative_scan` lets it continue until there are enough. I measured this in detail in [pgvector filtering](/blog/pgvector-filtering-iterative-scan). Turn it on for this kind of query.
+
+### Which one to choose
+
+**Start with the join.** Three milliseconds are nothing next to the seconds that a model needs, and the rights are always current.
+
+Copy the groups to the passages if your measurements show that the join is too slow, or if your search is not in the same database. Then you have a copy that can be out of date, which is the topic of [part 2](/blog/rag-access-control-leaks-cache).
+
+## Who is asking?
+
+The filter is only as good as the user ID in it. Three rules:
+
+1. **Take the ID from the session, on the server.** Never from the text of the question, and never from the model.
+2. **If the model calls the search as a tool, do not make the user a parameter.** The model can then write any number there, for example because a document told it to. Your code adds the ID:
+
+```typescript
+const searchTool = (session: Session) => ({
+  name: 'search_documents',
+  parameters: z.object({ query: z.string().max(500) }),
+  execute: ({ query }: { query: string }) => searchDocuments(query, session.userId),
+});
+```
+
+3. **The assistant works with the rights of the person, not its own.** An assistant with a technical account that can read everything is a shortcut around all your permissions.
+
+There is more about the second rule in [least privilege for agent tools](/blog/least-privilege-ai-agent-tools).
+
+## A second lock
+
+A developer will write another query one day and forget the condition. Row level security in Postgres adds it in the database, for each query. I described the setup and its traps in [Postgres row level security](/blog/postgres-row-level-security).
+
+For passages, the rule can use the same join. Test the speed, because the rule is part of every query.
+
+## Test it like a feature
+
+Permissions break silently. The answer just contains a sentence that it should not contain. Add tests that run with each change:
+
+- A person without groups gets **zero** passages.
+- For some pairs of person and secret document, search with the **exact title** of the document. This is the hardest case, because it is the best match.
+- A passage without groups is not found by anybody.
+- The search also works for someone with very few rights. This finds the problem of way 1.
+
+Add a check in the code between the search and the model as well. Ask the source of truth again for the 10 documents that you are about to send. It costs one small query, and it catches old copies.
+
+## The short version
+
+A prompt cannot protect a document. Only a filter before the model can. Put it inside the search, because removing passages afterwards left half of the questions without an answer in my test. Start with a join to the real permissions, deny by default, and take the user from the session.
+
+That closes the front door. Next: [the side doors, such as the cache and the chat history](/blog/rag-access-control-leaks-cache).
+
+## References
+
+### Sources
+- [pgvector: filtering](https://github.com/pgvector/pgvector#filtering) - conditions together with an index
+- [Array operators in Postgres](https://www.postgresql.org/docs/18/functions-array.html) - the overlap operator
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rag-permissions) - the tables, the groups and the comparison
+
+### Further Reading
+- [Hybrid search in Postgres](/blog/hybrid-search-postgres-pgvector) - put the same condition in both parts of the search
+- [Multi-tenant database design](/blog/multi-tenant-database-design) - keeping whole companies apart
+
+---
+
+~Seb 👊
