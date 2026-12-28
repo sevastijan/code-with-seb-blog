@@ -1,0 +1,191 @@
+---
+title: 'Postgres Row-Level Security: Where It Leaks and What It Costs'
+date: '2026-12-28'
+category: 'Development'
+tags: ['postgresql', 'security', 'multi-tenancy', 'saas', 'performance']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Postgres row-level security for multi-tenant apps, tested on a million rows: five ways data still leaks, the pooler trap, and a search that got 4,000x slower.'
+---
+
+Row-level security (RLS) adds a filter to every query on a table, so a forgotten `WHERE tenant_id` returns nothing instead of the data of all customers. It costs almost nothing when the policy is simple. But table owners, normal views and a wrong `SET` go around it.
+
+I tested it on PostgreSQL 18 with one million rows and 1,000 tenants. Below are the setup that works, the holes I found and the one case where a search became thousands of times slower.
+
+This is part 2 of a three-part series on multi-tenant architecture. Part 1 compares [shared tables, schemas and databases](/blog/multi-tenant-database-design).
+
+## A setup that works
+
+```sql
+alter table invoices enable row level security;
+
+create policy tenant_only on invoices
+  using (tenant_id = (select nullif(current_setting('app.tenant_id', true), '')::int));
+```
+
+The application tells the database which tenant is active, inside a transaction:
+
+```sql
+begin;
+select set_config('app.tenant_id', $1, true); -- true: only for this transaction
+select * from invoices;
+commit;
+```
+
+Three details matter:
+
+- The application connects with a role that **does not own the table** and is not a superuser.
+- `set_config` with `true` works like `SET LOCAL`, and it accepts a parameter. The value ends with the transaction.
+- `nullif` handles an empty value. After a transaction with `SET LOCAL`, the setting is an empty text and not `NULL`. Without `nullif`, my next query failed with `invalid input syntax for type integer: ""`.
+
+If no tenant is set, the query returns no rows. That is the behaviour you want: a bug shows an empty page and not another company's invoices.
+
+The same rule applies to writes. When tenant 2 tried to insert a row for tenant 3, the answer was `new row violates row-level security policy`.
+
+## Five ways the data still gets out
+
+Tenant 2 has 501 rows in my table of one million. This is what each path returned:
+
+| Path | Rows visible |
+|---|---|
+| Application role | 501 |
+| **Owner of the table** | 1,000,000 |
+| Owner with `FORCE ROW LEVEL SECURITY` | 501 |
+| **Superuser** | 1,000,000 |
+| **Application role through a normal view** | 1,000,000 |
+| Application role through a `security_invoker` view | 501 |
+
+### 1. The application owns the tables
+
+This is the most common mistake, because the same user often runs the migrations and the application. [Owners normally bypass the policies](https://www.postgresql.org/docs/18/ddl-rowsecurity.html). Everything looks protected, and nothing is.
+
+Use two roles: one for migrations and one for the application. Add `FORCE ROW LEVEL SECURITY` as a safety net. It does not help against superusers and roles with `BYPASSRLS`.
+
+### 2. Views
+
+A normal view reads the table with the rights of the view's owner. In my test, one view opened the whole table to the application role. Since PostgreSQL 15, there is an option for it:
+
+```sql
+create view invoice_report with (security_invoker = true) as
+  select tenant_id, number, amount from invoices;
+```
+
+Functions with `SECURITY DEFINER` have the same effect. Materialized views store a copy of the data, and a policy cannot protect them.
+
+### 3. SET behind a connection pooler
+
+PgBouncer in transaction mode gives one database connection to many clients in turn. Its documentation lists [`SET` as not supported](https://www.pgbouncer.org/features.html) in this mode. Here is what happens if you use it anyway:
+
+| Step | Result |
+|---|---|
+| Client A runs `SET app.tenant_id = '2'` | Reads 501 rows |
+| Client B connects and sets nothing | **Reads the 501 rows of tenant 2** |
+| Client A uses `SET LOCAL` in a transaction | Reads 501 rows |
+| Client B connects and sets nothing | Reads 0 rows |
+
+The same happens with a pool inside your application, because it also gives a used connection to the next request. Always use `SET LOCAL` or `set_config(..., true)`.
+
+### 4. Unique rules answer questions
+
+My table had a unique invoice number for all tenants. Tenant 2 could not see invoice `INV-1` of tenant 1, but got `duplicate key value` when trying to use that number. So an attacker can test whether a number or an email exists.
+
+The [documentation warns](https://www.postgresql.org/docs/18/ddl-rowsecurity.html) about this, because unique rules and foreign keys always check all rows. Make them unique for each tenant: `unique (tenant_id, number)`.
+
+### 5. Somebody else writes the SQL
+
+The policy trusts the setting, and any SQL can change the setting. That is fine while your code writes the queries. With SQL injection, or when a language model writes the SQL, the attacker simply sets another tenant. For that case, you need [a separate role for each tenant or no raw SQL at all](/blog/least-privilege-ai-agent-tools).
+
+## What it costs
+
+I measured the same query with different policies. Tenant 2 is small, with 501 rows. Tenant 1 is large, with 500,000.
+
+| Policy | Small tenant | Large tenant |
+|---|---|---|
+| No RLS, `WHERE` by hand | 0.3 ms | 35 ms |
+| `current_setting`, direct | 0.2 ms | 35 ms |
+| `current_setting` in a subquery | 0.3 ms | 35 ms |
+| Own function, not marked | **332 ms** | **349 ms** |
+| The same function, marked `STABLE` | 0.3 ms | 35 ms |
+| The same function in a subquery | 0.2 ms | 35 ms |
+
+A simple policy costs nothing you can measure. The database adds the condition to the query and uses the index on `tenant_id`, just as with a condition by hand.
+
+The expensive row is a small PL/pgSQL function that returns the current tenant. Without a mark, PostgreSQL assumes that the result can change for every row. So it called the function a million times and could not use the index. For the small tenant, that is a factor of more than 1,000.
+
+Writing `(select my_function())` helps too, because the subquery runs once. I use both, since a policy is easy to change later without thinking of it.
+
+### The search that stopped using its index
+
+This one surprised me most. The table has an index on `lower(email)`:
+
+| Query in the large tenant | Time |
+|---|---|
+| Without RLS, `lower(email) = '...'` | 0.03 ms |
+| With RLS | **129 ms** |
+| With RLS and an index on `(tenant_id, lower(email))` | **130 ms** |
+| With RLS and a stored column that has an index | 0.04 ms |
+
+The index exists, fits the query and is ignored. The reason is security. PostgreSQL must apply the policy before anything that could reveal a hidden row, for example through an error message. Only functions marked as `LEAKPROOF` may run earlier. Simple equality is, but `lower()` is not.
+
+An index condition runs before the policy. So [the index cannot be used](https://www.postgresql.org/docs/18/rules-privileges.html), and the database reads all rows of the tenant.
+
+The fix that worked in my test is to calculate the value when the row is written:
+
+```sql
+alter table invoices
+  add column email_lower text generated always as (lower(email)) stored;
+create index on invoices (tenant_id, email_lower);
+```
+
+The comparison is now a plain equality of two texts, and that is allowed.
+
+For other operators, look first. In `psql`, the command `\dAo+` lists operators and shows which are leakproof. Check it for full-text search, `LIKE` with trigrams and JSON operators before you put RLS on a large table that uses them.
+
+For a tenant with a few hundred rows, none of this matters. Test with your largest customer.
+
+## Test it like any other lock
+
+A policy that nobody tests will be turned off by a migration one day. These two checks run in every pipeline. The first finds tables with a tenant column and without protection:
+
+```sql
+select c.relname
+from pg_class c
+join pg_attribute a on a.attrelid = c.oid and a.attname = 'tenant_id'
+where c.relkind in ('r', 'p') and not a.attisdropped
+  and not c.relrowsecurity;
+```
+
+It must return no rows. The second check connects **as the application role**, sets tenant A, and tries to read, change and insert data of tenant B. If your tests connect as the owner, they pass and prove nothing.
+
+## When not to use it
+
+- The application connects as one role for everything, and you cannot change that. Then RLS is only decoration.
+- Reports across all tenants are most of the work. Give them a separate role with `BYPASSRLS`, and guard it well.
+- Every customer has their own database already.
+
+RLS also does not replace the condition in your queries. Keep `WHERE tenant_id = ...` in the code: the query says what it means, and the policy is the second lock. In [searches with vectors](/blog/pgvector-filtering-iterative-scan), the place of this condition even changes the result.
+
+## The short version
+
+Use a role that owns nothing, `SET LOCAL` in a transaction and a policy with a plain comparison. Then RLS turns the worst bug of a shared database into an empty page, for free.
+
+Check views, unique rules and every search that uses a function on a column. These are the places where it leaks or gets slow.
+
+Next: [what each customer costs you](/blog/saas-cost-per-customer).
+
+## References
+
+### Sources
+- [PostgreSQL: row security policies](https://www.postgresql.org/docs/18/ddl-rowsecurity.html) - who bypasses policies, and hidden channels
+- [PostgreSQL: rules and privileges](https://www.postgresql.org/docs/18/rules-privileges.html) - leakproof functions and why an index is not used
+- [PostgreSQL: CREATE VIEW](https://www.postgresql.org/docs/18/sql-createview.html) - `security_invoker`
+- [PgBouncer: features](https://www.pgbouncer.org/features.html) - what works in transaction mode
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/multi-tenancy) - all leaks and measurements
+
+### Further Reading
+- [Bytebase: RLS footguns](https://www.bytebase.com/blog/postgres-row-level-security-footguns/) - a longer list of mistakes
+
+---
+
+~Seb 👊

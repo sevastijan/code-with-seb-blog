@@ -1,0 +1,171 @@
+---
+title: 'Multi-Tenant Architecture: Three Database Models Compared'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['multi-tenancy', 'postgresql', 'saas', 'database', 'architecture']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Multi-tenant architecture in PostgreSQL: shared tables, schemas or databases for 1,000 customers, compared by size, migrations, memory, backup and deletion.'
+---
+
+For most multi-tenant products, the right start is one database with shared tables and a `tenant_id` column. Give a customer their own database only when a contract, a law or their size requires it. A schema for each customer looks like the golden middle, but it has the hardest limits.
+
+I built all three models in PostgreSQL 18 with 1,000 customers and the same data. This article shows what each one cost.
+
+This is part 1 of a three-part series on multi-tenant architecture. Part 2 covers [row-level security](/blog/postgres-row-level-security), and part 3 [the cost of each customer](/blog/saas-cost-per-customer).
+
+## The three models
+
+A tenant is one customer of your product, usually a company with several users. All tenants use the same application. The question is how far their data is apart.
+
+| Model | Where the data of a customer is | What separates customers |
+|---|---|---|
+| Shared tables | Rows with their `tenant_id` | A condition in every query |
+| Schema per tenant | Own set of tables in one database | The `search_path` of the connection |
+| Database per tenant | Own database on a shared server | The connection itself |
+
+AWS uses [other names](https://docs.aws.amazon.com/wellarchitected/latest/saas-lens/silo-pool-and-bridge-models.html): shared resources are a pool, own resources are a silo, and a mix of both is a bridge. A server for each customer is a silo too. It behaves like the third model, with a higher bill.
+
+## The test
+
+Each customer had 10 tables with 100 rows each, so one million rows in total. That is a small product with many small customers, which is how most of them start.
+
+| | Shared tables | Schema per tenant | Database per tenant |
+|---|---|---|---|
+| Create everything | 3.0 s | 24 s | 26 s |
+| Size on disk | 207 MB | 888 MB | **8.3 GB** |
+| One migration for all customers | 0.1 s | 2.6 s | 13.5 s |
+| Dump one customer | Needs your own script | 0.5 s | 0.2 s |
+| Count rows of all customers | 0.1 s | 0.5 s | A query in each database |
+
+The numbers come from one computer, so look at the ratios. The scripts are in the [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/multi-tenancy).
+
+### Disk space is not the argument
+
+An almost empty database takes about 8 MB, because each one has its own system tables. For 1,000 customers that is 8 GB, and 8 GB cost little. Two other limits matter much more: connections and migrations.
+
+## Schema per tenant: the hidden price is memory
+
+A thousand customers with 10 tables produce 50,000 objects in the system catalog, because indexes and helper tables count too. PostgreSQL handles that. The connections suffer.
+
+Each connection remembers the structure of every table it has used. I measured one connection:
+
+| Tables the connection has read | Memory |
+|---|---|
+| Of 1 customer | 2 MB |
+| Of all 1,000 customers | **148 MB** |
+
+With a connection pool, every connection serves every customer sooner or later. Fifty of them would need more than 7 GB for the structure alone, before any data. The memory grows slowly after each start, so it looks like a leak.
+
+There are ways around it, such as closing connections after some time. But it is a limit that the model brings with it, and it comes when the product is doing well.
+
+### The search path is easy to lose
+
+Most schema setups run `SET search_path` for each request. If one path of the code forgets it, the query runs against the schema of the previous customer. Behind a pooler such as PgBouncer in transaction mode, this can happen even when your code is correct. Part 2 shows [the same leak with a tenant setting](/blog/postgres-row-level-security).
+
+## Database per tenant: the limit is connections
+
+A PostgreSQL connection belongs to one database. So a pool cannot be shared between customers, and each customer needs at least one connection while they work.
+
+If 300 customers are active at the same time with a pool of 5 each, that is 1,500 connections. The default limit in PostgreSQL is [100](https://www.postgresql.org/docs/18/runtime-config-connection.html). You then need an extra pooler with short idle times, and first requests become slower.
+
+In return, you get things that no other model has:
+
+- **Restore one customer** from last night's dump without touching the others.
+- **Move one customer** to another server, region or version.
+- **Delete one customer** with one command, and with a clear proof.
+- **Give one customer something special**, such as an extension. With a separate server, an own encryption key is possible too.
+
+## Migrations: time is not the problem
+
+Fourteen seconds for a thousand databases sounds harmless. The problem is what happens when number 612 fails.
+
+With shared tables, a migration succeeds or fails for everyone. With schemas or databases, 611 customers have the new structure and 389 the old one. Your application now has to work with both.
+
+If you choose one of these models, plan for this from the start:
+
+1. Store the version of the structure for each customer.
+2. Make each migration safe to run again.
+3. Release code that works with the old and the new structure, then migrate, then remove the old path.
+4. Begin with your own test customer, then a few small ones, then the rest. It is the same idea as a [canary release](/blog/canary-release-llm-prompts).
+
+Shared tables have the opposite risk. A migration that locks a big table stops all customers at once.
+
+## Deleting a customer
+
+| Model | How | Time in my test |
+|---|---|---|
+| Shared tables | `DELETE` in every table | 0.1 s for 1,000 rows |
+| Schema | `DROP SCHEMA ... CASCADE` | 0.1 s |
+| Database | `DROP DATABASE` | 2.7 s |
+
+For a small customer the time does not matter. For one with 100 million rows, a `DELETE` runs for a long time and leaves work for `VACUUM`. Partitions for the biggest customers solve that.
+
+More important is that you find every table. Write a test that reads all tables with a `tenant_id` from the catalog and fails when the deletion script misses one. Remember files, search indexes and [vectors](/blog/pgvector-filtering-iterative-scan) as well.
+
+## How to choose
+
+| Your situation | Model |
+|---|---|
+| Many small customers, one price list | Shared tables |
+| A few hundred companies that ask about isolation | Shared tables with [row-level security](/blog/postgres-row-level-security) |
+| A contract demands separate storage or an own region | Database per tenant, only for these customers |
+| Fewer than about 50 large customers with own release dates | Database per tenant |
+| An old single-customer application that must serve 20 | Schema per tenant, as a step on the way |
+
+The boundaries in this table are my judgement and not a measurement. Your number of tables and active customers moves them.
+
+### The mixed model is the usual end
+
+Most products do not stay with one model. The small customers share tables, and three big ones have their own database. Microsoft describes this as [vertical partitioning](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/considerations/tenancy-models).
+
+It is cheap if you prepare two things on the first day.
+
+First, keep the `tenant_id` column in every table, also in the separate databases. Then the code is the same everywhere, and a customer can move in both directions.
+
+Second, ask one function where the data of a customer is:
+
+```typescript
+/** Return the connection pool that holds the data of a tenant. */
+function poolFor(tenant: Tenant): Pool {
+  return pools.get(tenant.shard) ?? sharedPool;
+}
+```
+
+On the first day it always returns the shared pool. On the day the big contract arrives, you copy the rows and change one value.
+
+## What to do on day one with shared tables
+
+1. Put `tenant_id` first in primary keys and indexes: `(tenant_id, id)` and not only `(id)`.
+2. Include it in foreign keys. Then an invoice cannot point to a customer of another tenant.
+3. Make unique rules unique for each tenant, such as `(tenant_id, email)`.
+4. Take the tenant from the signed session and never from the request body.
+5. Turn on row-level security as a second lock.
+6. Put the tenant in every cache key, file path and job.
+
+Number 6 causes many leaks that no database model prevents. A cache without the tenant in its key [shows one customer the answer of another](/blog/semantic-cache-llm-wrong-answers), even if each has their own database.
+
+## The short version
+
+Shared tables are the cheapest to run and the easiest to change. Separate databases give real independence and cost connections and care. Schemas for each tenant have the repeated migrations of the second model and the shared server of the first.
+
+Start with shared tables, keep `tenant_id` everywhere, and leave a door open for the customer who needs their own database.
+
+Next: [row-level security, and five ways it does not protect you](/blog/postgres-row-level-security).
+
+## References
+
+### Sources
+- [Microsoft: tenancy models](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/considerations/tenancy-models) - from fully shared to one deployment per customer
+- [AWS: silo, pool and bridge models](https://docs.aws.amazon.com/wellarchitected/latest/saas-lens/silo-pool-and-bridge-models.html) - the same choice in other words
+- [PostgreSQL: connection settings](https://www.postgresql.org/docs/18/runtime-config-connection.html) - `max_connections` and its default
+- [PostgreSQL: schemas](https://www.postgresql.org/docs/18/ddl-schemas.html) - how the search path works
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/multi-tenancy) - all three models with 1,000 customers
+
+### Further Reading
+- [Citus: multi-tenant applications](https://docs.citusdata.com/en/stable/use_cases/multi_tenant.html) - when one server is no longer enough
+
+---
+
+~Seb 👊

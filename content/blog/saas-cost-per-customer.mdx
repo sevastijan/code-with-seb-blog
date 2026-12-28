@@ -1,0 +1,183 @@
+---
+title: 'Cost per Tenant: What Each SaaS Customer Really Costs You'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['saas', 'multi-tenancy', 'finops', 'postgresql', 'llm']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'How to calculate cost per tenant when customers share a database and an LLM account, with a test: 0.2% of the requests caused about 65% of the database load.'
+---
+
+To find the cost of one customer, record direct costs exactly and split shared costs by a measured key. Direct costs, such as calls to a language model, belong to one customer. For the shared database, use query time or CPU. The number of requests is easy to count and can be completely wrong.
+
+In my test, one customer sent 0.2% of the requests and caused about 65% of the database load. The same customer made the product slow for everybody else, and a small limit fixed that.
+
+This is part 3 of a three-part series on multi-tenant architecture. Start with [the three database models](/blog/multi-tenant-database-design) or [row-level security](/blog/postgres-row-level-security).
+
+## Three kinds of cost
+
+| Kind | Examples | How to assign it |
+|---|---|---|
+| Direct | Language model, SMS, own database | Record it for each call |
+| Shared, with load | Database, workers, search | Split it by a measured key |
+| Fixed | Monitoring, staging, licences | Do not split it, or split it equally |
+
+Begin with the biggest line on the invoice. If the database costs 200 a month and the language model 4,000, a perfect model of the database is wasted work.
+
+## Splitting the database: the key decides the result
+
+I put four customers with different habits on one PostgreSQL server. Then I compared simple keys with the CPU time that each one really needed. To get that, I ran each customer alone and read the CPU counter of the database.
+
+| Customer | Requests | Stored rows | Query time | **Real CPU** |
+|---|---|---|---|---|
+| Many small reads | 71.3% | 9.9% | 30% | 18% |
+| Lists of 200 rows | 14.3% | 9.9% | 16% | 11% |
+| A few big reports | **0.2%** | 69.4% | 37% | **65%** |
+| Writes | 14.3% | 10.7% | 17% | 7% |
+
+The values for time and CPU are averages of two runs.
+
+If you split by requests, the customer with small reads pays for the reports of somebody else. With this key, your best customer looks like your worst.
+
+Query time is much closer, but it still gives the reports too little. The time of a short query is mostly waiting and network, and a report is mostly calculation. Stored rows were close here only because the big customer also runs the reports.
+
+No key is right for everyone. Query time is a good start, because it is cheap to measure and puts the customers in the right order. The rest of your calculation has larger errors.
+
+### Measuring query time
+
+One wrapper around the database client is enough:
+
+```typescript
+/** Run a query and add its duration to the usage of the tenant. */
+async function query(tenantId: string, sql: string, params: unknown[]) {
+  const client = await pool.connect(); // waiting for the pool is not the tenant's fault
+  const start = performance.now();
+  try {
+    return await client.query(sql, params);
+  } finally {
+    usage.add(tenantId, performance.now() - start);
+    client.release();
+  }
+}
+```
+
+Keep the sums in memory and write them once a minute. One extra write for each query would change what you measure.
+
+Do not put the tenant ID into a label of your metrics system if you have thousands of customers. In Prometheus, [every new label value is a new time series](https://prometheus.io/docs/practices/naming/#labels). A normal table with one row for each tenant and hour is better, and you can join it with your invoices.
+
+## Language models: tokens are not enough
+
+A call to a model has at least three prices: normal input, input from the cache and output. If you only store the total number of tokens, you cannot calculate the cost later.
+
+Here is one request with 10,000 input tokens and 500 output tokens. The prices are those of Claude Sonnet 5.6 [on OpenRouter](https://openrouter.ai/anthropic/claude-sonnet-5.6) in December 2026: 2 USD for a million input tokens, 0.10 from the cache and 10 for output.
+
+| | 1,000 requests, no cache | 1,000 requests, 8,000 tokens from the cache |
+|---|---|---|
+| Normal input | 20.00 USD | 4.00 USD |
+| Cached input | 0 | 0.80 USD |
+| Output | 5.00 USD | 5.00 USD |
+| Sum | **25.00 USD** | **9.80 USD** |
+
+The number of tokens is the same, and the cost differs by a factor of 2.5. Customers who write often use the cache, and customers who come once a day pay the full price. Writing to the cache can cost extra as well.
+
+Some providers do the calculation for you. OpenRouter returns [the cost in every response](https://openrouter.ai/docs/use-cases/usage-accounting). Store both, the tokens and the price at that moment, because prices change and old records must not.
+
+### Record usage as events
+
+```sql
+create table usage_events (
+  id          text primary key,      -- ID of the request, for safe retries
+  tenant_id   int not null,
+  feature     text not null,         -- 'summary', 'chat', 'import'
+  model       text not null,
+  input_tokens int not null,
+  cached_tokens int not null,
+  output_tokens int not null,
+  cost_usd    numeric(12, 6) not null,
+  created_at  timestamptz not null default now()
+);
+
+insert into usage_events (...) values (...) on conflict (id) do nothing;
+```
+
+Four details decide whether you can trust this table:
+
+- **The ID prevents double counting.** Events arrive twice after a retry. With `on conflict do nothing`, [the second one has no effect](/blog/transactional-outbox-postgres).
+- **Failed attempts count.** If your code calls the model again after a bad answer, you pay for both calls. Give each attempt its own ID.
+- **Background work has a tenant too.** Imports, embeddings and nightly jobs are often forgotten, because no user is there.
+- **The feature belongs in it.** "Customer 12 costs 90 USD" leads to no decision. "The import of customer 12 costs 80 USD" does.
+
+At the end of the month, compare the sum with the invoice of the provider. If they differ by more than a few percent, a part of the code calls the model without recording it.
+
+## The noisy neighbour
+
+A customer who costs a lot often has a second effect: everybody else waits. I ran a small customer with short lists, and then a large customer who starts 30 reports at the same time:
+
+| Situation | Small customer, median | Small customer, 95% faster than | Reports per second |
+|---|---|---|---|
+| Small customer alone | 1 ms | 1.4 ms | - |
+| Large customer, no limit | **700 ms** | **1,000 ms** | 16 |
+| Large customer, 2 reports at a time | 1 ms | 2.2 ms | 16 |
+
+Look at the last column. The limit cost the large customer nothing in total. The server has two cores, so 30 parallel reports are not faster than two. They only fill the connection pool, and the small customer stands in line behind them.
+
+A limit for each tenant is a few lines in the application:
+
+```typescript
+/** Allow each tenant a fixed number of queries at the same time. */
+const slots = new Map<string, Limiter>();
+
+function limited<T>(tenantId: string, task: () => Promise<T>): Promise<T> {
+  let limiter = slots.get(tenantId);
+  if (!limiter) slots.set(tenantId, (limiter = createLimiter(2)));
+  return limiter(task);
+}
+```
+
+It works for each process. With four copies of the application, the real limit is four times higher. For most products that is precise enough.
+
+The same problem exists with a shared account for a language model. One customer's import can use up the [tokens per minute](/blog/llm-rate-limiting-tokens-per-minute) for all others. Limit it by tenant too.
+
+## From cost to decision
+
+Put the numbers next to the revenue, one row for each customer:
+
+```text
+margin = price - direct costs - share of the shared costs
+```
+
+You will probably find that most customers cost almost nothing and a few cost more than they pay. What you do then depends on the reason:
+
+| Reason | What helps |
+|---|---|
+| One slow query or a missing index | Fix it. This is the cheapest option |
+| A heavy feature for a flat price | A limit in the plan, or a price for usage |
+| An expensive model for simple work | [Send easy requests to a cheaper model](/blog/llm-routing-cost-vs-accuracy) |
+| A customer who is simply very large | An own database and an own price |
+
+Look at the first row before you change a price. A customer who is "too expensive" is often the first one with enough data to show a missing index.
+
+Do not show customers a number that you calculated with a split key. An estimate is good enough for your decisions, but an invoice needs something they can check, such as reports or messages.
+
+## The short version
+
+Record the direct costs for each call, with tenant and feature. Split the database by query time and never by requests. Limit how much one tenant can do at the same time.
+
+This takes a few days, and it answers two questions that every growing product meets: which customers earn money, and why it was slow yesterday at ten.
+
+## References
+
+### Sources
+- [Microsoft: cost management and allocation in multi-tenant solutions](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/approaches/cost-management-allocation) - ways to split shared costs
+- [Microsoft: noisy neighbor antipattern](https://learn.microsoft.com/en-us/azure/architecture/antipatterns/noisy-neighbor/noisy-neighbor) - signs and solutions
+- [OpenRouter: usage accounting](https://openrouter.ai/docs/use-cases/usage-accounting) - tokens, cache and cost in the response
+- [Prometheus: labels](https://prometheus.io/docs/practices/naming/#labels) - why IDs do not belong there
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/multi-tenancy) - the four customers and the noisy neighbour
+
+### Further Reading
+- [FinOps Foundation: unit economics](https://www.finops.org/framework/capabilities/unit-economics/) - from cost to margin
+
+---
+
+~Seb 👊
