@@ -227,6 +227,17 @@ export function extractTableOfContents(content: string): TableOfContentsItem[] {
   return toc;
 }
 
+/**
+ * Tells whether a block is a paragraph that only opens with inline markup, such as bold text.
+ * Blocks that also hold a list, a table or other block-level HTML must not go inside a paragraph.
+ */
+function isInlineParagraph(block: string): boolean {
+  return (
+    /^<(?:a|code|em|strong)[\s>]/.test(block) &&
+    !/%%%|<(?:ul|ol|h[1-6]|blockquote|figure|hr|div)[\s>/]/.test(block)
+  );
+}
+
 // Parse markdown to HTML with custom rendering
 export function parseMarkdown(content: string): string {
   // Normalize line endings first
@@ -352,7 +363,8 @@ export function parseMarkdown(content: string): string {
     .map(block => {
       const trimmed = block.trim();
       if (!trimmed) return '';
-      if (trimmed.startsWith('<')) return trimmed;
+      // Inline tags open a normal paragraph. Only block-level HTML is left as it is.
+      if (trimmed.startsWith('<') && !isInlineParagraph(trimmed)) return trimmed;
       // Check if it's a code block placeholder
       if (trimmed.startsWith('%%%CODEBLOCK_')) return trimmed;
       return `<p class="prose-p">${trimmed.replace(/\n/g, '<br />')}</p>`;
