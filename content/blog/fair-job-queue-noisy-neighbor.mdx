@@ -1,0 +1,190 @@
+---
+title: 'Fair Job Queue: Stop One Customer Blocking the Rest'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['queues', 'postgresql', 'saas', 'architecture', 'backend']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'One customer added 2,000 jobs and nine others waited 11.7 seconds. Giving each customer turns in a fair job queue cut that to 0.1 s, with one extra column.'
+---
+
+A customer imports 2,000 contacts, and each one becomes a job. Ten seconds later, another customer clicks "send invoice". That is one job, and it waits behind the 2,000.
+
+The queue works as designed. First in, first out. And for everyone except the large customer, your product is suddenly slow.
+
+I measured this with a small queue in Postgres and tried two solutions. The common one, a limit per customer, helped at first and then **made it worse** under steady traffic. One extra column with a turn number solved it.
+
+This is part 2 of a three-part series on background jobs. Part 1 covers [crashed workers](/blog/postgres-job-queue-crashed-workers), and part 3 [stalled jobs in BullMQ](/blog/bullmq-job-stalled-more-than-allowable-limit).
+
+## The problem in numbers
+
+The test has 10 workers, and each job takes 50 ms. One large customer adds 2,000 jobs. Right after that, nine small customers add 5 jobs each:
+
+| Order | Small customers wait, median | Longest wait | Large customer finished after |
+|---|---|---|---|
+| Oldest first | **11.7 s** | 11.8 s | 11.6 s |
+
+The small customers have 45 jobs in total. That is less than a second of work, and they wait for almost 12.
+
+More workers do not solve this. With twice as many, everyone waits half as long, until the next import has 4,000 rows.
+
+## Attempt 1: a limit per customer
+
+The first idea is usually: no customer may use more than 5 of the 10 workers at the same time.
+
+```sql
+select id from jobs j
+where locked_until is null
+  and (
+    select count(*) from jobs r
+    where r.tenant = j.tenant and r.locked_until is not null
+  ) < 5
+order by id limit 1
+for update skip locked
+```
+
+| Order | Small customers wait, median | Longest wait | Large customer finished after |
+|---|---|---|---|
+| Oldest first | 11.7 s | 11.8 s | 11.6 s |
+| At most 5 per customer | 2.3 s | 3.6 s | **25.0 s** |
+
+The small customers wait less. But the large one needs more than twice as long, because after the first seconds, **half of the workers have nothing to do**. They are not allowed to help.
+
+Then I tried it with steady traffic. For ten seconds, the small customers added 50 jobs per second together, which is about a quarter of what the workers can do:
+
+| Order, steady traffic | Small customers wait, median | Longest wait |
+|---|---|---|
+| Oldest first | 7.6 s | 11.2 s |
+| At most 5 per customer | **10.6 s** | 11.9 s |
+
+The limit made it worse. The query itself was the problem. To find one job, it looks at the 2,000 jobs of the large customer first and counts the running ones for each. Taking a job needed about 200 ms, and doing it 50 ms. The query in the next section needed 3 ms.
+
+You can write a better query. But the idle workers remain, and a limit that is right on Monday is wrong on Tuesday.
+
+A limit is still the right tool for another purpose: protecting something outside, such as an API that allows only five calls at once.
+
+## Attempt 2: customers take turns
+
+Think of a card game. Everyone gets their first card, then everyone gets their second. It does not matter how many cards somebody wants.
+
+Each job gets a number when it is added: this is the first, second or third job of this customer. Workers take the lowest number first:
+
+```sql
+alter table jobs add column turn bigint not null default 0;
+create index jobs_turn on jobs (turn, id) where locked_until is null;
+```
+
+Adding jobs, with the customer in `$1` and the number of jobs in `$2`:
+
+```sql
+with start as (
+  select greatest(
+    coalesce((select max(turn) from jobs where tenant = $1), 0),
+    coalesce((select min(turn) from jobs where locked_until is null), 0)
+  ) as turn
+)
+insert into jobs (kind, tenant, turn)
+select 'mail', $1, start.turn + i
+from start, generate_series(1, $2::int) i;
+```
+
+Taking one is as simple as before:
+
+```sql
+select id from jobs
+where locked_until is null
+order by turn, id limit 1
+for update skip locked
+```
+
+The results:
+
+| Order | Small customers wait, median | Longest wait | Large customer finished after |
+|---|---|---|---|
+| Oldest first | 11.7 s | 11.8 s | 11.6 s |
+| At most 5 per customer | 2.3 s | 3.6 s | 25.0 s |
+| **Taking turns** | **0.1 s** | **0.3 s** | 11.6 s |
+
+The small customers hardly wait at all, and the large one loses nothing. All workers are always busy.
+
+With steady traffic, it stayed that way:
+
+| Order, steady traffic | Small customers wait, longest | Large customer finished after |
+|---|---|---|
+| Oldest first | 11.2 s | 11.1 s |
+| **Taking turns** | **0.2 s** | 14.6 s |
+
+Here the large customer needed three seconds more. That is correct, because the others used that capacity.
+
+### Why the second line of the query matters
+
+`greatest` takes the higher of two numbers. The first is the last turn of this customer, so that their jobs stay in order.
+
+The second is the turn that is being served now. Without it, a new customer would start at 1, while the large one is at 1,500. They would then have 1,500 jobs before the others get anything, and somebody who always arrives with new customers could block the queue. With it, everyone starts from now on, and nobody saves up turns for later.
+
+### Two jobs added at the same time
+
+If one customer adds jobs in two requests at the same moment, both read the same highest number, and some jobs get the same turn. The customer then gets two jobs in a round, and not one. That is harmless. If you want to be exact, take a [lock for the customer](https://www.postgresql.org/docs/18/explicit-locking.html#ADVISORY-LOCKS) first.
+
+## Turns are not always equal
+
+One job per turn is fair only if all jobs take about the same time. If one customer sends reports that take a minute, and another sends emails that take 50 ms, count **work**, not jobs: add the expected seconds to the turn, and not 1.
+
+The same trick gives paying customers more. If a job of a large plan adds 0.5 to the turn, that customer gets twice as many places. Use a `numeric` column for that.
+
+## What about priorities?
+
+Many queues have levels such as high, normal and low. That solves a different problem. A password email is more urgent than a newsletter, for every customer.
+
+You can combine both: sort by priority first, and by turn within each level. Be careful with two things:
+
+- **Low jobs may never run** if there is always something more important. Keep one or two workers that take only the low ones.
+- **Everything becomes high** after a while. Decide by the type of the job, not by the customer who asks.
+
+A better tool than priorities is often a **separate queue** for work that somebody is waiting for on the screen, with its own workers. Then a large import cannot touch it at all.
+
+## Say no at the right time
+
+Fair turns protect customers from each other. They do not protect you from a customer who adds a million jobs. At some point, the table itself becomes the problem.
+
+Set a limit for waiting jobs per customer, and refuse when it is reached, with a clear message. Or accept the import as **one** job that adds the small ones in groups of 100, and the next group only when the last is almost done. The second way keeps the queue short, and the customer sees progress.
+
+## Other systems
+
+The idea does not depend on Postgres. Amazon SQS has [fair queues](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-fair-queues.html) that use a group for each message. BullMQ has groups in its paid version. Before you choose a system for a product with many customers, look for this feature, because it is hard to add from the outside.
+
+## How to see if you have this problem
+
+An average hides it. Measure the waiting time **per customer**, and look at the small ones:
+
+```sql
+select tenant, count(*) as waiting, max(now() - created_at) as oldest
+from jobs
+where locked_until is null
+group by tenant
+order by oldest desc;
+```
+
+If somebody with three jobs waits as long as somebody with three thousand, your queue is not fair.
+
+## The short version
+
+First in, first out is unfair when customers have different sizes. A limit per customer leaves workers idle and can be slow. Give each job a turn number, start new customers at the current turn, and sort by it. In my test, the wait of small customers went from 11.7 seconds to 0.1, and the large customer was not slower.
+
+Next: [why BullMQ says that your job has stalled](/blog/bullmq-job-stalled-more-than-allowable-limit).
+
+## References
+
+### Sources
+- [Amazon SQS fair queues](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-fair-queues.html) - the same problem in a managed service
+- [Advisory locks](https://www.postgresql.org/docs/18/explicit-locking.html#ADVISORY-LOCKS) - a lock for one customer
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/job-queue) - all three orders, once and with steady traffic
+
+### Further Reading
+- [LLM rate limiting](/blog/llm-rate-limiting-tokens-per-minute) - sharing a limit between customers when the work is a model call
+- [Circuit breaker in Node.js](/blog/circuit-breaker-pattern-nodejs) - when workers wait for a service that hangs
+
+---
+
+~Seb 👊

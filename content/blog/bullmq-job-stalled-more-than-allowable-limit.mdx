@@ -1,0 +1,193 @@
+---
+title: 'BullMQ: "Job Stalled More Than Allowable Limit" Fixed'
+date: '2026-12-28'
+category: 'Development'
+tags: ['nodejs', 'redis', 'queues', 'backend', 'debugging']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'BullMQ says "job stalled more than allowable limit", yet the work was done, twice. I reproduced the error, explain the cause and compare three fixes.'
+---
+
+Your BullMQ job is marked as failed, with this message:
+
+```text
+job stalled more than allowable limit
+```
+
+You look at the logs, and the job was finished. Maybe even two times.
+
+I reproduced it. A job with 5 seconds of heavy calculation ran **twice, completely, and was then marked as failed**. The same 5 seconds of waiting for a network answer caused no problem at all.
+
+This article explains the difference and compares three fixes.
+
+This is part 3 of a three-part series on background jobs. Part 1 builds a [queue in Postgres](/blog/postgres-job-queue-crashed-workers), and part 2 is about [fair order](/blog/fair-job-queue-noisy-neighbor).
+
+## What the message means
+
+When a BullMQ worker takes a job, it gets a lock in Redis that is valid for 30 seconds. While the job runs, the worker renews this lock every 15 seconds.
+
+Other workers check regularly if there are jobs in progress without a valid lock. Such a job has **stalled**. BullMQ assumes that its worker is dead, and puts the job back into the queue. If it happens again, the job fails with the message above.
+
+These are the defaults in version 5.81:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `lockDuration` | 30 seconds | How long a lock is valid |
+| `lockRenewTime` | Half of it | How often the worker renews it |
+| `stalledInterval` | 30 seconds | How often workers look for stalled jobs |
+| `maxStalledCount` | 1 | How many times a job may stall before it fails |
+
+So the message does not mean that your job has thrown an error. It means that **the worker did not renew the lock in time, twice**.
+
+## Why a healthy worker does not renew
+
+Node.js runs your code in one thread. If a function calculates for 40 seconds without a break, nothing else can happen in that process. No timers, no network, and no renewal of the lock.
+
+I tested three kinds of jobs with two workers. To save time, I used a lock of 2 seconds and a check every second:
+
+| Job | Started | Reached the end | Final state |
+|---|---|---|---|
+| Waits 5 seconds for something | 1 time | 1 time | completed |
+| Calculates for 5 seconds | **2 times** | **2 times** | **failed** |
+| Kills its process | 2 times | 0 times | failed |
+
+The second row is the confusing one. The first worker calculates, and its lock runs out. The second worker takes the job and does the same. Both finish their work, but neither may report it, because their locks are gone.
+
+If that job sends an invoice at the end, the customer gets two, and your dashboard shows a failure. So somebody clicks "retry", and it becomes three.
+
+The third row is a real crash, often because of memory. For this one, the message is correct.
+
+## First, find out which case you have
+
+- **Does the job work hard on the processor?** Typical examples are large JSON files, images, PDF files, encryption, compression without streams, and loops over many thousands of rows.
+- **Does the worker process restart?** Look for exit code 137 in your platform, which usually means that the memory limit was reached.
+- **Do your logs show "finished" for a failed job?** Then it is the second row of the table.
+
+You can measure if the thread is blocked. This prints a warning when a timer comes too late:
+
+```javascript
+import { monitorEventLoopDelay } from 'node:perf_hooks';
+
+const delay = monitorEventLoopDelay();
+delay.enable();
+
+setInterval(() => {
+  const worst = delay.max / 1e6;
+  if (worst > 1000) console.warn(`Event loop was blocked for ${Math.round(worst)} ms`);
+  delay.reset();
+}, 10_000);
+```
+
+If you see values near your `lockDuration`, you have found the reason.
+
+## Three fixes, tested
+
+I ran the same 5 seconds of calculation in three ways:
+
+| Version | Taken from the queue | Reported as stalled | Final state |
+|---|---|---|---|
+| Directly in the worker | 3 times | 2 times | failed |
+| In a separate process | 1 time | 0 | **completed** |
+| In small pieces | 1 time | 0 | **completed** |
+
+The first row says 3 times, because the job is also counted when it is taken for the last time and fails at once.
+
+### Fix 1: a separate process
+
+Put the function into its own file, and give BullMQ the **path** and not the function:
+
+```javascript
+import { Worker } from 'bullmq';
+import { fileURLToPath } from 'node:url';
+
+const processor = fileURLToPath(new URL('./report.cjs', import.meta.url));
+
+new Worker('reports', processor, { connection, concurrency: 2 });
+```
+
+```javascript
+// report.cjs
+module.exports = async (job) => buildReport(job.data);
+```
+
+BullMQ now runs the job in a child process, and the main process has time to renew the lock. This is my first choice for heavy calculation. It needs more memory, because each child is a full Node.js process. If that is too much, the option `useWorkerThreads: true` uses threads. I did not test that one.
+
+The file must work on its own. It cannot use variables from the worker, such as an open database connection.
+
+### Fix 2: give the thread a break
+
+If your job is a loop, you can stop for a moment after each piece:
+
+```javascript
+import { setImmediate as breathe } from 'node:timers/promises';
+
+for (const group of chunks(rows, 500)) {
+  processGroup(group);
+  await breathe();
+}
+```
+
+Between two pieces, Node.js can run timers and renew the lock. In my test, each piece took 100 ms.
+
+`await Promise.resolve()` is **not** enough here. It continues before any timer runs.
+
+This fix also helps the rest of the process, for example a health check on the same server. But it works only if you can cut the work. One large `JSON.parse` cannot be cut.
+
+### Fix 3: a longer lock
+
+You can set `lockDuration` to five minutes. It is the most common advice, and sometimes it is enough. The price is that a job of a worker that has really crashed now waits up to five minutes before somebody else takes it.
+
+Use it as a quick help today, and do one of the others this week.
+
+### What not to do
+
+Do not only increase `maxStalledCount`. The job will not fail so soon, but it will run more often. If your job sends or charges something, that is worse than the error message.
+
+## Make the job safe to run twice
+
+Even with these fixes, a job can run twice, for example when the server loses its connection to Redis at the wrong moment. BullMQ says so in its documentation: it tries to deliver each job once, and in the worst case, it does it more often.
+
+So check at the start if the work is already done, and save the result together with a key:
+
+```javascript
+const inserted = await db.query(
+  'insert into sent_invoices (invoice_id) values ($1) on conflict do nothing returning invoice_id',
+  [job.data.invoiceId],
+);
+if (inserted.rowCount === 0) return 'already sent';
+```
+
+This simple version has a gap. If the process stops after the insert and before sending, the invoice is never sent. The article on [idempotency keys in Postgres](/blog/idempotency-key-postgres) shows how to close it.
+
+## Watch for it
+
+BullMQ reports each stalled job. Do not wait until it fails:
+
+```javascript
+worker.on('stalled', (jobId) => {
+  console.warn(`Job ${jobId} has stalled and will run again`);
+});
+```
+
+Every one of these events means that work was probably done twice. The number should be zero. If it goes up after a release, somebody has added a slow loop.
+
+## The short version
+
+A stalled job is a job whose worker did not renew its lock. Most of the time, the worker is not dead but busy, because a calculation blocks the only thread. Move heavy work into a separate process, or cut it into pieces. A longer lock hides the problem, and a higher stall limit makes it worse. And since a job can always run twice, make sure that the second time does no harm.
+
+## References
+
+### Sources
+- [Stalled jobs](https://docs.bullmq.io/guide/workers/stalled-jobs) - BullMQ documentation
+- [Sandboxed processors](https://docs.bullmq.io/guide/workers/sandboxed-processors) - running jobs in separate processes
+- [Do not block the event loop](https://nodejs.org/en/learn/asynchronous-work/dont-block-the-event-loop) - the Node.js guide
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/job-queue) - the reproduction and the fixes
+
+### Further Reading
+- [Token bucket in Redis](/blog/token-bucket-algorithm-redis-rate-limiter) - another place where a lock in Redis is easy to get wrong
+- [Webhook idempotency](/blog/webhook-idempotency-duplicate-events) - the same problem when events arrive from outside
+
+---
+
+~Seb 👊

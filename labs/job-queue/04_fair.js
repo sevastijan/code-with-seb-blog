@@ -1,0 +1,13 @@
+/** One customer adds 2,000 jobs. Nine small ones add 5 each once, or 50 jobs per second together for 10 seconds. 10 workers, 50 ms per job. */
+import { pool, q, reset, sleep } from "./db.js";
+const TURN = `with start as (select greatest(coalesce((select max(turn) from jobs where tenant = $1), 0), coalesce((select min(turn) from jobs where locked_until is null), 0)) as turn)
+insert into jobs (kind, tenant, turn) select 'mail', $1, start.turn + i from start, generate_series(1, $2::int) i`;
+const pick = {
+  "oldest first": "select id from jobs where locked_until is null order by id limit 1 for update skip locked",
+  "at most 5 running per customer": "select id from jobs j where locked_until is null and (select count(*) from jobs r where r.tenant = j.tenant and r.locked_until is not null) < 5 order by id limit 1 for update skip locked",
+  "customers take turns": "select id from jobs where locked_until is null order by turn, id limit 1 for update skip locked",
+};
+for (const steady of [false, true]) for (const [name, sql] of Object.entries(pick)) { await reset(); await q("alter table jobs add column turn bigint"); const start = performance.now(); const added = new Map(); const add = (t, n) => q(name.startsWith("customers") ? TURN + " returning id" : "insert into jobs (kind, tenant) select 'mail', $1 from generate_series(1, $2::int) returning id", [t, n]).then(r => r.forEach(x => added.set(x.id, performance.now()))); await add("big", 2000); if (!steady) for (let i = 1; i < 10; i++) await add(`small${i}`, 5); const until = performance.now() + (steady ? 10_000 : 0); const drip = steady ? (async () => { while (performance.now() < until) { await add(`small${1 + Math.floor(performance.now() / 100) % 9}`, 5); await sleep(100); } })() : null;
+  const waits = { big: [], small: [] }; await Promise.all(Array.from({ length: 10 }, async () => { for (;;) { const [j] = await q(`update jobs set locked_until = now() + interval '1 minute' where id = (${sql}) returning id, tenant`); if (!j) { if (!(await q("select 1 from jobs where locked_until is null limit 1")).length) return; await sleep(20); continue; } waits[j.tenant === "big" ? "big" : "small"].push((performance.now() - (j.tenant === "big" ? start : added.get(j.id))) / 1000); await sleep(50); await q("delete from jobs where id = $1", [j.id]); } }));
+  const m = a => a.sort((x, y) => x - y)[a.length >> 1]; console.log(`${steady ? "steady  " : "once    "}${name.padEnd(34)} small customers wait: median ${m(waits.small).toFixed(1)} s, longest ${Math.max(...waits.small).toFixed(1)} s   big customer finished after ${Math.max(...waits.big).toFixed(1)} s`); }
+await pool.end();

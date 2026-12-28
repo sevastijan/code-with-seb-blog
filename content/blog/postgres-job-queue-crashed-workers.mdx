@@ -1,0 +1,201 @@
+---
+title: 'Postgres Job Queue: What Happens When Workers Crash'
+date: '2026-12-28'
+category: 'Development'
+tags: ['postgresql', 'nodejs', 'backend', 'architecture', 'queues']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'A Postgres job queue in about 40 lines, tested with crashing workers. A lease that was too short did 200 jobs 700 times. Leases, renewal and poison jobs.'
+---
+
+Taking a job from a queue is easy. The hard question is what happens when the worker that took it never comes back. The server restarts, the process runs out of memory, or a deployment stops it in the middle.
+
+I built a small queue in Postgres and let workers disappear on purpose. With a badly chosen time limit, 200 jobs were done **700 times**. With one missing line, a single broken job crashed the worker again and again, for as long as I watched.
+
+This article shows a queue that survives both, in about 40 lines.
+
+This is part 1 of a three-part series on background jobs. Part 2 is about [large customers who block small ones](/blog/fair-job-queue-noisy-neighbor), and part 3 about [stalled jobs in BullMQ](/blog/bullmq-job-stalled-more-than-allowable-limit).
+
+## Why Postgres?
+
+If you already use Postgres, a queue in the same database has one big advantage: you can save data and add a job **in one transaction**. Either both happen or none. With a separate system, there is always a moment between the two where the process can stop.
+
+It is also one system less to run, and you can look into the queue with SQL.
+
+A dedicated system such as Redis is faster, and libraries for it have more features. If you need thousands of jobs per second all day, use one. Many applications have far fewer.
+
+## The table
+
+```sql
+create table jobs (
+  id bigint generated always as identity primary key,
+  kind text not null,
+  payload jsonb not null default '{}',
+  tenant text not null default 'default',
+  attempts int not null default 0,
+  max_attempts int not null default 5,
+  run_at timestamptz not null default now(),
+  locked_until timestamptz,
+  failed_at timestamptz,
+  last_error text,
+  created_at timestamptz not null default now()
+);
+
+create index jobs_ready on jobs (run_at, id) where failed_at is null;
+```
+
+`locked_until` is the important column. A worker does not own a job. It **borrows** it until a certain time. This is called a lease.
+
+## Taking a job
+
+```javascript
+export const take = async (seconds = 30) =>
+  (await q(`
+    update jobs set attempts = attempts + 1, locked_until = now() + make_interval(secs => $1)
+    where id = (
+      select id from jobs
+      where failed_at is null and run_at <= now() and (locked_until is null or locked_until < now())
+        and attempts < max_attempts
+      order by run_at, id limit 1
+      for update skip locked
+    )
+    returning *`, [seconds]))[0];
+```
+
+`for update skip locked` makes sure that two workers never take the same job at the same moment. Each one skips the rows that another is just taking. In my test with 20 workers, a version that first reads and then updates took thousands of jobs twice or more. I looked at the details of this command in [SKIP LOCKED and the outbox](/blog/postgres-skip-locked-outbox-relay).
+
+If a worker disappears, nobody has to notice. When `locked_until` has passed, the job is free again, and the next worker takes it.
+
+## How long should the lease be?
+
+I ran 200 jobs that take between 0.5 and 3 seconds, with 20 workers. Four of the workers disappeared in the middle of their third job:
+
+| Lease | Times that a job was done | Results that came too late | All finished after |
+|---|---|---|---|
+| 1 second | **700** | 497 | 91 s |
+| 2 seconds | 430 | 226 | 63 s |
+| 5 seconds | 204 | 0 | 22 s |
+| 30 seconds | 204 | 0 | 36 s |
+| 1 second, renewed | **204** | 0 | **22 s** |
+
+204 is the best possible number, because four jobs had to be repeated.
+
+If the lease is **too short**, healthy workers lose their jobs. Another worker starts the same job while the first is still busy. The work is done twice, everything takes longer, and in the first row, one job was never finished, because it had used all its attempts.
+
+If it is **too long**, a job waits for a dead worker. With 30 seconds, the last four jobs came back late, and everything needed 14 seconds more. With a lease of one hour, it would have been an hour.
+
+There is no good number if your jobs have very different lengths. The last row is the solution.
+
+### Renew the lease while you work
+
+Take a short lease, and extend it as long as the worker is alive:
+
+```javascript
+export const extend = async (job, seconds = 30) =>
+  (await q(`update jobs set locked_until = now() + make_interval(secs => $3)
+            where id = $1 and attempts = $2 returning id`, [job.id, job.attempts, seconds])).length > 0;
+
+const job = await take(30);
+const heartbeat = setInterval(() => extend(job, 30), 10_000);
+try {
+  await handlers[job.kind](job.payload);
+  await complete(job);
+} catch (error) {
+  await fail(job, error);
+} finally {
+  clearInterval(heartbeat);
+}
+```
+
+Now a job may take an hour, and a dead worker is still noticed within 30 seconds. Renew after a third of the time, so that one failed try does not matter.
+
+One warning: a timer proves only that the process is alive, not that it makes progress. A job that waits forever for an answer keeps its lease forever. Give each job a maximum time as well.
+
+## Finishing a job safely
+
+Imagine that a worker is paused for a minute. It loses its lease, and another worker takes the job. Then the first one wakes up and reports "done". It must not be allowed to.
+
+The number of attempts works as a ticket. Each worker remembers the number that it got, and every change checks it:
+
+```javascript
+export const complete = async (job) =>
+  (await q('delete from jobs where id = $1 and attempts = $2 returning id', [job.id, job.attempts])).length > 0;
+
+export const fail = (job, error) =>
+  q(`update jobs set last_error = $3, locked_until = null,
+       run_at = now() + make_interval(secs => least(3600, 2 ^ attempts) * random()),
+       failed_at = case when attempts >= max_attempts then now() end
+     where id = $1 and attempts = $2`, [job.id, job.attempts, String(error)]);
+```
+
+If somebody else has taken the job since, the number is higher, and nothing changes. These are the "results that came too late" in the table.
+
+This protects the queue, but not the rest of the world. The first worker may already have sent the email. **Every queue like this can do a job more than once**, so the job itself must handle that, for example with a [key that marks work as done](/blog/idempotency-key-postgres).
+
+`fail` also decides when to try again. The waiting time grows with each attempt and contains a random part, for the reasons in [exponential backoff](/blog/exponential-backoff-jitter-tested).
+
+## The job that kills its worker
+
+Some jobs do not fail. They take the whole process down, for example a huge image that uses all the memory. There is no `catch` for that.
+
+Many simple queues count an attempt in the error handler. I compared this with counting when the job is **taken**:
+
+| When the attempt is counted | Crashes in 8 seconds | Result |
+|---|---|---|
+| In the error handler | **35** | The job is still in the queue |
+| When the job is taken | 5 | The job is set aside |
+
+In the first row, the handler never ran, so the number stayed at 0. The job came back after each restart, and it would have gone on all night.
+
+That is why `take` increases `attempts`. One thing is missing: after the last attempt, nobody is there to mark the job as failed. A small query does it once a minute:
+
+```sql
+update jobs set failed_at = now(), last_error = 'worker disappeared'
+where failed_at is null and attempts >= max_attempts and locked_until < now();
+```
+
+Failed jobs stay in the table, so that you can see the error and start them again. Look at them, or send an alert when there is a new one. A list of failed jobs that nobody reads is the same as deleting them.
+
+## Stop a worker without losing work
+
+A deployment stops all workers, several times a week. Handle it, and most "crashes" disappear:
+
+1. On `SIGTERM`, stop taking new jobs.
+2. Finish the current one, if it takes less time than your platform gives you.
+3. If not, give it back: set `locked_until` to null.
+
+Kubernetes, for example, waits 30 seconds by default before it kills a process.
+
+## What to measure
+
+The number of waiting jobs says little. A thousand short jobs may be done in a second. Measure the **age of the oldest job that is ready**:
+
+```sql
+select extract(epoch from now() - min(run_at)) as seconds_waiting
+from jobs
+where failed_at is null and run_at <= now() and (locked_until is null or locked_until < now());
+```
+
+If this number grows, you have too few workers, or something blocks them. It also tells you directly how long your users wait.
+
+## The short version
+
+A worker should borrow a job, not own it. Use a short lease and renew it while the work goes on. Count the attempt when the job is taken, and check a ticket number when it is finished. Then crashed workers, slow workers and broken jobs are all normal cases. What remains is that a job can run twice, and your code has to be ready for it.
+
+Next: [one customer adds 2,000 jobs, and everybody else waits](/blog/fair-job-queue-noisy-neighbor).
+
+## References
+
+### Sources
+- [SELECT, the locking clause](https://www.postgresql.org/docs/18/sql-select.html#SQL-FOR-UPDATE-SHARE) - what SKIP LOCKED does
+- [Pod termination](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination) - how long Kubernetes waits
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/job-queue) - the queue, the lease test and the poison job
+
+### Further Reading
+- [Transactional outbox in Postgres](/blog/transactional-outbox-postgres) - saving data and a message in one transaction
+- [LangGraph checkpoints](/blog/langgraph-checkpointer-durability-postgres) - the same problem for long-running agents
+
+---
+
+~Seb 👊
