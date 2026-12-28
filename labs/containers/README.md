@@ -13,6 +13,7 @@ cd labs/containers
 npm ci
 node 02-deploy.mjs              # Linux only, uses the host network
 DATABASE_URL=postgresql://... node 03-migration.mjs
+./04-kubernetes.sh <address of a node>   # needs kubectl and a test cluster
 ```
 
 The scripts delete nothing. Stopped containers, images and database schemas
@@ -27,6 +28,7 @@ app, put it in `app/` and let it print `ready after ... ms` when it starts.
 - `deploy/` a service with three reactions to SIGTERM, and the HAProxy settings
 - `02-deploy.mjs` replaces a container under traffic in six ways
 - `03-migration.mjs` changes a table while an old version still uses it
+- `04-kubernetes.sh` rolling updates with four reactions to the stop signal
 
 ## Limits
 
@@ -35,5 +37,5 @@ app, put it in `app/` and let it print `ready after ... ms` when it starts.
   172 KB, which the network of the test machine needed.
 - HAProxy checks every second and does not retry. Other settings give other
   numbers of failed requests.
-- The Kubernetes settings in the article were not tested here. The cluster test
-  that it quotes belongs to `/blog/kubernetes-vs-docker-compose`.
+- The cluster test ran on k3s 1.34.1 in one container, with the image loaded by
+  hand. A cluster with many nodes needs longer to spread the news about a pod.

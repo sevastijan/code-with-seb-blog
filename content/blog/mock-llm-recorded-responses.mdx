@@ -1,0 +1,216 @@
+---
+title: 'Mock LLM Responses: Handwritten Fakes Hid 8 of 13 Failures'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'testing', 'streaming', 'nodejs', 'api']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'When you mock LLM responses by hand, you test your own idea of the API. My client passed 6 of 6 such tests and failed 8 of 13 with recorded replies.'
+---
+
+To mock LLM responses well, record a few real ones and play them back in your tests. A reply that you write by hand contains only what you already know about the API. The bugs are in the rest.
+
+I tested this on a small client for an OpenAI-compatible API. With handwritten replies, its first version passed **6 of 6** tests. With replies recorded from a real service, it failed **8 of 13**. No failure was exotic: a text that was `null`, a comment in the stream, and a network that cuts messages in the middle.
+
+This article shows what the recordings contained, how to make them safely, and when a handwritten fake is still the better choice.
+
+This is part 2 of a two-part series. Part 1 covers [what you can test without the model](/blog/llm-testing-without-the-model).
+
+## Two kinds of fakes for two places
+
+Part 1 uses a fake model with a small format of its own. That is right for the logic of the assistant: retries, tools, limits. It does not know any provider.
+
+Between your logic and the provider is a translator. It reads the real reply and builds your small object. This is the only place where the exact format matters, so this is the place for recordings.
+
+| What you test | Fake |
+|---|---|
+| Your logic | Handwritten, in your own format |
+| The translator | **Recorded**, byte for byte |
+| The quality of answers | None, use the real model |
+
+## What was in the recordings
+
+I recorded nine replies through OpenRouter from two free models: a text, JSON, a tool call, two answers that were cut off, two streams and two errors. These things were not in my handwritten versions:
+
+### The text can be null
+
+I had written an empty string for a reply with a tool call. The real one has `null`:
+
+```json
+{ "finish_reason": "tool_calls", "message": { "content": null, "tool_calls": [ ... ] } }
+```
+
+`message.content.trim()` fails here with a `TypeError`, so the assistant breaks exactly when the model wants to do something.
+
+### An answer can be cut off before it starts
+
+With a limit of 12 tokens, a model that thinks first gave me this:
+
+```json
+{ "finish_reason": "length", "message": { "content": null, "reasoning": "Here's a thinking process:\n\n1.  **Analyze" } }
+```
+
+The status is 200. The tokens are counted. There is no answer at all. A limit that was fine for an older model can produce this after you change to one that thinks. In the interface it is an empty box.
+
+### The stream does not begin with data
+
+The first line of a stream was this:
+
+```text
+: OPENROUTER PROCESSING
+```
+
+A line that starts with a colon is a comment in the [format for server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html), and it is there to keep the connection open. My first client tried to read it as JSON. OpenRouter [documents it](https://openrouter.ai/docs/api/reference/streaming). I had just not thought of it.
+
+### Most of the stream was not text
+
+One stream had 209 events for a single short line. The first **199** contained no visible text, because the model was thinking. A user would see nothing during that time. If your interface shows a spinner until the first event, it will stop too early. More on that side is in [LLM streaming](/blog/sse-vs-websocket-llm-streaming).
+
+### The end comes twice
+
+The reason for the end was in two events. The second one also had the token counts. Code that stops reading at the first `finish_reason` never sees the counts, and the cost report shows zero.
+
+### A tool call arrives in pieces
+
+The first event had the name of the tool and an empty string as input. The input followed later. Code that parses each piece at once fails with the first.
+
+## Cut the recording at the worst places
+
+A recording has one weakness: in a test, it arrives in one piece. A real network cuts it anywhere, in the middle of a JSON text or even in the middle of a letter. In UTF-8, "ż" has two bytes, and "你" has three.
+
+So play the same recording in different sizes. The hardest test sends one byte at a time:
+
+```js
+export function replay({ status, type, body }, size = Infinity) {
+  const bytes = new TextEncoder().encode(body);
+  const stream = new ReadableStream({
+    start(controller) {
+      for (let i = 0; i < bytes.length; i += size) controller.enqueue(bytes.slice(i, i + size));
+      controller.close();
+    },
+  });
+  return new Response(stream, { status, headers: { 'content-type': type } });
+}
+
+for (const size of [Infinity, 1000, 1]) {
+  test(`streamed text, ${size} bytes at once`, async () => {
+    const reply = await readStream(replay(load('stream'), size));
+    assert.equal(reply.content.trim(), 'Zażółć gęślą jaźń. 你好。');
+  });
+}
+```
+
+Reading a stream correctly then needs two things. The decoder must remember half letters, and you must keep the unfinished line for the next round:
+
+```js
+for await (const bytes of response.body) {
+  buffer += decoder.decode(bytes, { stream: true });
+  const lines = buffer.split('\n');
+  buffer = lines.pop();
+  for (const line of lines) readLine(line.trimEnd());
+}
+```
+
+If you use an official SDK, it does this for you. Then you need fewer of these tests, and you still need the ones for `null` and for the cut answer.
+
+One more test costs nothing: cut the recording in half. A stream that breaks off must be an error and not a short answer.
+
+## A recorder in 20 lines
+
+You do not need to copy replies by hand. Wrap `fetch`: if there is a file for this request, play it. If not, call the real API and save the reply, but only when you ask for it.
+
+```js
+export function recorded(dir, realFetch = fetch, record = process.env.LLM_RECORD === '1') {
+  return async (url, options) => {
+    const key = createHash('sha256').update(`${url}\n${options.body}`).digest('hex').slice(0, 16);
+    const file = join(dir, `${key}.json`);
+    if (!existsSync(file)) {
+      if (!record) throw new Error(`No recording for this request (${key}). Run again with LLM_RECORD=1.`);
+      const response = await realFetch(url, options);
+      const body = scrub(await response.text());
+      if (response.status === 429 || response.status >= 500) throw new Error(`Not recorded: ${response.status}`);
+      writeFileSync(file, JSON.stringify({ status: response.status, type: response.headers.get('content-type'), body }));
+    }
+    return replay(JSON.parse(readFileSync(file, 'utf8')));
+  };
+}
+```
+
+Three decisions in it matter:
+
+- **The key is the whole request.** If somebody changes the prompt, there is no file, and the test fails with a clear message. A recorder that matches only the address would play an old answer to a new question, and the test would stay green.
+- **The pipeline never records.** Without the variable, a missing file is an error. Otherwise a forgotten file costs money at every run, and nobody knows why.
+- **Temporary errors are not saved by accident.** My free models were often busy. You do want one recording of a 429, and you want to make it on purpose.
+
+For other languages and for more comfort, there are ready tools, such as [VCR.py](https://vcrpy.readthedocs.io/) for Python or [Polly.JS](https://netflix.github.io/pollyjs/).
+
+## Clean the recordings before you commit them
+
+I nearly published something here. The error replies contained a field that I had not asked for:
+
+```json
+{ "error": { "message": "... is not a valid model ID", "code": 400 }, "user_id": "org_..." }
+```
+
+It is the identifier of the account. It is not a password, and it still does not belong in a public repository.
+
+Go through this list before the first commit:
+
+- **Headers.** Save only the ones that you need. The request has your key in it.
+- **Identifiers** of your account, your organisation and your project.
+- **The question itself.** Use invented messages, never copies from production. If you need real ones, [remove personal data](/blog/pii-redaction-llm-masking) first.
+
+Put the cleaning into the recorder, not into your memory. This is the `scrub` function from the code above:
+
+```js
+/** Removes what must not go into a public repository. */
+export function scrub(text) {
+  return text
+    .replace(/(\\?"(?:user_id|organization|account_id)\\?"\s*:\s*\\?")[^"\\]+/g, '$1removed')
+    .replace(/\b(sk|key|org|proj)[-_][A-Za-z0-9_-]{12,}/g, '$1-removed');
+}
+```
+
+Write a test for it, and still look at the first files with your own eyes. A pattern finds only what you expected.
+
+## When recordings get old
+
+A recording shows how the API behaved on one day. It cannot tell you that the API has changed. Two habits help:
+
+1. Write the date into the file.
+2. Once a week, send the same requests to the real API and check only the **shape**: the same fields, the same types. The text will be different, and that is fine.
+
+And do not turn recordings into tests of quality. A test that expects the recorded text word for word checks that a file has not changed. It says nothing about the next answer.
+
+## When a handwritten reply is better
+
+- **For rare events** that you cannot produce when you want: a broken connection, a strange status, an error in the middle of a stream. Take a recording and change it.
+- **For your own logic.** A recorded reply of 90 KB makes a test of a retry harder to read.
+- **At the start,** when you do not have access yet. Replace the replies as soon as you do.
+
+The simple rule: invent the situations, and do not invent the format.
+
+## Where to begin
+
+Record six replies this week: a text, a tool call, a cut answer, a stream with text, a stream with a tool call, and an error. Run them through your client, once in one piece and once byte by byte. Every failure you see is one that your users will not.
+
+The client, its first version, the recorder and all recordings are in the [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/llm-testing).
+
+## References
+
+### Sources
+
+- [Client, recorder and recordings for this article](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/llm-testing)
+- [HTML standard: server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html)
+- [OpenRouter: streaming](https://openrouter.ai/docs/api/reference/streaming)
+- [MDN: TextDecoder.decode](https://developer.mozilla.org/en-US/docs/Web/API/TextDecoder/decode)
+
+### Further Reading
+
+- [VCR.py](https://vcrpy.readthedocs.io/)
+- [Polly.JS](https://netflix.github.io/pollyjs/)
+
+---
+
+~Seb 👊

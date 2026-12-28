@@ -1,0 +1,212 @@
+---
+title: 'LLM Testing: What You Can Test Without the Model'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'testing', 'nodejs', 'unit-tests', 'ai-development']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'LLM testing starts with the code around the model. I put 24 mistakes into an assistant: ordinary tests caught all 21 in the code, in 64 ms and for free.'
+---
+
+LLM testing should start without the LLM. Most of an AI feature is ordinary code: it searches, cuts the text to size, checks the reply, runs tools, repeats failed calls and counts the cost. All of that can be tested in milliseconds, with a fake model that returns what you tell it to.
+
+I wanted to know how far this goes. I wrote a small support assistant, 25 tests without a model, and then put **24 mistakes** into it, one at a time. The tests caught all 21 mistakes in the code. They caught none of the 3 mistakes in the prompt.
+
+So you need both kinds of tests, and you now know the border between them. This article shows what to test on the cheap side.
+
+This is part 1 of a two-part series. Part 2 compares [handwritten fakes with recorded replies](/blog/mock-llm-recorded-responses).
+
+## Why bother, when the model is the risky part?
+
+Because the worst damage often does not come from the model. Look at some of the mistakes that I put in:
+
+- The search ignores the rights of the user.
+- The refund tool accepts the order of another customer.
+- A repeated call pays the money twice.
+- The code shows half an answer, because nobody looked at the reason why the model stopped.
+
+A better model fixes none of these. And a test with a real model would hardly find them, because on a normal day the model behaves well and asks for the right order.
+
+There is a second reason. Tests with a model cost money, take seconds and sometimes [fail by chance](/blog/flaky-llm-tests-ci). When such a test is red, you want to be sure that the code around the model is not the cause.
+
+## Make the model a parameter
+
+The whole trick is one decision: the function does not import the model. It gets it from outside, together with everything else that touches the world.
+
+```js
+/**
+ * Answers one question.
+ * @param {string} question
+ * @param {object} deps callModel, search, sleep, log, user, orders and payments.
+ */
+export async function ask(question, deps) {
+  const { kept, messages } = buildMessages(question, await deps.search(question, deps.user));
+  // ...
+}
+```
+
+`callModel` returns a small object of your own: `content`, `toolCalls`, `finish` and `usage`. It is not the reply of the provider. The translation from one to the other lives in a separate file, and part 2 is about that file.
+
+`sleep` is on the list too. Without it, a test of three retries would wait for real seconds.
+
+## A fake model in ten lines
+
+The fake plays a list of replies and remembers what it was asked:
+
+```js
+const says = (data) => ({ content: JSON.stringify(data), toolCalls: [], finish: 'stop', usage });
+const wants = (name, input) => ({ content: '', toolCalls: [{ id: 'call-1', name, input }], finish: 'tool_calls', usage });
+
+function setup(...replies) {
+  const seen = { requests: [], refunds: [], sleeps: [] };
+  const callModel = async (request) => {
+    seen.requests.push(structuredClone(request));
+    const reply = replies.length > 1 ? replies.shift() : replies[0];
+    if (reply instanceof Error) throw reply;
+    return reply;
+  };
+  return { seen, deps: { callModel /* and the other fakes */ } };
+}
+```
+
+The `structuredClone` is there for a reason. The assistant adds messages to the same list later, so without a copy, the test would see the final state and not what the model received at that moment.
+
+You do not need a library for this. If you use the AI SDK, it has a [ready-made mock model](https://ai-sdk.dev/docs/ai-sdk-core/testing) that works in the same way.
+
+## What to test
+
+### 1. What goes to the model
+
+You cannot test whether a prompt is good this way. You can test whether it is complete:
+
+- the question is in it, and the passages are numbered from one,
+- passages that do not fit are left out from the end, not from the start,
+- the search was called with the rights of this user,
+- when the search finds nothing, the model is not asked at all.
+
+The last one is my favourite. It saves money, and it removes one common reason for invented answers.
+
+### 2. What comes back
+
+Collect the ugly replies in a table, and add a line each time you meet a new one in production:
+
+```js
+for (const [name, content] of Object.entries({
+  'text instead of JSON': 'It is 30 days.',
+  'an empty answer': '{"answer": " ", "sources": [1]}',
+  'no source': '{"answer": "30 days", "sources": []}',
+  'a source that does not exist': '{"answer": "30 days", "sources": [3]}',
+  'source number zero': '{"answer": "30 days", "sources": [0]}',
+})) {
+  test(`rejects ${name}`, () => assert.equal(readReply(content, passages), null));
+}
+```
+
+A [schema on the side of the provider](/blog/llm-structured-output) prevents the first line. It does not know that you sent only two passages and that a third cannot exist.
+
+### 3. Tools
+
+This is where tests are worth the most, because tools change something. Test the tool **without** the model, as if an attacker had written the input:
+
+| The model asks for | Expected |
+|---|---|
+| A refund for the order of another customer | "order not found" |
+| More than was paid and not yet returned | "more than was paid" |
+| More than the limit | "needs a person" |
+| A negative amount | "invalid input" |
+| An amount as text | "invalid input" |
+
+In every case, also check that **no payment happened**. An error message next to a finished payment is not a success.
+
+Then test the way back: does the model receive the result, and does the assistant go on after a tool that does not exist? The messages for such errors are a subject of [their own](/blog/llm-tool-call-errors).
+
+### 4. When things go wrong
+
+| Situation | Expected |
+|---|---|
+| 429, then 503, then a good reply | An answer, and two pauses of growing length |
+| 500 every time | The fallback text after three tries |
+| 400 | The fallback text after **one** try |
+| The answer was cut off | The fallback text, not half an answer |
+| The model calls tools forever | A stop after four steps |
+
+With a real model you would wait a long time for these situations. With a fake, each is one line.
+
+### 5. The bill and the log
+
+Add up the tokens of all calls, not only of the last one. It is a small mistake that makes a feature look half as expensive as it is. Check also that the log says *why* the assistant gave up: nothing found, cut off, not usable, too many steps. You will need these reasons on the first bad day.
+
+## The test of the tests
+
+How do you know that your tests are any good? Break the code on purpose and see if they notice. This is called mutation testing. Tools can do it automatically, and for a small module a list of your own is enough:
+
+```js
+['refunds the order of another customer', ' || order.userId !== user.id', ''],
+['shows half an answer', "if (reply.finish === 'length') return giveUp('cut off');", ''],
+```
+
+Each line has a name, a piece of code and what replaces it. The script changes one thing, runs all tests, and expects them to fail.
+
+| Kind of mistake | Caught |
+|---|---|
+| In the code | 21 of 21 |
+| In the prompt | 0 of 3 |
+
+I wrote the code, the tests and the mistakes, so 21 of 21 is not a surprise and not a law. The value is in the method. If one of your own mistakes survives, you have found a missing test. It is also a good check for tests that [an agent has written](/blog/test-driven-agentic-development-guide), because those often look complete and assert little.
+
+## The border
+
+These are the three mistakes that nobody noticed:
+
+- The rule "use only the passages" was gone from the prompt.
+- The rule against instructions inside the passages was gone.
+- The prompt asked for a field called `reply`, while the code reads `answer`.
+
+A fake model does not read the prompt. It answers the same way whatever you write there. For the first two you need a real model and a fixed set of cases, as in [LLM regression testing](/blog/llm-regression-testing-ci).
+
+The third one can still be caught for free. Take the example from the prompt and give it to your own parser:
+
+```js
+test('the example in the prompt is a reply that the parser accepts', () => {
+  const rules = buildMessages('q', [{ id: 'p', text: 'text' }]).messages[0].content;
+  const example = rules.match(/Reply with JSON: (\{.*\})/)[1]
+    .replace('string or null', '"text"')
+    .replace('[numbers of passages]', '[1]');
+  assert.ok(readReply(example, [{ id: 'p' }]));
+});
+```
+
+Even better, create that part of the prompt from the same schema that checks the reply. Then the two cannot drift apart.
+
+**Do not test that the prompt contains a certain sentence.** Such a test copies the prompt into a second file. It fails at every improvement and says nothing about quality.
+
+## How many of which tests?
+
+A rough order that works for me:
+
+1. **Many tests without a model.** They run at every save. My 25 took 64 ms.
+2. **Some tests with recorded replies.** They check the translation from the provider's format. They also run at every save.
+3. **One set of cases with the real model.** It runs when the prompt, the model or the search changes.
+4. **One call against the real service** before a release, to see that the key, the address and the model name are right.
+
+If you have nothing yet, start with the tools and with the reading of replies. These two hold the mistakes that cost money.
+
+The assistant, all tests and the script with the mistakes are in the [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/llm-testing).
+
+## References
+
+### Sources
+
+- [Assistant, tests and mistakes for this article](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/llm-testing)
+- [AI SDK: testing](https://ai-sdk.dev/docs/ai-sdk-core/testing)
+- [Node.js test runner](https://nodejs.org/api/test.html)
+
+### Further Reading
+
+- [Stryker: what is mutation testing?](https://stryker-mutator.io/docs/)
+- [Martin Fowler: Mocks Aren't Stubs](https://martinfowler.com/articles/mocksArentStubs.html)
+
+---
+
+~Seb 👊

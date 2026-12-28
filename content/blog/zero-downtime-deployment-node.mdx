@@ -90,9 +90,20 @@ If you use one address for both, a normal stop looks like a failure, and the pla
 
 ## The same in Kubernetes
 
-Kubernetes replaces containers in the right order when you have a readiness probe. It also has the same gap at the end: it sends `SIGTERM` and removes the pod from the list of addresses [at the same time](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/). The news needs a moment to reach every machine, and until then new requests still come. When I [updated a service on a small cluster](/blog/kubernetes-vs-docker-compose), 72 of 2,200 requests failed with probes alone, and none with a pause before the stop.
+Kubernetes replaces containers in the right order when you have a readiness probe. It also has the same gap at the end: it sends `SIGTERM` and removes the pod from the list of addresses [at the same time](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/). The news needs a moment to reach every machine, and until then new requests still come.
 
-The wait can be written in the configuration instead of the code, with a hook that runs before `SIGTERM`:
+I updated the same service on a small k3s cluster with two pods, a readiness probe and 100 requests a second, twice for each way:
+
+| Reaction to the stop | Failed of 2,400 |
+|---|---|
+| Close at once | 31 and 65 |
+| `preStop` pause of 5 s, then close | **0** and **0** |
+| "Not ready", wait 4 s, close | **0** and **0** |
+| No handler for `SIGTERM` | 0 and 0 |
+
+The last row looks like a joke, and it has a reason. The process ignores the signal and goes on answering, until Kubernetes kills it after 30 seconds. By then no new requests come. You pay with 30 slow seconds for every pod, and work that is still running at the end is cut off. With my load balancer above, the same service lost about 100 requests, because its `/ready` never said no.
+
+The pause can be written in the configuration instead of the code, with a hook that runs before `SIGTERM`:
 
 ```yaml
 spec:
@@ -119,7 +130,7 @@ Three details matter:
 - `terminationGracePeriodSeconds` covers the hook and the shutdown together. The default is 30 seconds. After that the process is killed.
 - `maxUnavailable: 0` means that no old pod leaves before a new one is ready. The default of 25% can remove one earlier when you have four or more.
 
-If Kubernetes is not your platform yet, a load balancer and two containers do the same job. The article linked above has a short script for Docker Compose.
+If Kubernetes is not your platform yet, a load balancer and two containers do the same job. There is a short script for it in [Kubernetes vs Docker Compose](/blog/kubernetes-vs-docker-compose).
 
 ## The database: two versions at once
 
