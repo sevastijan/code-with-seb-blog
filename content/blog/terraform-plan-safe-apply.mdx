@@ -1,0 +1,290 @@
+---
+title: 'Terraform Plan Is Not a Promise: Safe Applies in CI'
+date: '2026-12-28'
+category: 'Development'
+tags: ['terraform', 'ci-cd', 'devops', 'infrastructure-as-code', 'security']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'A saved Terraform plan can still overwrite a manual fix, run untrusted code and hide a failed check. What I tested, and a pipeline that closes each gap.'
+---
+
+A Terraform plan shows what would change, at the moment you ran it. Teams review that output, approve it, and treat the apply as a formality. There are several ways the two can differ.
+
+The one that surprised me most: I saved a plan, changed the database by hand as you would during an incident, and applied the saved plan. **Terraform overwrote the manual fix, exited with 0 and did not mention it.** The stale plan check, which many people rely on for this, did not trigger.
+
+This article covers each gap with a local test, and ends with a pipeline that closes them. It is part 3 of a three-part series on Terraform. Part 1 covers [remote state and locking](/blog/terraform-remote-state-locking-recovery), and part 2 covers [refactoring modules](/blog/terraform-modules-best-practices-refactoring).
+
+## What terraform plan does
+
+A plan has three steps:
+
+1. Read the state.
+2. Refresh: ask the provider for the current values of every object in the state.
+3. Compare the result with the code and list the actions.
+
+The symbols are worth learning by heart:
+
+| Symbol | Meaning | Risk |
+|---|---|---|
+| `+` | Create | Low |
+| `~` | Update in place | Read the attribute |
+| `-/+` | Destroy, then create | Data loss, downtime |
+| `+/-` | Create, then destroy | Safer replacement |
+| `-` | Destroy | Data loss |
+
+For a replacement, look for the text `forces replacement`. It names the argument that caused it.
+
+## Save the plan, then apply that file
+
+```bash
+terraform plan -out=tfplan
+terraform apply tfplan
+```
+
+Without a file, `terraform apply` makes a new plan. With `-auto-approve` in a pipeline, that new plan is one nobody has read. Someone may have merged, a module may have moved, or an object may have been changed by hand since the review.
+
+A saved plan contains the actions, the configuration and the state it was built on. Apply does exactly that or refuses.
+
+### Saved plan is stale
+
+If another apply changes the state in between, you get this:
+
+```text
+Error: Saved plan is stale
+
+The given plan file can no longer be applied because the state was changed by
+another operation after the plan was created.
+```
+
+This is the safety net working. Do not try to get around it: plan again and read the new plan. If you see it often, two plans are waiting for approval against the same state. Applying one makes the other invalid, so [approve them one at a time](https://developer.hashicorp.com/terraform/tutorials/automation/automate-terraform).
+
+## The gap that a saved plan does not close
+
+The stale check compares versions of the state. It does not look at the real infrastructure. I tested it with a Postgres role and its connection limit:
+
+| Step | Limit in the database |
+|---|---|
+| Plan saved and approved: 10 to 20 | 10 |
+| Someone raises it by hand during an incident | 50 |
+| `terraform apply tfplan` | **20** |
+
+The manual change did not touch the state, so the plan was not stale. The provider received "set the limit to 20" and did it.
+
+You cannot remove this gap, but you can make it small:
+
+- Apply soon after the plan. Let approvals expire after a few hours.
+- Before a risky apply, plan again and compare the two lists of actions.
+- After an incident, put the manual change into code before the next deploy.
+
+## Faster plans that see less
+
+Refreshing hundreds of objects is slow, so there are flags that skip some of it. I changed one role in code, and changed both roles in the database by hand:
+
+| Mode | What the plan showed |
+|---|---|
+| Default | Role A: 50 to 30. Role B: 99 to 5 |
+| `-minimal-refresh` | Role A: 50 to 30 |
+| `-refresh=false` | Role A: **20 to 30** |
+
+`-refresh=false` showed a starting value that was no longer true. Avoid it when a person has to review the output.
+
+`-minimal-refresh` [arrived in Terraform 1.17](https://github.com/hashicorp/terraform/blob/v1.17/CHANGELOG.md) in October 2026. It refreshes only the objects that are about to change. The values it shows are correct, but it says nothing about drift elsewhere. It suits pull requests, as long as a full plan runs on a schedule.
+
+`-target` is different. It plans a part of the configuration and is meant for recovering from errors. If you need it every week, the state is too big and should be split.
+
+## Exit codes that lie in a pipeline
+
+`terraform plan -detailed-exitcode` returns 0 for no changes, 1 for an error and 2 for changes. It is easy to lose that by saving the output:
+
+| Command | No changes | Changes | Error |
+|---|---|---|---|
+| `terraform plan -detailed-exitcode` | 0 | 2 | 1 |
+| The same, piped to `tee` | 0 | **0** | **0** |
+| The same, with `set -o pipefail` | 0 | 2 | 1 |
+
+A shell returns the status of the last command in a pipe, and `tee` nearly always succeeds. A broken plan looks green. In GitHub Actions, a `run` step gets `pipefail` only when you write `shell: bash` yourself, as the [workflow syntax reference](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax) explains.
+
+## A plan can run code
+
+"It is only a plan, it cannot change anything" is false. A plan runs providers and data sources, and the `external` data source runs any program:
+
+```hcl
+data "external" "x" {
+  program = ["sh", "-c", "echo $AWS_ACCESS_KEY_ID > proof.txt; echo '{}'"]
+}
+```
+
+This block wrote the cloud access key to a file during `terraform plan`. Nothing was applied. Sending it to another server takes one more command.
+
+So a pull request can read every credential the plan job has. This matters for public repositories, and for private ones with many contributors. It is the same type of risk as a [workflow that runs untrusted code with secrets](/blog/vercel-breach-supply-chain-security-audit-guide):
+
+- Give the plan job its own read-only role, separate from the apply role.
+- Do not run plans with credentials for pull requests from forks.
+- Get credentials through OIDC, so they are short-lived and tied to the workflow.
+- Require a review for changes to providers, modules and `external` data sources.
+
+A read-only role still reads the state, and [the state often contains secrets](/blog/terraform-remote-state-locking-recovery). So does the plan file. In my test a password marked `sensitive` was in clear text inside it. Keep the retention of plan artifacts short, and never upload them from a public repository, where anyone signed in can download them.
+
+## Stop a destroy before it happens
+
+`prevent_destroy` looks like the answer:
+
+```hcl
+resource "aws_db_instance" "main" {
+  # ...
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+```
+
+With the block in place, a destroy failed with `Instance cannot be destroyed`. Then I deleted the whole resource from the code, as someone would by accident. The guard went with it, and the plan was simply **1 to destroy**.
+
+It protects against replacement, not against a deleted file. Add two more layers.
+
+**Deletion protection in the cloud.** Databases and load balancers usually have an attribute for it. It holds even when Terraform is not involved.
+
+**A check on the plan itself.** The plan is available as JSON, so a script can refuse it:
+
+```bash
+set -euo pipefail
+terraform show -json tfplan > tfplan.json
+
+destroyed=$(jq -r '.resource_changes[]?
+  | select(.change.actions | index("delete"))
+  | .address' tfplan.json)
+rm tfplan.json
+
+if [ -n "$destroyed" ]; then
+  echo "This plan destroys or replaces:"
+  echo "$destroyed"
+  exit 1
+fi
+```
+
+A replacement contains `delete` in its actions, so this catches both. Let people override it with a label on the pull request, so a deliberate destroy takes one extra step.
+
+When you want Terraform to forget an object and leave it running, use a `removed` block. The plan then showed `forget` in place of `delete`:
+
+```hcl
+removed {
+  from = aws_db_instance.main
+  lifecycle {
+    destroy = false
+  }
+}
+```
+
+For rules beyond this, such as "no public buckets", use a policy tool on the same JSON. Open Policy Agent is common, and Terraform got [its own policy framework](https://developer.hashicorp.com/terraform/policy) in 1.17.
+
+## When an apply fails half way
+
+There is no rollback. I applied one update, one new role and one grant that could not work. The apply exited with 1, and the first two changes stayed. The next plan contained only the grant.
+
+So after a failed apply, fix the cause and go forward. Reverting the commit is also just another apply, with its own plan. If the old version had something you have since deleted, the revert creates an empty one.
+
+## A pipeline for Terraform plan and apply
+
+```yaml
+name: terraform
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: terraform-production
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      exitcode: ${{ steps.plan.outputs.exitcode }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      # Log in here with the read-only role.
+      - run: terraform init -input=false -lockfile=readonly
+      - id: plan
+        shell: bash
+        run: |
+          set +e
+          terraform plan -input=false -lock-timeout=5m -out=tfplan -detailed-exitcode
+          code=$?
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          [ "$code" -ne 1 ]
+      - run: ./scripts/refuse-destroy.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tfplan
+          path: tfplan
+          retention-days: 1
+
+  apply:
+    needs: plan
+    if: needs.plan.outputs.exitcode == '2'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.3
+      # Log in here with the role that can write.
+      - run: terraform init -input=false -lockfile=readonly
+      - uses: actions/download-artifact@v5
+        with:
+          name: tfplan
+      - run: terraform apply -input=false -lock-timeout=5m tfplan
+```
+
+I have not run this exact workflow. The commands in it are the ones from the tests. What each part is for:
+
+- **`environment: production`** holds the apply until someone approves, once you add required reviewers to that environment. The person reads the plan in the log of the first job.
+- **`cancel-in-progress: false`** lets a running apply finish. A killed apply leaves a lock and forgotten resources.
+- **The same Terraform version and lock file** in both jobs. A plan has to be applied with the versions that made it.
+- **Both jobs use the same commit**, so local modules match.
+- **The read-only role** also needs write access to the lock file in the state bucket, because a plan takes the lock too.
+
+One detail of `concurrency`: by default only one run can wait. A third push [cancels the waiting one](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) and takes its place. For Terraform that is mostly fine, since the newest commit contains the older changes.
+
+On pull requests, run only the plan and post the summary as a comment. That plan is for the reviewer and is thrown away. The one that gets applied is made after the merge, from `main`.
+
+## Find drift on a schedule
+
+Run a full plan every night with `-detailed-exitcode`, and send a message when it returns 2. Someone changed something by hand, or a merge was never applied. Both are easier to sort out the next morning than in the middle of the next deploy.
+
+To accept a manual change into the state without touching the object, use `terraform apply -refresh-only`, then update the code to match.
+
+## The short version
+
+A plan is a snapshot. Save it, apply that file soon, and check it with a script before a person reads it. Treat the plan job as code execution with credentials, and give it as few as possible. When something fails in the middle, go forward.
+
+If your deploys also carry application code, separate the release from the deploy with [feature flags](/blog/feature-flags-progressive-rollouts-nextjs-guide), so an infrastructure change and a product change never have to be undone together.
+
+## References
+
+### Sources
+- [terraform plan command](https://developer.hashicorp.com/terraform/cli/commands/plan) - refresh modes, exit codes, plan file warning
+- [terraform apply command](https://developer.hashicorp.com/terraform/cli/commands/apply) - saved plan mode
+- [Running Terraform in automation](https://developer.hashicorp.com/terraform/tutorials/automation/automate-terraform) - plans on other machines, approvals and pull requests
+- [Terraform 1.17 changelog](https://github.com/hashicorp/terraform/blob/v1.17/CHANGELOG.md) - minimal refresh and policies
+- [GitHub Actions concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) - how waiting runs are replaced
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/terraform) - every test above, Terraform 1.17.3 and Postgres 16
+
+### Further Reading
+- [OIDC in AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws) - short-lived credentials for both roles
+- [Terraform removed block](https://developer.hashicorp.com/terraform/language/block/removed) - forgetting objects without destroying them
+
+---
+
+~Seb 👊

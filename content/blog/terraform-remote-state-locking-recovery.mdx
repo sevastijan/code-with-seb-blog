@@ -1,0 +1,234 @@
+---
+title: 'Terraform Remote State: Locks, Crashes and Leaked Secrets'
+date: '2026-12-28'
+category: 'Development'
+tags: ['terraform', 'infrastructure-as-code', 'devops', 'aws', 'security']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Terraform remote state shares the file, but locking is off by default on S3. I raced two applies, killed runs half way, and searched the state for passwords.'
+---
+
+Terraform remote state moves the state file from your laptop to a shared place, usually an S3 bucket. That solves sharing. It does not switch on locking, it does not protect you from a killed run, and it does not hide the passwords inside the file.
+
+I tested all three on a local S3 server. Two people applied the same change at the same moment, 12 times. Without a lock, both runs reported success every time, and **six servers existed while the state knew about three**. The other three were running with nobody managing them.
+
+This is part 1 of a three-part series on Terraform. Part 2 covers [changing modules without destroying resources](/blog/terraform-modules-best-practices-refactoring), and part 3 covers [the gap between plan and apply](/blog/terraform-plan-safe-apply).
+
+## What the state file does
+
+State is a JSON file that links each block in your code to a real object. `aws_instance.web` in the code is `i-0abc...` in the cloud, and the state is the only place that says so.
+
+That gives you two rules:
+
+- An object missing from the state does not exist for Terraform. It will create a second one.
+- Whoever writes the state last decides what Terraform believes.
+
+Each state also carries a `lineage`, an id created once, and a `serial`, a number that grows with every write. Both matter when you restore a backup.
+
+## A backend that is safe to share
+
+```hcl
+terraform {
+  backend "s3" {
+    bucket       = "example-tfstate"
+    key          = "shop/production/terraform.tfstate"
+    region       = "eu-central-1"
+    encrypt      = true
+    use_lockfile = true
+  }
+}
+```
+
+`use_lockfile` [defaults to false](https://developer.hashicorp.com/terraform/language/backend/s3). Leave it out, and you have shared state with no lock and no warning.
+
+Older guides add a DynamoDB table for locking. Native S3 locking became [generally available in Terraform 1.11](https://github.com/hashicorp/terraform/blob/v1.11/CHANGELOG.md), and the DynamoDB arguments are deprecated and will be removed in a future minor version. To migrate, set both for a while. Terraform then takes both locks, so colleagues on the old configuration are still respected. Remove `dynamodb_table` when everybody has the new one.
+
+Turn on versioning for the bucket as well. It is your undo button, and you will see it work below.
+
+To move an existing local state, add the backend block and run `terraform init -migrate-state`. In my test the next plan showed no changes. The old `terraform.tfstate` file stayed on disk, so delete it once you have checked the new one.
+
+## What happens without a lock
+
+The configuration creates three servers. Two people run `apply` at the same time, from the same code.
+
+| Backend | Servers that exist | Servers in the state | Exit codes |
+|---|---|---|---|
+| No lock | **6** | 3 | 0 and 0, 12 of 12 |
+| `use_lockfile = true` | 3 | 3 | 0 and 1, 12 of 12 |
+| `use_lockfile = true` and `-lock-timeout=60s` | 3 | 3 | 0 and 0, 12 of 12 |
+
+Both runs read an empty state, both created three servers, and the second write replaced the first. Nothing in either output hints at a problem.
+
+With the lock, the second person gets an error that names the first:
+
+```text
+Error: Error acquiring the state lock
+
+Lock Info:
+  ID:        29cae66d-4f87-d485-de4e-6dacd0dbcb95
+  Path:      tfstate/app/terraform.tfstate
+  Operation: OperationTypeApply
+  Who:       root@vm
+```
+
+In a pipeline, add `-lock-timeout=60s` or more. The second run waits, plans again on the new state, finds nothing to do and passes.
+
+## What happens when a run is killed
+
+A pipeline can die in the middle of an apply: a timeout, a cancelled job, a runner that disappears. I created ten servers one by one and stopped Terraform after the fifth, six times for each signal.
+
+| How it stopped | Servers that exist | In the state | Lock left behind | Next plan creates |
+|---|---|---|---|---|
+| `SIGINT`, as with Ctrl+C | 5 | 5 | No | 5 |
+| `SIGKILL` | 5 | **0** | **Yes** | **10** |
+
+An interrupt is safe. Terraform finishes what it started, saves the state and releases the lock. A kill loses everything since the last save.
+
+On longer runs Terraform saves from time to time. I killed an apply of 40 servers after about 30 seconds, and the state held 21 of the 30 that existed. The save happened at around the 20 second mark, and the nine servers created after it were lost.
+
+**The next plan after a kill is dangerous.** It offers to create ten servers, five of which are already running. Resources with a unique name will fail with "already exists". The others will quietly double.
+
+This matters in CI. When you cancel a GitHub Actions job, the runner [sends `SIGINT`, then `SIGTERM` after 7.5 seconds, and kills the process 2.5 seconds later](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation). The signals go to the shell of the step, not directly to Terraform. A database that takes ten minutes to create does not fit in ten seconds anyway. Do not cancel an apply job, and give it a generous timeout.
+
+## Error acquiring the state lock: what to do
+
+After a kill, every later plan and apply fails with the lock error, because the lock file is still in the bucket. Work through this in order:
+
+1. Read `Who` and `Created` in the error. If a run is still active, wait for it.
+2. If the run is dead, find its log and note what it managed to create.
+3. Release the lock with the id from the error: `terraform force-unlock 29cae66d-4f87-d485-de4e-6dacd0dbcb95`
+4. Run `terraform plan` and compare the resources it wants to create with that log.
+5. Import the ones that already exist, and only then apply.
+
+Step 3 is where people stop. Removing the lock makes the error disappear, and the next apply creates the duplicates.
+
+## Bring back an object the state has lost
+
+Since Terraform 1.5 you can write the import as code and see it in a plan first:
+
+```hcl
+import {
+  to = aws_instance.web
+  id = "i-0abc1234def567890"
+}
+```
+
+In the lab I removed one of three servers from the state. The plan wanted to create a new one. With the `import` block it changed to this:
+
+```text
+Plan: 1 to import, 0 to add, 1 to change, 0 to destroy.
+```
+
+Check that the "to add" count matches your expectation, apply, and delete the block afterwards.
+
+## Restore a deleted or broken state
+
+I deleted the state object from the bucket. The next plan wanted to create all three servers again, as if nothing had ever existed.
+
+With versioning on, a delete only adds a marker on top. Removing the marker brings the file back, and the plan showed no changes:
+
+```bash
+aws s3api list-object-versions --bucket example-tfstate \
+  --prefix shop/production/terraform.tfstate
+
+aws s3api delete-object --bucket example-tfstate \
+  --key shop/production/terraform.tfstate --version-id MARKER_ID
+```
+
+For a state that is present but wrong, `terraform state push` uploads a local copy. It refuses two mistakes:
+
+- An older copy: `cannot import state with serial 1 over newer state with serial 2`
+- A copy from another project: `cannot import state with lineage ... over unrelated state`
+
+The `-force` flag skips both checks. An older state has forgotten every object created since, so a forced push puts you back in the "missing from the state" situation. Plan straight after it.
+
+## Secrets in Terraform state
+
+I passed a database password as a variable marked `sensitive`, created a Postgres role with it, and searched for it in every file.
+
+| Place | `sensitive = true` | Ephemeral variable and write-only argument |
+|---|---|---|
+| `terraform show` on the plan | Hidden | Not there |
+| Plan file | **Clear text** | Not there |
+| `terraform show -json` | **Clear text** | Not there |
+| State file | **Clear text** | Not there |
+
+`sensitive` only hides the value on the screen. Encryption on the bucket does not change this either, because anyone allowed to read the object gets it decrypted.
+
+The fix is to never hand the value to the state. Ephemeral values arrived in Terraform 1.10 and write-only arguments in 1.11:
+
+```hcl
+variable "password" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+
+resource "postgresql_role" "app" {
+  name                = "app"
+  login               = true
+  password_wo         = var.password
+  password_wo_version = "1"
+}
+```
+
+I logged in with that password afterwards, so the role really received it. Terraform cannot see that a write-only value changed. To rotate the password, change the value and the version number together.
+
+The provider has to support this for each argument. In the AWS provider, look for names that end in `_wo`, such as [`password_wo` on `aws_db_instance`](https://developer.hashicorp.com/terraform/language/manage-sensitive-data/ephemeral). Where there is no such argument, let the cloud generate the password and keep it in its own secret store, or treat the state as a secret.
+
+A password that has been in a state file is also in every old version of that file. Moving to a write-only argument does not clean those up, so rotate it.
+
+## Sharing outputs without sharing the state
+
+A common way to connect two projects is the `terraform_remote_state` data source. The other team reads one output, such as a hostname.
+
+In my test only that output appeared in the reader's own state. But to get it, the reader needs permission to open the whole file, and the password was in there. The [documentation](https://developer.hashicorp.com/terraform/language/state/remote-state-data) says this openly: anyone who can read the outputs can read the full snapshot.
+
+If the other project belongs to the same people, that is fine. Otherwise publish the value somewhere made for sharing, such as SSM Parameter Store or DNS, and let the other side read it from there.
+
+## How to split the state
+
+One state for everything is slow, and one mistake can reach everything. One state for each resource is a web of dependencies. Split along these lines:
+
+- **Environment.** Production and staging never share a state.
+- **Rate of change.** The network changes twice a year and the application every day.
+- **Permissions.** If two groups need different access, they need different files.
+
+Use a separate `key` for each, and separate buckets or accounts for production. The lock covers one state, so smaller states also mean less waiting.
+
+## A checklist for remote state
+
+1. `use_lockfile = true` in every S3 backend, and versioning on every state bucket.
+2. `-lock-timeout` in every pipeline.
+3. Apply jobs are never cancelled automatically.
+4. Read access to the state is limited like access to a password store.
+5. New secrets go through write-only arguments.
+6. Somebody has practised a restore from an old version once.
+
+Item 6 takes ten minutes in a test bucket. The [lab for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/terraform) runs all of this locally without a cloud account, so you can practise there too.
+
+## The short version
+
+Remote state gives a team one shared file. Locking, recovery and secrecy are separate decisions, and on S3 the default for locking is off. A killed run also has the same shape as any other process that dies [between a side effect and its record](/blog/langgraph-checkpointer-durability-postgres): the work is done, and nobody wrote it down.
+
+Next is the code itself. Moving a resource into a module can delete it, and [part 2](/blog/terraform-modules-best-practices-refactoring) shows how to prevent that. For the pipeline around it, see [optimizing CI/CD pipelines](/blog/optimizing-cicd-pipelines-dx-deploy-times-guide).
+
+## References
+
+### Sources
+- [Terraform S3 backend](https://developer.hashicorp.com/terraform/language/backend/s3) - locking options, permissions, DynamoDB deprecation
+- [Terraform state locking](https://developer.hashicorp.com/terraform/language/state/locking) - when locks are taken and what force-unlock is for
+- [Terraform 1.11 changelog](https://github.com/hashicorp/terraform/blob/v1.11/CHANGELOG.md) - S3 native locking and write-only arguments
+- [Ephemeral values in resources](https://developer.hashicorp.com/terraform/language/manage-sensitive-data/ephemeral) - ephemeral resources and write-only arguments
+- [The terraform_remote_state data source](https://developer.hashicorp.com/terraform/language/state/remote-state-data) - access to the full snapshot
+- [GitHub Actions workflow cancellation](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation) - signals and timing
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/terraform) - Terraform 1.17.3 against a local S3 server and Postgres 16
+
+### Further Reading
+- [Terraform import blocks](https://developer.hashicorp.com/terraform/language/import) - importing many objects and generating configuration
+- [S3 versioning](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html) - how delete markers work
+
+---
+
+~Seb 👊

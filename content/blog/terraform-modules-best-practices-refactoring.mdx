@@ -1,0 +1,235 @@
+---
+title: 'Terraform Modules Best Practices: Refactor Without Destroying'
+date: '2026-12-28'
+category: 'Development'
+tags: ['terraform', 'infrastructure-as-code', 'devops', 'testing', 'refactoring']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Most Terraform modules best practices are about folders. These are about the plan: which module changes destroy resources, and how to pin and test a module.'
+---
+
+The Terraform modules best practices that matter most are the ones that keep a harmless edit from deleting something. Folder layout is easy to fix later. A replaced database is not.
+
+I made the common module changes one at a time and counted what each plan wanted to do. Moving three resources into a module, with no other change, produced **3 to add and 3 to destroy**. Removing one name from a list of five replaced the other four. Both have a fix of a few lines.
+
+This is part 2 of a three-part series on Terraform. Part 1 covers [remote state, locks and secrets](/blog/terraform-remote-state-locking-recovery), and part 3 covers [plan and apply in a pipeline](/blog/terraform-plan-safe-apply).
+
+## Why a refactor can destroy resources
+
+Terraform knows a resource by its address: `aws_instance.web`, or `module.shop.aws_instance.web`. The state links that address to a real object.
+
+Change the address, and Terraform sees two unrelated facts. The old address is gone from the code, so its object must be destroyed. A new address has appeared, so an object must be created. It cannot guess that you meant the same thing.
+
+These edits change an address:
+
+- moving a resource into or out of a module
+- renaming a resource or a module
+- switching between `count` and `for_each`
+- changing an index or a key
+
+## Moved blocks: rename without destroying
+
+A `moved` block tells Terraform that an address is new and the object is old:
+
+```hcl
+module "fleet" {
+  source = "./fleet"
+}
+
+moved {
+  from = aws_instance.server
+  to   = module.fleet.aws_instance.server
+}
+```
+
+| Change | Without `moved` | With `moved` |
+|---|---|---|
+| Extract three resources into a module | 3 to add, 3 to destroy | No changes |
+| Switch five instances from `count` to `for_each` | 5 to add, 5 to destroy | No changes |
+
+One block covers a whole resource, including all of its `for_each` instances. Going from `count` to `for_each` needs one block for each instance, because only you know which index belongs to which key:
+
+```hcl
+moved {
+  from = aws_instance.server[0]
+  to   = aws_instance.server["api"]
+}
+```
+
+The older way is `terraform state mv`. It changes the state at once, outside code review, and every environment needs the same commands typed again. A `moved` block travels with the code and shows up in the plan.
+
+### Keep moved blocks in shared modules
+
+It is tempting to delete the block after the apply. In a shared module that breaks callers who skipped a version. In my test, a module renamed a resource in version 2 and deleted the `moved` block in version 3:
+
+| Caller upgrades | Plan |
+|---|---|
+| From version 1 to 2 | No changes |
+| From version 1 straight to 3 | 1 to add, 1 to destroy |
+
+HashiCorp [calls removing the block a breaking change](https://developer.hashicorp.com/terraform/language/modules/develop/refactoring) and recommends keeping the history. Put the blocks in a `moved.tf` file and leave them there. In a private module you can clean up once you are certain that every caller has applied the newer version.
+
+## count or for_each
+
+With `count`, an instance is known by its position. With `for_each`, it is known by a key. I started with five instances whose name forces a replacement when it changes, and removed the first one.
+
+| Style | Plan |
+|---|---|
+| `count` | 1 to destroy and **4 to replace** |
+| `for_each` | 1 to destroy |
+
+With `count`, everything after the gap moves up by one. The second name now sits at position 0, where the state remembers the first.
+
+Use `for_each` for any collection of things with names. Keep `count` for a switch between zero and one:
+
+```hcl
+resource "aws_s3_bucket_lifecycle_configuration" "this" {
+  count  = var.expire_after_days == null ? 0 : 1
+  bucket = aws_s3_bucket.this.id
+  # ...
+}
+```
+
+The keys have to be known at plan time. Use names you chose, such as `api` or `worker`, and never an id that the cloud will generate.
+
+## The lock file does not lock modules
+
+`.terraform.lock.hcl` looks like `package-lock.json`, so it is natural to assume it pins everything. It records providers only. The [documentation](https://developer.hashicorp.com/terraform/language/files/dependency-lock) says that Terraform does not remember version selections for remote modules.
+
+I used a module from a Git repository, applied it, and then pushed a new commit to that repository. The Git tag was moved to the new commit too. Then I ran a clean `init` with `-lockfile=readonly`, which is what a careful pipeline does.
+
+| `ref` in the source | Plan, with no change in my own code |
+|---|---|
+| `main` | Resource replaced |
+| `v1.0.0`, a tag that was moved | Resource replaced |
+| Full commit hash | No changes |
+
+The lock file was identical in all three cases, and `init` had no complaints. How to pin:
+
+- **Registry modules:** set an exact version, such as `version = "5.8.1"`. A range such as `~> 5.0` can pick a newer release on the next clean `init`.
+- **Git modules you own:** use a tag, and protect tags in the repository settings so nobody can move them.
+- **Git modules you do not own:** use the full commit hash.
+
+```hcl
+module "network" {
+  source = "git::https://github.com/example/terraform-network.git?ref=5f1c0f3e0a6d4c1b9f7e2a8d3c6b5a4f1e0d9c8b"
+}
+```
+
+This is the same problem as [install scripts in npm packages](/blog/npm-install-scripts-hardening-keyv-playbook): code from elsewhere runs with your credentials, so you want to know exactly which code.
+
+## Do not put depends_on on a module
+
+A module sometimes needs something that Terraform cannot see, and `depends_on` on the whole module looks like the simple answer. It has a side effect that is easy to miss.
+
+My test module reads an image id from a data source and creates a server from it. The root also has a network, and I changed one tag on that network.
+
+| Module call | Plan |
+|---|---|
+| Without `depends_on` | 1 to change |
+| With `depends_on` on the network | 1 to change and **1 to replace** |
+
+When something the module depends on has a pending change, Terraform postpones every data source in the module until apply. The image id becomes "known after apply". The server cannot prove that its image stays the same, so the plan replaces it. A tag on a network rebuilt a server.
+
+Pass the real value as an input instead:
+
+```hcl
+module "app" {
+  source    = "./app"
+  subnet_id = aws_subnet.main.id
+}
+```
+
+Terraform then works out the order by itself, and only the arguments that use the subnet depend on it.
+
+## Design the inputs
+
+A good module has an opinion. If every argument of the resource is also a variable, the module adds a layer and removes nothing. HashiCorp's [module creation guide](https://developer.hashicorp.com/terraform/tutorials/modules/pattern-module-creation) suggests aiming for 80% of use cases and leaving edge cases out.
+
+Rules that hold up well:
+
+- **Few required inputs.** Give everything else a safe default.
+- **Validate early.** A wrong name should fail in the plan, not ten minutes into an apply.
+- **No provider blocks inside.** The root configures providers and passes them in. A module with its own provider block [cannot be used with `count`, `for_each` or `depends_on`](https://developer.hashicorp.com/terraform/language/modules/develop/providers).
+- **Output ids and names, not whole resources.** Every attribute you expose becomes something a caller can depend on.
+
+```hcl
+variable "name" {
+  type = string
+  validation {
+    condition     = can(regex("^[a-z0-9-]{3,40}$", var.name))
+    error_message = "Use 3 to 40 lowercase letters, digits or hyphens."
+  }
+}
+```
+
+When should you write a module at all? When the same group of resources appears for the second or third time and changes for the same reason. A wrapper around a single resource is usually [an abstraction that came too early](/blog/wet-vs-aha-avoiding-premature-abstraction-in-frontend-development). The refactoring above is cheap, so you can wait.
+
+## Test a module without a cloud account
+
+`terraform test` can replace a provider with a mock since version 1.7. The mock follows the real provider's schema, invents the computed values, and never calls the cloud.
+
+```hcl
+mock_provider "aws" {}
+
+variables {
+  name = "invoices"
+}
+
+run "public_access_is_blocked" {
+  command = plan
+  assert {
+    condition     = aws_s3_bucket_public_access_block.this.block_public_policy
+    error_message = "The bucket must block public policies."
+  }
+}
+
+run "bad_name_is_rejected" {
+  command = plan
+  variables {
+    name = "Invoices!"
+  }
+  expect_failures = [var.name]
+}
+```
+
+Three such tests ran in 1.6 seconds with no credentials in the environment. When I changed `block_public_policy` to `false`, the first one failed with the message above. The price is on disk: `init` still downloads the real AWS provider, and the folder took 777 MB, so cache the provider in CI.
+
+Test the promises of the module: secure defaults, rejected inputs, optional parts that stay off. Do not repeat every argument in an assertion.
+
+A mock cannot tell you that AWS will accept the configuration, that a name is taken or that a permission is missing. For that, apply the module in a sandbox account before a release.
+
+## Release a module
+
+1. Run the tests and apply an example in a sandbox.
+2. Plan the new version against one real caller, and read the plan.
+3. Count a change as breaking if that plan destroys or replaces anything, even if the inputs are the same.
+4. Tag a new version and never move the tag.
+5. Write the expected plan in the release notes: "no changes" or "replaces the launch template".
+
+Step 3 is the useful definition of semantic versioning for infrastructure. The interface of a module is its variables, its outputs and the addresses of its resources.
+
+## The short version
+
+Use `moved` whenever an address changes and keep the block. Use `for_each` for named things. Pin modules yourself, because the lock file does not. Pass values instead of `depends_on`. And test the promises with a mocked provider.
+
+All of these have one check in common: read the plan, and stop at any "destroy" you did not ask for. How much you can trust that plan is the subject of [part 3](/blog/terraform-plan-safe-apply).
+
+## References
+
+### Sources
+- [Refactoring modules](https://developer.hashicorp.com/terraform/language/modules/develop/refactoring) - moved blocks and why to keep them
+- [Dependency lock file](https://developer.hashicorp.com/terraform/language/files/dependency-lock) - what is and is not recorded
+- [Module creation pattern](https://developer.hashicorp.com/terraform/tutorials/modules/pattern-module-creation) - scope and the 80% rule
+- [Providers within modules](https://developer.hashicorp.com/terraform/language/modules/develop/providers) - limits of modules with their own provider blocks
+- [Terraform 1.7 changelog](https://github.com/hashicorp/terraform/blob/v1.7/CHANGELOG.md) - mocked providers in tests
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/terraform) - every case above, Terraform 1.17.3
+
+### Further Reading
+- [Terraform tests](https://developer.hashicorp.com/terraform/language/tests) - the full test syntax, including overrides
+- [Google Cloud: general style and structure](https://docs.cloud.google.com/docs/terraform/best-practices/general-style-structure) - naming and file layout, which this article skips
+
+---
+
+~Seb 👊
