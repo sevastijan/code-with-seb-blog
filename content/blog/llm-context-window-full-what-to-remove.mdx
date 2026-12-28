@@ -1,0 +1,164 @@
+---
+title: 'LLM Context Window Full? What to Remove First'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'context-window', 'ai-agents', 'context-engineering', 'typescript']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'When the LLM context window is full, clear old tool results first. I tested five ways to shorten a conversation with 48 questions on three models each.'
+---
+
+When the context window of an LLM fills up, remove **old tool results** first. In my test, this cut the conversation by two thirds, and the model still knew everything that people had said. Only details from the removed results were gone, and those can be fetched again.
+
+Keeping only the last few messages is the worst choice. It was the cheapest version, and it forgot 36 of 48 facts.
+
+This is part 2 of a three-part series. Part 1 counts [tokens in different languages and formats](/blog/llm-token-count-languages-formats), and part 3 tests [quality when the context gets long](/blog/long-context-llm-test).
+
+## What happens when the window is full
+
+The context window holds everything the model sees: instructions, tools, the whole conversation and the answer. If the input alone is too long, the request fails. On Claude that is a [400 error, "prompt is too long"](https://platform.claude.com/docs/en/build-with-claude/context-windows). If the input fits but the answer does not, newer Claude models stop in the middle with the reason `model_context_window_exceeded`.
+
+You usually want to act much earlier. Every message sends the whole history again, so a long history [costs more with each turn](/blog/llm-cost-estimation), long before it reaches the limit.
+
+## The test
+
+I wrote three conversations about planning a company party, with 16 turns each. Each one contains four kinds of facts:
+
+- **Said at the start:** the number of guests, the budget, an allergy.
+- **Changed later:** the date and the place moved in the middle. I ask for the new and the old values.
+- **In an old tool result:** the price and phone number of one venue in a long list.
+- **Recent:** the music, the end of the party, the wifi password.
+
+At the end, the model gets 16 questions per conversation, so 48 in total. It may say "I do not know". Code checks the answers.
+
+## Results
+
+Claude Haiku 5.5, with 12 questions of each kind:
+
+| What stays | Tokens | At the start | Changed later | Old tool result | Recent | All of 48 |
+|---|---|---|---|---|---|---|
+| Everything | 3,765 | 12 | 12 | 12 | 11 | **47** |
+| Everything without tool results | 1,291 | 12 | 12 | 0 | 12 | 36 |
+| Last 6 messages | 157 | 0 | 0 | 0 | 12 | 12 |
+| Short summary and last 6 | 314 | 12 | 12 | 0 | 12 | 36 |
+| Careful handover and last 6 | 405 | 12 | 12 | 7 | 12 | **43** |
+
+The same test on all three models, correct answers of 48:
+
+| What stays | Haiku 5.5 | GPT-6 Luna | Mistral 5 Nano |
+|---|---|---|---|
+| Everything | 47 | 48 | 48 |
+| Everything without tool results | 36 | 36 | 36 |
+| Last 6 messages | 12 | 12 | 12 |
+| Short summary and last 6 | 36 | 32 | 32 |
+| Careful handover and last 6 | 43 | 46 | 30 |
+
+The first three rows are almost the same everywhere, because code decides what stays. The last two depend on the model that writes the summary. The same instruction gave 46 on one model and 30 on another.
+
+## A missing fact is better than a wrong one
+
+When a fact was removed completely, the models nearly always said "I do not know". That is a good result. An agent can call the tool again, and a person can repeat the answer.
+
+Summaries failed in a different way. I asked: "Which place did we plan first?" The first place was no longer in the summary, and the model answered with the current one. **It sounded sure, and it was wrong.**
+
+My careful instruction had a part in this. It said to write only the current state and to mark it as changed. Two of the three models then lost some of the old values. If history matters in your product, ask for the old value too.
+
+## The order I recommend
+
+1. **Do not let it in.** A tool that returns 12 rows with 6 fields when the model needs 3 fields fills the window for nothing.
+2. **Clear old tool results.** Leave a short note that the result was removed. The model can call the tool again.
+3. **Save important facts outside the conversation.** Guests, budget and date belong in a small object in your database. Put it into every request.
+4. **Summarise the rest.** Use a precise instruction, and test it with questions, as I did here.
+5. **Cut old messages only for small talk.** Never as the only method.
+
+## Clearing tool results in code
+
+```typescript
+type Block = { type: string; content?: unknown; [key: string]: unknown };
+type Message = { role: 'user' | 'assistant'; content: string | Block[] };
+
+const REMOVED = '[result removed, call the tool again if you need it]';
+
+/** Empties old tool results, but only when the history is over the limit. Keeps the newest ones. */
+export function clearOldToolResults(messages: Message[], tokens: number, limit: number, keep = 3): Message[] {
+  if (tokens < limit) return messages;
+  let seen = 0;
+  return messages.toReversed().map((message) => {
+    if (typeof message.content === 'string') return message;
+    const content = message.content.toReversed().map((block) => {
+      if (block.type !== 'tool_result') return block;
+      seen += 1;
+      return seen <= keep ? block : { ...block, content: REMOVED };
+    });
+    return { ...message, content: content.toReversed() };
+  }).toReversed();
+}
+```
+
+The block itself stays, with its ID. If you delete it, the API refuses the request, because each tool call needs a result.
+
+Pay attention to the `limit`. Changing old messages breaks the [prompt cache](/blog/prompt-caching-when-it-pays), and the next request pays the full price. So clear a lot at once and rarely, not one result per turn.
+
+Claude can also do this on the server. [Context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing) clears old tool results at a limit that you set, and [compaction](https://platform.claude.com/docs/en/build-with-claude/compaction) writes a summary.
+
+## A handover instruction that worked better
+
+The short version was: "Summarise the conversation so far for a colleague who takes over. Use at most 200 words." No model kept a single detail from the tool results.
+
+The careful version has five parts:
+
+- The reader takes over and **cannot see the conversation**.
+- List every fact about people, limits, dates, prices, decisions and open points.
+- One fact per line, with exact numbers and names.
+- When something changed, write the new state, and the old one if it matters.
+- Do not leave out details because they look small.
+
+I tested it with "only the current state" in the fourth part. The wording above is my correction after the test, and I have not measured it.
+
+Even the careful version cannot know what you will ask later. Haiku kept 7 of 12 details from the tool results, Luna all 12, Mistral only 1. For facts that must not be lost, use a database field, not a summary.
+
+## What does it cost?
+
+| What stays | USD for 48 questions, Haiku 5.5 |
+|---|---|
+| Everything | 0.0193 |
+| Everything without tool results | 0.0075 |
+| Careful handover and last 6 | 0.0053, with the writing |
+| Short summary and last 6 | 0.0042, with the writing |
+| Last 6 messages | 0.0011 |
+
+The handover saves 73%, but it needs an extra call that the user may have to wait for. Clearing results saves 61% and needs no model at all. This is why it comes first.
+
+## Test your own version
+
+You need one afternoon and three parts:
+
+1. Three real conversations, long ones, without private data.
+2. Ten questions for each, with answers that code can check. Include a changed decision and a detail from a tool.
+3. A table with one row per method.
+
+Run it again when you change the model or the instruction. The [evaluation of a RAG system](/blog/rag-evaluation-dataset-size) works in the same way, and that post explains how many questions you need.
+
+## Limits of this test
+
+The conversations are short, about 3,800 tokens, and I invented them. With 100,000 tokens, summaries lose more, and "keep everything" gets [weaker at some tasks](/blog/long-context-llm-test). I tested small models, once per question. A stronger model probably writes a better handover. The [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/long-context) has the conversations and all questions.
+
+## The short version
+
+Clear old tool results first, in large steps. Keep facts that must survive in your own data. Summarise only with a precise instruction, and check it with questions, because a bad summary does not look bad.
+
+## References
+
+### Sources
+- [Context windows, Claude documentation](https://platform.claude.com/docs/en/build-with-claude/context-windows) - what happens at the limit
+- [Context editing, Claude documentation](https://platform.claude.com/docs/en/build-with-claude/context-editing) - clearing tool results on the server
+- [Compaction, Claude documentation](https://platform.claude.com/docs/en/build-with-claude/compaction) - summaries on the server
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/long-context) - conversations, questions and results
+
+### Further Reading
+- [Context engineering for Claude Code](/blog/context-engineering-claude-code-guide) - the same problem in a coding tool
+
+---
+
+~Seb 👊

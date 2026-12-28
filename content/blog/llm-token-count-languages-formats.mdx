@@ -1,0 +1,154 @@
+---
+title: 'LLM Token Count: Same Text, Twice the Tokens'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'tokens', 'cost', 'claude', 'openai']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'The same German text cost 66 tokens on one model and 152 on another. I counted five languages and five data formats on five models, with ways to count yours.'
+---
+
+The token count of a text depends on three things: the model, the language and the format. The same German paragraph had **66 tokens on GPT-6 Luna and 152 on Claude Haiku 5.5**. The same eight rows of data had 493 tokens as indented JSON and 162 as CSV.
+
+So a price per million tokens is not comparable between providers. Count your own texts on each model, and multiply that count by the price.
+
+This is part 1 of a three-part series. Part 2 tests [what to remove when the context is full](/blog/llm-context-window-full-what-to-remove), and part 3 tests [the quality of long contexts](/blog/long-context-llm-test).
+
+## What a token is
+
+A tokenizer cuts text into pieces from a fixed list. Common English words are one piece. Rare words, other languages and random strings fall into several.
+
+Every model family has its own list. That is why the same text has different lengths. Researchers have shown for years that [some languages need many more tokens than others](https://arxiv.org/abs/2305.15425) for the same content.
+
+## The same message in five languages
+
+I wrote one customer message about a parcel in five languages and sent it to five models. These are the tokens on the bill, without the fixed part of an empty message:
+
+| Language | Characters | Claude Haiku 5.5, Sonnet 5.6 | GPT-6 Luna | Mistral 5 Nano | Gemini 4 Hydrogen |
+|---|---|---|---|---|---|
+| English | 265 | 77 | 55 | 55 | 56 |
+| German | 309 | **152** | 66 | 62 | 69 |
+| Polish | 254 | 135 | 86 | 91 | 70 |
+| Ukrainian | 258 | 112 | 87 | 91 | 80 |
+| Japanese | 109 | 104 | 83 | 69 | 56 |
+
+Claude counts 40% more than Luna in English and 130% more in German. The order of the languages changes too: German is the most expensive of the five on Claude and the second cheapest on Luna.
+
+Claude's documentation says that models since 4.7 use a [newer tokenizer with about 30% more tokens](https://platform.claude.com/docs/en/build-with-claude/token-counting) for the same text. If you have numbers from an older model, count again.
+
+## The same data in five formats
+
+Eight orders with five fields each:
+
+| Format | Characters | Claude | GPT-6 Luna | Mistral 5 Nano | Gemini 4 Hydrogen |
+|---|---|---|---|---|---|
+| JSON, indented | 1,016 | 493 | 362 | 366 | 470 |
+| XML | 1,167 | 457 | 340 | 342 | 408 |
+| JSON, one line | 727 | 348 | 211 | 214 | 260 |
+| Markdown table | 419 | 240 | 167 | 162 | 206 |
+| CSV | 289 | **162** | **121** | **124** | **160** |
+
+Two easy savings:
+
+- **Send JSON without spaces.** `JSON.stringify(data)` instead of `JSON.stringify(data, null, 2)` saves 29% to 45%, and the content is the same.
+- **Send tables as tables.** JSON repeats every field name in every row. A table names it once and needs about half the tokens of indented JSON, and CSV needs about a third.
+
+I measured length here, not quality. For flat rows, try CSV with your own questions. For nested data, compact JSON is the safe choice.
+
+## Expensive little strings
+
+Some short strings are surprisingly long:
+
+| String | Characters | Claude | GPT-6 Luna |
+|---|---|---|---|
+| UUID | 36 | 34 | 33 |
+| 100 characters of base64 | 100 | 91 | 55 |
+| Link with tracking parameters | 105 | 50 | 31 |
+
+A UUID costs almost one token per character. In a list of 200 rows, the IDs alone are about 6,700 tokens. The model rarely needs them. Send row numbers, keep a map in your code, and translate back:
+
+```typescript
+/** Replaces long IDs with short numbers and returns the way back. */
+export function shortIds<T extends { id: string }>(rows: T[]) {
+  const ids = rows.map((row) => row.id);
+  return {
+    rows: rows.map((row, index) => ({ ...row, id: index + 1 })),
+    /** Returns undefined for a number that the model made up. */
+    original: (short: number): string | undefined => ids[short - 1],
+  };
+}
+```
+
+This has a second benefit. A model that must copy 36 random characters can make a mistake. A wrong short number is easy to detect.
+
+## How to count
+
+**Estimate, for a rough plan.** "Characters divided by four" gives 66 for the English text, which is fair. For German on Claude, it gives 77 instead of 152. I compared [the rule and a real tokenizer](/blog/llm-rate-limiting-tokens-per-minute) in more detail before. Better: measure the ratio for your language and format once, and use that.
+
+**Count locally, for OpenAI models.** The `o200k_base` encoding of `tiktoken` gave exactly the number on Luna's bill for all ten texts and data samples above, apart from the fixed part per message. Tools and images are not included in such a count.
+
+**Ask the provider, for exact numbers.** Claude has a free endpoint with its own rate limit, and OpenAI [has one too](https://developers.openai.com/api/docs/guides/token-counting):
+
+```typescript
+import Anthropic from '@anthropic-ai/sdk';
+
+const client = new Anthropic();
+
+/** Counts the input tokens of a request without running the model. */
+export async function countInput(text: string): Promise<number> {
+  const { input_tokens } = await client.messages.countTokens({
+    model: 'claude-haiku-5-5',
+    messages: [{ role: 'user', content: text }],
+  });
+  return input_tokens;
+}
+```
+
+**Read the bill, for everything that runs.** Each answer contains the real usage. Log it per feature. This is the only number that includes tools, history and thinking.
+
+## Compare prices the right way
+
+Take 100 real requests, count them on each model, and calculate:
+
+`price per request = tokens on this model × price of this model`
+
+An example with invented prices: model A costs 1.00 USD per million tokens and model B 1.50. For the German text, A needs 152 tokens and B 66. A costs 0.000152 USD and B 0.000099. **The model with the higher price is 35% cheaper.**
+
+The same applies to limits. A context window of 200,000 tokens holds fewer German pages on a model that needs more tokens per page. The output has the same effect, and it usually costs more per token. The [cost estimation guide](/blog/llm-cost-estimation) shows how the history multiplies all this.
+
+## What is worth your time
+
+| Change | Saving | Risk |
+|---|---|---|
+| Compact JSON | 29% to 45% of the data | Very small, the content is the same |
+| CSV for flat rows | About two thirds, against indented JSON | Test the answers |
+| Short IDs | Most of the ID tokens | A map in your code |
+| Remove fields that nobody asks about | Depends, often the most | You must know the questions |
+| Instructions in English for other languages | Small | Test the language of the answer |
+| Shorter wording in the prompt | Small | Lost rules |
+
+Start with what you send most often. In a chat, that is usually [old tool results](/blog/llm-context-window-full-what-to-remove), not your instructions.
+
+## Limits of this test
+
+One short text per language and one small table. Ratios for your texts will differ, especially for code. The API numbers come from the usage field on 28 December 2026, through OpenRouter. The [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/token-count) runs in a minute, so put your own texts in.
+
+## The short version
+
+Tokens are a different unit on every model. Count real requests on each candidate before you compare prices. Then send data as compact JSON or CSV, and keep long IDs out of the prompt.
+
+## References
+
+### Sources
+- [Token counting, Claude documentation](https://platform.claude.com/docs/en/build-with-claude/token-counting) - the free endpoint and the newer tokenizer
+- [Token counting, OpenAI documentation](https://developers.openai.com/api/docs/guides/token-counting) - counting with tools and images
+- [Language Model Tokenizers Introduce Unfairness Between Languages](https://arxiv.org/abs/2305.15425) - the same content in many languages
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/token-count) - all texts and counts
+
+### Further Reading
+- [tiktoken on GitHub](https://github.com/openai/tiktoken) - OpenAI's tokenizer for local use
+
+---
+
+~Seb 👊

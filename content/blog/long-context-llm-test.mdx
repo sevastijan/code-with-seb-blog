@@ -1,0 +1,155 @@
+---
+title: 'Long Context LLM Test: Finding Works, Counting Fails'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'long-context', 'context-window', 'rag', 'evaluation']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Four cheap models answered 25 questions about a log of up to 85,000 tokens. They found every single fact, but counting fell from 16 of 20 to 5 of 20.'
+---
+
+Long context works well for finding a fact and badly for counting. I gave four cheap models an order log of up to 85,000 tokens. They found **180 of 180** single facts, at every length. Of the questions that start with "how many", they got 16 of 20 right in the short log and **5 of 20** in the long one.
+
+A search for the ten best lines was up to 120 times cheaper. It could not count at all, and it missed facts that were written in other words than the question.
+
+This is part 3 of a three-part series. Part 1 counts [tokens in different languages and formats](/blog/llm-token-count-languages-formats), and part 2 tests [what to remove when the context is full](/blog/llm-context-window-full-what-to-remove).
+
+## The test
+
+The log belongs to an invented shop. Each line is one order with a customer, a city, a product, a price, a status and a note. The planted facts are always the same, and only the number of ordinary orders grows: 30, 400 and 1,600.
+
+There are 25 questions, five of each kind:
+
+| Kind | Example |
+|---|---|
+| Exact number | What is the note of order 11804? |
+| Other words | Which order was left at a shop that sells bread? The log says "bakery". |
+| Corrected later | What is the address of order 11821? A later line changes it. |
+| Counting | How many orders have the status "damaged"? |
+| Adding up | What is the total value of the three orders from Porto in customs? |
+
+Every model answered twice: once with the full log, and once with ten lines from a simple keyword search. Code checked the answers.
+
+## Finding: no loss at all
+
+With the full log, all four models answered the first three kinds without a mistake, in the short log and in the long one. That includes the corrected addresses and the questions in other words.
+
+This does not mean that length is harmless. A [study with 18 models](https://research.trychroma.com/context-rot) shows that results get worse with more input, above all when the question and the fact are not worded alike. An [older study](https://arxiv.org/abs/2307.03172) found that facts in the middle got lost. My facts are clear, and 85,000 tokens are far below the limit of these models.
+
+## Counting: worse with every step
+
+Correct answers with the full log, out of five:
+
+| Model | 30 orders | 400 orders | 1,600 orders |
+|---|---|---|---|
+| Claude Haiku 5.5 | 5 | 3 | 3 |
+| GPT-6 Luna | 3 | 1 | 0 |
+| Mistral 5 Nano | 4 | 4 | 0 |
+| Qwen4 35B | 4 | 1 | 2 |
+| **All of 20** | **16** | **9** | **5** |
+
+The number of matching orders never changed. There were always 23 damaged ones. Only the other lines grew.
+
+The wrong answers are the dangerous part. They are close, and usually a little too low: 20 instead of 23, 28 instead of 29, 34 instead of 36. Nobody notices that in a report.
+
+Mistral 5 Nano failed in its own way. In its hidden reasoning it wrote the orders down one by one, until it reached my limit of 6,000 output tokens. The answer was empty.
+
+Adding up three prices went better: 20, 19 and 17 of 20. The model has to find only three lines, so it is closer to finding than to counting.
+
+## Search: cheap, and blind in two places
+
+Ten lines from the search instead of the full log:
+
+| Kind | Full log, all sizes | Search, all sizes |
+|---|---|---|
+| Exact number | 60 of 60 | 59 of 60 |
+| Other words | 60 of 60 | **24 of 60** |
+| Corrected later | 60 of 60 | 60 of 60 |
+| Counting | 30 of 60 | **0 of 60** |
+| Adding up | 56 of 60 | 60 of 60 |
+
+**Counting is impossible for a search with a fixed number of results.** The models saw ten lines and answered "10 orders have the status lost". They did not say that they had only a part. Tell them, or better, do not let them count.
+
+**Other words are a problem of keywords.** My search does not know that a bakery sells bread. A search with embeddings finds more of these, and a [combination of both](/blog/hybrid-search-postgres-pgvector) is the usual answer.
+
+The one miss with an exact number was not the search. GPT-6 Luna refused to give me the gate code from a note, because it looked like a secret. With the full log, the same model answered it.
+
+Search was better at adding up. With ten lines in front of it, a model overlooks less.
+
+## Cost and speed
+
+For 25 questions about 1,600 orders:
+
+| Model | Tokens per question | Full log, USD | Search, USD | Median seconds, full log and search |
+|---|---|---|---|---|
+| Claude Haiku 5.5 | 84,717 | 0.0357 | 0.0023 | 1.4 and 0.9 |
+| GPT-6 Luna | 53,279 | 0.1699 | 0.0014 | 2.2 and 1.1 |
+| Mistral 5 Nano | 53,660 | 0.0174 | 0.0015 | 1.7 and 0.9 |
+| Qwen4 35B | 64,395 | 0.0259 | 0.0005 | 2.3 and 0.5 |
+
+The full log was 12 to 120 times more expensive, although I sent it in a form that providers can [cache](/blog/prompt-caching-when-it-pays). Still, 25 questions cost less than 20 cents. For an internal tool with a few questions per day, that is nothing.
+
+Watch the price list for steps. Haiku 5.5 costs [five times more](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) for prompts above 100,000 tokens. My longest log stayed just below.
+
+## Let code count
+
+The right tool for "how many" has existed for fifty years:
+
+```sql
+SELECT count(*) FROM orders WHERE status = 'damaged';
+```
+
+Give the model a tool for it. It understands the question, picks the filter, and the database counts. A tool with a few fixed filters is enough, and the model does not need to write SQL:
+
+```typescript
+const countOrders = {
+  name: 'count_orders',
+  description: 'Counts orders. Use it for every question about a number of orders or a total. Never count lines yourself.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      status: { type: 'string', enum: ['paid', 'sent', 'delivered', 'returned', 'damaged', 'lost', 'refused', 'on hold', 'in customs'] },
+      city: { type: 'string' },
+    },
+    additionalProperties: false,
+  },
+} as const;
+```
+
+The [description of a tool](/blog/llm-tool-calling-descriptions) decides whether the model uses it, so say when it must.
+
+## Which way for which question?
+
+| Question | Full text in the prompt | Search | Code or SQL |
+|---|---|---|---|
+| Find one fact by number or name | Good | **Best**, cheap | Good if the data has fields |
+| Find something described in other words | **Best** | Only with embeddings | No |
+| Rules with later changes | Good | Good if the change is found too | Good |
+| How many, how much, which is the largest | No | No | **Best** |
+| Summary of the whole text | **Best** | No | No |
+
+Many real questions mix two rows. "How many customers complained about the zipper?" needs reading first and counting second. Let the model label each message once, save the label, and count with SQL.
+
+## Limits of this test
+
+The log has short, regular lines, which is easier than contracts or chats. I used cheap models, one run per question, and at most 85,000 tokens. Larger models may count better, so test yours. For a window of a million tokens, see [when 1M tokens make sense](/blog/gpt-6-astra-1m-context-window-when-to-use). The [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/long-context) creates logs of any size.
+
+## The short version
+
+If the text fits, long context is a simple and reliable way to find things. Use search when cost or size matters. For every "how many", let code count, because a wrong number from a model looks exactly like a right one.
+
+## References
+
+### Sources
+- [Context Rot, Chroma](https://research.trychroma.com/context-rot) - 18 models with growing input
+- [Lost in the Middle](https://arxiv.org/abs/2307.03172) - the position of a fact in a long input
+- [Context windows, Claude documentation](https://platform.claude.com/docs/en/build-with-claude/context-windows) - why more context is not always better
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/long-context) - log, questions and search
+
+### Further Reading
+- [Effective context engineering, Anthropic](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) - choosing what the model sees
+
+---
+
+~Seb 👊
