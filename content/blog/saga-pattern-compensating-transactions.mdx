@@ -1,0 +1,269 @@
+---
+title: 'Saga Pattern: Compensating Transactions That Survive a Crash'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['saga-pattern', 'microservices', 'distributed-systems', 'postgres', 'nodejs']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'The saga pattern in a try/catch left 271 customers charged with no order and no refund. I killed it 100 times and fixed three compensation bugs, with code.'
+---
+
+The saga pattern replaces one big transaction with a series of small ones. Each step commits on its own, and each has a compensating transaction that undoes it if a later step fails.
+
+Most examples show this as a `try/catch`: run the steps, and in the `catch`, undo what succeeded. I ran that version under load and killed the process 100 times. **271 customers were left charged, with nothing shipped and no refund.** The code that should have refunded them was in the process that died.
+
+This article builds a saga that survives that, and then two other ways compensation goes wrong: an undo that destroys other people's changes, and a charge that arrives after its own refund.
+
+This is part 3 of a three-part series. [Part 1](/blog/transactional-outbox-postgres) covers the transactional outbox, which delivers the messages between steps, and [part 2](/blog/postgres-skip-locked-outbox-relay) covers running relays with `SKIP LOCKED`.
+
+## When you need a saga
+
+You need one when a business operation changes several systems that cannot share a transaction, and leaving it half done is not acceptable. The usual example is an order: reserve stock, charge the card, book the shipment.
+
+You do not need one when:
+
+- **Everything is in one database.** Use a transaction. Splitting a service in two and then adding a saga between the halves is a common way to buy complexity.
+- **Every step can be retried until it works.** Then nothing has to be undone. Save the job and keep trying.
+
+The term comes from [a 1987 paper by Hector Garcia-Molina and Kenneth Salem](https://www.cs.cornell.edu/andru/cs711/2002fa/reading/sagas.pdf) about long transactions in one database. Microservices made it popular again.
+
+### Orchestration or choreography
+
+| | Orchestration | Choreography |
+|---|---|---|
+| Who decides the next step | One component that calls the others | Each service reacts to events |
+| Where you see the state of one order | In one table | Spread over several services |
+| Adding a step | Change the orchestrator | Change who listens to what |
+| Fits | Three or more steps, or money | Two or three steps that rarely fail |
+
+I use orchestration in this article, and I would start with it. When a customer asks what happened to an order, one row that answers is worth more than loose coupling.
+
+## Test 1: kill the orchestrator
+
+The test saga has three steps. The carrier refuses every fourth order, which triggers compensation. Ten orders run at the same time. The process gets a `SIGKILL` at a random moment and starts again, 100 times for each version.
+
+| Version | Orders | Charged, not shipped, not refunded | Stock held for nothing | Charged twice | Shipped twice |
+|---|---|---|---|---|---|
+| `try/catch` in memory | 10,395 | **271** | **585** | 0 | 0 |
+| Progress saved in a table | 5,958 | 0 | 0 | **106** | **55** |
+| Progress saved, idempotent steps | 5,487 | 0 | 0 | 0 | 0 |
+
+Every process that dies takes its list of finished steps with it. Nobody knows what to undo.
+
+Saving the progress fixes that and creates a new problem. After a restart, the orchestrator does not know whether the last step happened, because it may have died between the call and the save. It runs the step again, and 106 customers pay twice.
+
+**You need both halves.** Saved progress makes sure that every saga ends. Idempotent steps make sure that repeating is harmless.
+
+## A saga that finishes
+
+One row per saga holds the state:
+
+```sql
+CREATE TABLE sagas (
+  order_id   uuid PRIMARY KEY,
+  status     text NOT NULL DEFAULT 'running', -- running, compensating, completed, compensated
+  step       int  NOT NULL DEFAULT 0,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  worker     uuid,                                       -- who is working on it
+  lease_ends timestamptz NOT NULL DEFAULT '-infinity'    -- and until when
+);
+```
+
+Each step is a pair: what to do, and how to undo it. Every call carries a key built from the order and the step, so a service can recognise a repeat:
+
+```typescript
+interface Step {
+  run: (orderId: string, key: string) => Promise<void>;
+  undo?: (orderId: string, key: string) => Promise<void>;
+}
+
+/** Thrown only when the service gave a clear "no" and changed nothing. */
+class Refused extends Error {}
+
+const steps: Step[] = [
+  { run: stock.reserve, undo: stock.release },
+  { run: payments.charge, undo: payments.cancel },
+  { run: shipping.book },
+];
+
+/** Continues a saga from its saved row. Safe to call again after a crash. */
+async function advance(saga: Saga): Promise<void> {
+  while (saga.status === 'running') {
+    if (saga.step === steps.length) {
+      await save(saga, 'completed', saga.step);
+      return;
+    }
+    try {
+      await steps[saga.step].run(saga.orderId, `${saga.orderId}:${saga.step}:run`);
+      await save(saga, 'running', saga.step + 1);
+    } catch (error) {
+      if (!(error instanceof Refused)) throw error; // unknown result: a worker retries later
+      await save(saga, 'compensating', saga.step - 1);
+    }
+  }
+  while (saga.status === 'compensating') {
+    if (saga.step < 0) {
+      await save(saga, 'compensated', saga.step);
+      return;
+    }
+    await steps[saga.step].undo?.(saga.orderId, `${saga.orderId}:${saga.step}:undo`);
+    await save(saga, 'compensating', saga.step - 1);
+  }
+}
+```
+
+Create the saga row in the same transaction as the order, for the same reason that an [outbox](/blog/transactional-outbox-postgres) row belongs there.
+
+Workers take sagas that nobody is working on, new ones and abandoned ones alike:
+
+```sql
+UPDATE sagas SET worker = $1, lease_ends = now() + interval '1 minute'
+WHERE order_id IN (
+  SELECT order_id FROM sagas
+  WHERE status IN ('running', 'compensating') AND lease_ends < now()
+  ORDER BY updated_at
+  LIMIT 20
+  FOR UPDATE SKIP LOCKED)
+RETURNING *;
+```
+
+The lease is there because each step has to commit on its own. If you held a row lock while the steps run, `save` would either wait for that lock or lose its progress in a rollback.
+
+`save` commits right away, extends the lease, and checks that it is still ours:
+
+```sql
+UPDATE sagas
+SET status = $3, step = $4, updated_at = now(), lease_ends = now() + interval '1 minute'
+WHERE order_id = $1 AND worker = $2;
+```
+
+If it updates no row, another worker has taken over, so stop. Two workers on one saga is dangerous even with idempotent steps, because one could compensate while the other moves forward. Keep the timeout of each call well below the lease.
+
+### Refused is not the same as failed
+
+Look at the `Refused` class again. "Card declined" is an answer: nothing was charged. A timeout is not an answer. The charge may have happened.
+
+If you treat every error as a failure, you start compensating without knowing what there is to undo. So retry unknown results with the same key, and compensate only after a clear refusal or when you decide to give up. When you give up on a step with an unknown result, **undo that step as well**, and not only the ones before it.
+
+## Test 2: an undo that destroys other changes
+
+The obvious way to undo a change is to remember the old value and write it back. I ran 200 sagas on one product, 20 at a time, where every fourth saga failed and compensated. The stock started at 1,000, and 150 units were sold.
+
+| How the reservation is undone | Expected stock | Actual stock, three runs |
+|---|---|---|
+| Write the old value back | 850 | **961, 978, 949** |
+| Add the units back | 850 | 850, 850, 850 |
+
+Between the reservation and the undo, other customers bought the same product. Writing the old number back erased their purchases, and the shop now offers about 100 units it does not have.
+
+A saga has no isolation. Others see and change the data between your steps. So **a compensation is a new operation and not a restore**: add one unit, cancel this booking, refund this payment. The [Azure architecture guide](https://learn.microsoft.com/en-us/azure/architecture/patterns/compensating-transaction) warns about the same thing.
+
+Better still, give the reservation its own row. Releasing it means changing the status of that row, which is easy to repeat, easy to audit, and touches nothing else:
+
+```sql
+UPDATE reservations SET status = 'released'
+WHERE order_id = $1 AND status = 'held';
+```
+
+Available stock is then the total minus what is held or sold.
+
+## Test 3: the charge that arrives after its refund
+
+This one is easy to miss. The orchestrator calls the payment service, waits 50 ms, and gives up. It sends a cancel, as it should. But the first request was only slow. It is still travelling, and it arrives after the cancel.
+
+The cancel finds no payment, so it does nothing and reports success. Then the charge goes through. I ran 1,000 orders with a network delay of 0 to 60 ms:
+
+| What cancel does when there is no payment | Timed out and cancelled | Cancelled but charged |
+|---|---|---|
+| Nothing | 162 | **158** |
+| Leaves a "cancelled" record | 171 | 0 |
+
+Almost every cancelled order was charged anyway. The saga row says `compensated`, so nothing will ever look at it again.
+
+The fix belongs in the service that owns the money. A cancel must leave a trace even when there is nothing to cancel, and the late charge must respect it:
+
+```sql
+-- charge: does nothing if a row for this order already exists
+INSERT INTO payments (order_id, status) VALUES ($1, 'charged')
+ON CONFLICT (order_id) DO NOTHING;
+
+-- cancel: refunds a charge, or blocks one that has not arrived yet
+INSERT INTO payments (order_id, status) VALUES ($1, 'cancelled')
+ON CONFLICT (order_id) DO UPDATE SET status = 'refunded'
+WHERE payments.status = 'charged';
+```
+
+The unique key on `order_id` makes the two operations meet, whichever arrives first. The Seata project calls this problem dangling, and [solves it with a similar record](https://seata.apache.org/blog/seata-tcc-fence/).
+
+If the payment provider is not yours, you cannot add that row on their side. Then do not compensate a timeout right away. Repeat the charge with the same idempotency key until you get a clear answer, and refund it if it succeeded.
+
+## Order the steps by how hard they are to undo
+
+The cheapest compensation is the one that never runs. Put steps in this order:
+
+1. **Checks that change nothing.** Is the address valid, does the carrier deliver there?
+2. **Steps that are free to undo.** Reserve stock, or place a hold on the card.
+3. **The point of no return.** One step after which the saga only goes forward.
+4. **Steps that can be retried until they work.** Confirmation email, invoice, analytics.
+
+Payment is the best example. Many card payments can be [authorised first and captured later](https://docs.stripe.com/payments/place-a-hold-on-a-payment-method). Releasing a hold is not a refund, so the customer never sees money leave and return. In that design the order becomes: reserve, authorise, book the shipment, capture.
+
+An email cannot be undone. Never put it before the point of no return.
+
+## When the compensation fails
+
+A refund can fail too. The account is closed, or the service is down for a day. There is no compensation for a compensation, so decide in advance:
+
+- **Retry for a long time**, with growing pauses. Hours are fine, because nobody waits on a page for a refund.
+- **Then stop and ask a person.** Set the status to something like `needs_attention`, and show the order, the step and the last error.
+- **Never drop it silently.** Alert on the number of sagas that have not moved for an hour.
+
+```sql
+SELECT status, step, count(*), min(updated_at) AS oldest
+FROM sagas
+WHERE status NOT IN ('completed', 'compensated')
+  AND updated_at < now() - interval '1 hour'
+GROUP BY status, step;
+```
+
+Also think about what the customer sees in the meantime. An order that is `running` should be shown as "processing" and not as "confirmed".
+
+## Build it or use a workflow engine?
+
+What you saw above is about 40 lines, and it is enough for one or two sagas with a few steps. An engine such as Temporal, Restate, DBOS or AWS Step Functions starts to pay off when you need timers that last for days, steps that wait for a person, many kinds of sagas, or a screen that shows where each one stopped.
+
+An engine saves the progress for you. **It does not make your steps idempotent**, and it cannot know that a charge is still on its way. The second and third test apply to every engine. I saw the same limit when I tested [checkpoints in LangGraph](/blog/langgraph-checkpointer-durability-postgres): saved state protects the process, and the side effects are still your job.
+
+## Checklist
+
+1. Is the progress saved before the next step starts?
+2. Does every call carry a key that is the same after a restart?
+3. Does every undo describe a new operation instead of an old value?
+4. What does cancel do when there is nothing to cancel yet?
+5. Which step is the point of no return, and is everything after it safe to retry?
+6. Who gets an alert when a saga stops, and what do they see?
+7. Have you killed the process in the middle, and counted?
+
+The [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/outbox-saga) has the three tests. Replace the fake services with yours and run the crash test first.
+
+## The short version
+
+A saga in a `try/catch` works until the first crash. Save the progress, make each step safe to repeat, undo with new operations, and let a cancel block a late request. If steps talk through messages, start with [part 1](/blog/transactional-outbox-postgres), because a saga that loses a message stops just as surely as one that crashes.
+
+## References
+
+### Sources
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/outbox-saga) - crash, undo and late charge tests on Postgres 16.16
+- [Garcia-Molina and Salem: Sagas (1987)](https://www.cs.cornell.edu/andru/cs711/2002fa/reading/sagas.pdf) - the original paper
+- [Azure: compensating transaction pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/compensating-transaction) - why restoring the old state is not enough
+- [Apache Seata: idempotence, dangling and empty rollback](https://seata.apache.org/blog/seata-tcc-fence/) - the late request problem in a framework
+- [Stripe: place a hold on a payment method](https://docs.stripe.com/payments/place-a-hold-on-a-payment-method) - authorise first, capture later
+
+### Further Reading
+- [microservices.io: saga](https://microservices.io/patterns/data/saga.html) - orchestration, choreography and the lack of isolation
+- [Temporal: compensating actions](https://temporal.io/blog/compensating-actions-part-of-a-complete-breakfast-with-sagas) - the same pattern in a workflow engine
+
+---
+
+~Seb 👊

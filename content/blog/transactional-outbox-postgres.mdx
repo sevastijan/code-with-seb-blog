@@ -1,0 +1,260 @@
+---
+title: 'Transactional Outbox in Postgres: The Query That Loses Events'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['postgres', 'transactional-outbox', 'microservices', 'event-driven', 'nodejs']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'A transactional outbox stops lost events, unless the relay reads it by last id. That query missed half of 20,000 events in my test. Schema, relay and fixes.'
+---
+
+A transactional outbox is a table where you save an event in the same transaction as the change it describes. A separate process, the relay, reads the table and publishes the events. Either both the order and its event exist, or neither does.
+
+The pattern is sound. The relay is where it breaks. The most natural way to write one is "give me every row with an id above the last one I saw". In my test with 16 concurrent writers, **that query missed 9,949 of 20,000 events**. It raised no error, and the missed rows sat in the table looking normal.
+
+This article shows what the outbox protects you from, why the obvious query loses data, and two queries that do not.
+
+This is part 1 of a three-part series. Part 2 is about [running several relays with SKIP LOCKED](/blog/postgres-skip-locked-outbox-relay), and part 3 covers [sagas and compensating transactions](/blog/saga-pattern-compensating-transactions).
+
+## The problem: two writes, one crash
+
+A service saves an order in Postgres and announces it on a message broker. Those are two systems, so no single transaction covers both. Whichever you write first, a crash in between leaves them in disagreement.
+
+I ran an order service with ten orders in flight, killed the process with `SIGKILL` at a random moment, started it again, and repeated that 100 times for each approach. Then I compared the orders in Postgres with the events in a Redis stream.
+
+| Approach | Orders | Orders with no event | Events with no order | Duplicate events |
+|---|---|---|---|---|
+| Commit, then publish | 28,158 | **368** | 0 | 0 |
+| Publish, then commit | 27,870 | 0 | **140** | 0 |
+| Outbox | 21,753 | 0 | 0 | 866 |
+
+Commit first, and some orders are never announced: nobody packs them. Publish first, and some events describe orders that do not exist.
+
+You cannot fix this with a retry inside the process, because the process is what died. The numbers come from a brutal test, and a healthy service crashes rarely. But every deploy that does not drain requests, and every container that runs out of memory, is one of those kills.
+
+The outbox row in the table has its own number to notice: 866 duplicates. I will come back to it, because it is part of the design.
+
+## The table and the write
+
+```sql
+CREATE TABLE outbox (
+  id           bigserial PRIMARY KEY,
+  aggregate_id uuid        NOT NULL,
+  type         text        NOT NULL,
+  payload      jsonb       NOT NULL,
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  published_at timestamptz
+);
+
+CREATE INDEX outbox_pending ON outbox (id) WHERE published_at IS NULL;
+```
+
+The partial index holds only the rows that still wait, so it stays small however long you keep the history.
+
+The write goes through the same connection and the same transaction as the business change:
+
+```typescript
+import type { Pool } from 'pg';
+
+/** Saves the order and its event together, or not at all. */
+export async function placeOrder(pool: Pool, order: { id: string; total: number }) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('INSERT INTO orders (id, total) VALUES ($1, $2)', [order.id, order.total]);
+    await client.query(
+      'INSERT INTO outbox (aggregate_id, type, payload) VALUES ($1, $2, $3)',
+      [order.id, 'order.placed', JSON.stringify({ orderId: order.id, total: order.total })],
+    );
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+```
+
+A common mistake here is calling `pool.query()` for the second insert. It takes another connection from the pool, so it runs outside the transaction, and you are back to two separate writes.
+
+Put the data the consumers need into the payload. If you store only an id, the consumer has to call you back, and by then the order may have changed.
+
+## Why "id above the last one" loses events
+
+Here is the relay query that looks right:
+
+```sql
+-- Loses events
+SELECT * FROM outbox WHERE id > $1 ORDER BY id LIMIT 500;
+```
+
+A sequence hands out numbers when a row is inserted. Rows become visible when their transaction commits. **Those are two different orders.**
+
+1. Transaction A inserts a row and gets id 101. It stays open.
+2. Transaction B inserts a row, gets id 102, and commits.
+3. The relay reads, sees only 102, and remembers "102".
+4. Transaction A commits. Row 101 appears, below the mark.
+5. The relay asks for ids above 102. Nobody ever reads 101.
+
+I measured it with 16 writers and one relay that polls every 5 ms:
+
+| Relay query | Commit right after the insert | Commit up to 10 ms after the insert |
+|---|---|---|
+| `id > last id` | 1,808 of 20,000 missed | **9,949 of 20,000 missed** |
+| `created_at > last created_at` | 1,652 missed | 9,880 missed |
+| `published_at IS NULL` | 0 | 0 |
+| `xid8` below the oldest running transaction | 0 | 0 |
+
+Timestamps do not help, because they are also taken before the commit. And short transactions only reduce the loss: with a commit immediately after the insert, 9% of events still disappeared.
+
+Your numbers will be lower than these if you have less traffic. That makes it worse in practice. One lost event a week does not look like a design error. It looks like a bug in some consumer.
+
+The same trap waits in anything that reads a table by its highest id: sync jobs, exports to a warehouse, "changes since" endpoints.
+
+## Fix 1: mark the rows you have published
+
+Stop remembering a position. Ask for the rows that are not done:
+
+```typescript
+/** Publishes one batch. Returns how many events it handled. */
+export async function relayBatch(pool: Pool, publish: (event: OutboxRow) => Promise<void>) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query<OutboxRow>(
+      `SELECT id, aggregate_id, type, payload FROM outbox
+       WHERE published_at IS NULL
+       ORDER BY id LIMIT 100
+       FOR UPDATE SKIP LOCKED`,
+    );
+    for (const event of rows) await publish(event);
+    await client.query('UPDATE outbox SET published_at = now() WHERE id = ANY($1)', [
+      rows.map((event) => event.id),
+    ]);
+    await client.query('COMMIT');
+    return rows.length;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+```
+
+`OutboxRow` is an interface with those four columns. A row that commits late is simply found by the next poll. `SKIP LOCKED` lets a second relay take other rows instead of waiting, which has consequences for ordering that [part 2](/blog/postgres-skip-locked-outbox-relay) measures.
+
+This is my default. It is easy to understand, and a plain `SELECT` tells you what is stuck. The cost is one more write per event.
+
+## Fix 2: read by transaction id
+
+Sometimes you cannot mark rows, for example when several independent readers go through the same table. Then the position has to follow transactions and not sequences.
+
+```sql
+ALTER TABLE outbox ADD COLUMN xid xid8 NOT NULL DEFAULT pg_current_xact_id();
+CREATE INDEX ON outbox (xid, id);
+
+SELECT * FROM outbox
+WHERE (xid, id) > ($1::xid8, $2::bigint)
+  AND xid < pg_snapshot_xmin(pg_current_snapshot())
+ORDER BY xid, id
+LIMIT 500;
+```
+
+`pg_snapshot_xmin` returns the oldest transaction that is still running. Everything below it has finished, so nothing can appear there later. The technique is described well in [Oskar Dudycz's article on ordering in a Postgres outbox](https://event-driven.io/en/ordering_in_postgres_outbox/).
+
+It missed nothing in my test. It also has a cost that surprises people: **any** transaction with an id that stays open in that Postgres server holds the reader back, even one that never touches the outbox.
+
+| Relay query | Another transaction open for 5 s | Median delay | Slowest event |
+|---|---|---|---|
+| `xid` | No | 11 ms | 21 ms |
+| `xid` | Yes | **1,718 ms** | 5,011 ms |
+| `published_at IS NULL` | Yes | 7 ms | 19 ms |
+
+A migration that backfills a table for ten minutes stops this reader for ten minutes. Nothing is lost, it just waits.
+
+There is also an ordering detail. An event sorts by the moment its transaction received an id, which can be before it waited for a lock on the order. If two transactions change the same order, their events can come out reversed. Give each order a version number and send it with the event if consumers depend on the order.
+
+## Duplicates are part of the deal
+
+The relay publishes, then marks the rows. If it dies between the two, the next run publishes them again. That is where the 866 duplicates came from.
+
+You can move the crash window but not remove it. Mark first and publish second, and the same crash loses events, which is the problem you started with. So the outbox gives **at-least-once** delivery, and the consumer has to recognise a repeat.
+
+The simplest consumer saves the event id in the same transaction as its own work:
+
+```typescript
+/** Applies an event once, however many times it is delivered. */
+export async function handleOnce(
+  client: PoolClient, // inside an open transaction
+  eventId: string,
+  apply: () => Promise<void>,
+) {
+  const { rowCount } = await client.query(
+    'INSERT INTO processed_events (event_id) VALUES ($1) ON CONFLICT DO NOTHING',
+    [eventId],
+  );
+  if (rowCount === 1) await apply();
+}
+```
+
+If the work fails, the transaction rolls back and the id goes with it, so the next delivery tries again. This table is often called an inbox. It covers work inside your database. For an email or a payment, pass the event id to the provider as an idempotency key, the same way I did for [side effects in LangGraph](/blog/langgraph-checkpointer-durability-postgres).
+
+Always send the outbox id with the event. A message id created by the broker is different on the second attempt, so it cannot be used for this.
+
+## Do you need a relay at all?
+
+| Option | What you run | Choose it when |
+|---|---|---|
+| Polling relay | A loop in your own code | You have one service and a moderate number of events. Start here |
+| Change data capture, for example Debezium | Kafka Connect or Debezium Server, a replication slot | You already run Kafka, or many services need the same mechanism |
+| A job queue stored in Postgres | A library | The "event" is really a job for your own workers |
+| No outbox | Nothing | Losing an event costs nothing, or a nightly job repairs it |
+
+Change data capture reads the write-ahead log, which is already in commit order, so the lost-row problem does not exist there. It brings a different risk: a replication slot keeps the log until the reader has consumed it. If the connector stops, the disk fills. Set `max_slot_wal_keep_size` and alert on the slot's lag before you depend on it.
+
+If you want the relay to publish to something simple, [Redis Streams](/blog/redis-streams-practical-guide-vs-kafka) is what I used in the lab.
+
+## How to test your relay
+
+Two tests catch what this article describes, and both are short.
+
+**Late commit.** Open transaction A and insert an event without committing. Insert and commit an event in transaction B. Run the relay. Commit A. Run the relay again and check that both events were published.
+
+**Kill.** Run the service under load in a test environment, send it `SIGKILL` a few dozen times, then compare ids on both sides. The [crash script in the lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/outbox-saga) does exactly that.
+
+Then watch one number in production: the age of the oldest unpublished row.
+
+```sql
+SELECT coalesce(extract(epoch FROM now() - min(created_at)), 0) AS oldest_pending_seconds
+FROM outbox WHERE published_at IS NULL;
+```
+
+It catches a stopped relay, a broker that refuses messages, and a single bad event that blocks the rest.
+
+## The short version
+
+- Save the event in the same transaction as the change.
+- Never let a relay remember "the last id". Mark rows as published, or read by transaction id.
+- Expect duplicates, send a stable id, and let the consumer drop repeats.
+- Alert on the age of the oldest unpublished event.
+
+If you already have an outbox, open the relay and look at its `WHERE` clause today. When one relay is no longer enough, continue with [part 2](/blog/postgres-skip-locked-outbox-relay).
+
+## References
+
+### Sources
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/outbox-saga) - crash and missed-row tests, Postgres 16.16 on 4 CPUs, missed rows repeated on Postgres 19.0
+- [PostgreSQL: transaction ID and snapshot functions](https://www.postgresql.org/docs/current/functions-info.html#FUNCTIONS-INFO-SNAPSHOT) - `pg_current_xact_id` and `pg_snapshot_xmin`
+- [How Postgres sequences issues can impact your messaging guarantees](https://event-driven.io/en/ordering_in_postgres_outbox/) - the transaction id technique
+- [PostgreSQL: replication settings](https://www.postgresql.org/docs/current/runtime-config-replication.html) - `max_slot_wal_keep_size`
+
+### Further Reading
+- [AWS: transactional outbox pattern](https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html) - the pattern on managed services
+- [Debezium outbox event router](https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html) - the change data capture version
+
+---
+
+~Seb 👊
