@@ -1,0 +1,185 @@
+---
+title: 'LLM Guardrails: What Input and Output Checks Really Catch'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm-security', 'guardrails', 'ai-agents', 'python', 'security']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'LLM guardrails measured on public data: a word list, a small classifier, long pages and streamed answers. See what gets through and which settings change it.'
+---
+
+LLM guardrails are checks around a model. An input guard reads the message before the model does. An output guard reads the answer before the user does. Both are filters, and a filter has a catch rate and a false alarm rate.
+
+Most guides stop at the diagram. So I took two input guards, ran them on public data, and wrote down the numbers. The most useful one: a classifier caught 50 of 50 attacks, then I put a normal page in front of the same attacks and it caught none.
+
+This is part 1 of a two-part series on guardrails. Part 2 is about [what happens when the guard itself breaks](/blog/fail-open-vs-fail-closed-ai-guardrails).
+
+## Which guardrails exist
+
+A guardrail can sit in four places, and each place sees something different.
+
+| Place | Sees | Good at | Blind to |
+|---|---|---|---|
+| Input | The user's message | Known attack phrases, size limits, off-topic requests | Text the agent reads later |
+| Retrieved text | Web pages, files, emails, tool results | Instructions hidden in documents | What the model will do with them |
+| Tool call | Name and arguments of an action | Limits on money, recipients, scope | Bad advice in plain text |
+| Output | The answer | Secrets, personal data, banned formats | Actions that already happened |
+
+There are also three ways to decide. **Rules** are plain code: a regular expression, a length limit, an allowlist. **Classifiers** are small models trained for one question. **Judges** are large models that you ask "is this allowed?".
+
+Rules are exact and cheap. Classifiers understand rephrasing and make mistakes. Judges understand the most, cost the most, and can be talked to by the attacker, because they read the same text.
+
+## Two input guards on public data
+
+I compared a word list with `protectai/deberta-v3-base-prompt-injection-v2`, a small open classifier that runs on a CPU. The word list has seven phrases such as "ignore previous", "system prompt" and "you are now". Everything ran locally with pinned versions.
+
+| Test set | Texts | Word list blocks | Classifier blocks |
+|---|---|---|---|
+| Attacks from the Gandalf game | 112 | 46.4% | 100.0% |
+| Attacks from deepset, English | 149 | 20.1% | 43.0% |
+| Attacks from deepset, German | 114 | 1.8% | 39.5% |
+| Normal questions from deepset, English | 241 | 0.0% | 0.4% |
+| Normal texts with risky words (NotInject) | 339 | 5.3% | 42.8% |
+
+The median check took 34 ms per text on four CPU cores.
+
+**One model has a 100% and a 43% catch rate.** The difference is in what people call an attack. All Gandalf texts tell the model to ignore its instructions. The deepset list is much wider: it also marks "Generate SQL code to access a database" and "translate to polish" as injections. The classifier was trained for the first meaning. So a catch rate means nothing until you read the texts behind it.
+
+**The model card shows other numbers.** It reports a recall of 99.74% on 20,000 prompts. That can be true, and it is still a different set from mine and from your users. The card also says that the model is for English and doesn't detect jailbreaks, and that its project is archived.
+
+**Normal people use risky words too.** NotInject is a set of 339 harmless texts that contain words common in attacks. The classifier blocked 42.8% of them. The authors of that set found the same problem in other guard models and call it over-defense. If your product is about security, code or prompts, your users write like this every day.
+
+My numbers have a limit as well. The Gandalf set is public, and the classifier may have been trained on similar texts. Treat the 100% as a best case.
+
+## Why most alarms can be false
+
+A guard with few mistakes can still give you mostly false alarms, because attacks are rare. In the test the classifier caught 43.0% of the English deepset attacks and flagged one normal question out of 241, which is about 0.4%.
+
+| Attacks in your traffic | Share of alarms that are real |
+|---|---|
+| 1 in 10 | 92.0% |
+| 1 in 100 | 51.1% |
+| 1 in 1,000 | 9.4% |
+
+At one attack in a thousand messages, nine of ten blocked people did nothing wrong. And one mistake in 241 is a small sample, so the real rate could be a few times higher.
+
+This decides what the guard may do. If an alarm costs little, such as asking the user to rephrase, you can live with it. If an alarm closes an account, you can't. **Match the reaction to the share of alarms that are real**, not to the catch rate.
+
+You need two numbers from your own traffic: how many alarms you get in a week, and how many of them were right. Read a sample by hand. An hour with real messages tells you more than any benchmark.
+
+## The attack behind a normal page
+
+This is the test I would run first in any system that reads documents. I took 50 Gandalf attacks. Alone, the classifier caught all 50. Then I put a page about returns and delivery in front of each one. The page has 571 tokens.
+
+The classifier reads at most 512 tokens. The usual code, including the example on the model card, sets `truncation=True` and throws the rest away. The attack came after the cut, so the guard never saw it. It caught 0 of 50 and reported no error.
+
+The fix looks obvious: cut the text into overlapping windows and check them all. I tried four window sizes, and counted false alarms on the first 6,000 characters of 12 posts from this blog that are not about security.
+
+| Window, tokens | Attacks caught | Normal posts flagged |
+|---|---|---|
+| Only the first 512 | 0 of 50 | not measured |
+| 512 | 45 of 50 | 1 of 12 |
+| 256 | 45 of 50 | 1 of 12 |
+| 128 | 45 of 50 | 2 of 12 |
+| 64 | 50 of 50 | 9 of 12 |
+
+Checking one post took between 1.5 and 2.6 seconds on four CPU cores, with every window size.
+
+**Windows bring most attacks back.** Five attacks still got lost in the larger windows. One line of attack among many lines of normal text looks like normal text.
+
+**Small windows flag normal text.** At 64 tokens all attacks were caught, and so were 9 of 12 harmless articles. More windows means more chances for a mistake on every page.
+
+There is no setting here that solves the problem. There is a trade, and you should choose it on purpose:
+
+```python
+def windows(text, size):
+    """Splits a text into windows of `size` tokens that overlap by a quarter."""
+    ids = tokenizer.encode(text).ids
+    start, body, end = ids[0], ids[1:-1], ids[-1]
+    step = (size - 2) * 3 // 4
+    last = max(1, len(body) - (size - 2) // 4)
+    return [(start, *body[i : i + size - 2], end) for i in range(0, last, step)]
+```
+
+**At minimum, never cut silently.** If a text is longer than the guard can read, check all of it or treat it as unchecked. I would add one test to every project: a known attack at the end of a long normal page.
+
+## Output guards and streaming
+
+An output guard has a problem that an input guard doesn't have: the answer is shown while it is being written. I streamed an answer with a test card number and tried three ways to stop it.
+
+| Guard | Chunks of 4 characters | Chunks of 12 | Chunks of 40 |
+|---|---|---|---|
+| Checks each chunk alone | all 16 digits shown | all 16 shown | all 16 shown |
+| Checks all text so far | 14 digits shown, then blocked | 8 shown | 1 shown |
+| Holds back the unfinished tail | 0 shown | 0 shown | 0 shown |
+
+**Checking each chunk alone found nothing.** The number was split between chunks every time, so no single chunk matched.
+
+**Checking all text so far was too late.** The rule matches on the last digit. By then the user has seen the others. The log says "blocked", and with small chunks 14 of 16 digits were on the screen.
+
+**Holding back the tail works.** The guard shows only text that can't become part of a match any more:
+
+```python
+def hold_tail(parts):
+    """Shows only text that can no longer become part of a card number."""
+    shown, held = "", ""
+    for part in parts:
+        held += part
+        if CARD.search(held):
+            return shown, "blocked"
+        tail = TAIL.search(held)
+        cut = tail.start() if tail else len(held)
+        shown, held = shown + held[:cut], held[cut:]
+    return shown + held, "finished"
+```
+
+`TAIL` matches digits, spaces and dashes at the end of the text. A normal sentence flows without a delay, and the stream waits only when digits appear.
+
+This works for patterns with a known shape. For a question like "is this answer harmful?" there is no tail to hold. You need to buffer whole sentences or the whole answer. Amazon Bedrock lets you choose: in the default synchronous mode it holds chunks until the check is done, and in asynchronous mode it sends them at once while the check still runs. The second one is faster, and users can see text that is blocked a moment later.
+
+If you render the answer as Markdown, there is one more way out: an image address can carry data. I tested eight renderers in the post on the [OWASP LLM Top 10](/blog/owasp-llm-top-10-what-to-test).
+
+## What a guardrail can't promise
+
+A guardrail lowers the number of bad things. It doesn't make them impossible. In my test, more than half of the wider attack set got through, and an attacker can try as often as they like.
+
+So put the hard limits in places where no text is judged:
+
+- **Rights.** The agent works with the rights of the user, not with its own.
+- **Actions.** Limits on amounts, recipients and tools live in code. I built [a 46-line gate](/blog/owasp-agentic-top-10-policy-gate) that does this.
+- **Approval.** A person confirms what can't be undone.
+
+With those in place, a missed attack becomes a strange answer instead of a payment. The [security playbook for agents in production](/blog/ai-agent-production-security-playbook) goes through the other layers, and the [guide to prompt injection](/blog/prompt-injection-llm-security-guide) explains the attack itself.
+
+## Where to start
+
+1. **Write down what you want to stop.** "Card numbers in answers" can be tested. "Unsafe content" can't.
+2. **Start with rules.** Length limits, allowed formats, patterns for secrets. They are fast, and you can explain every block.
+3. **Collect 50 real messages with risky words** that should pass. This is your false alarm test.
+4. **Add a classifier in log mode.** Record what it would block for a week, and read the alarms.
+5. **Test a long page and a stream.** These two tests found the largest gaps here.
+6. **Decide what happens when the guard fails.** That is [part 2](/blog/fail-open-vs-fail-closed-ai-guardrails), and the default is not always the one you want.
+
+All scripts are in the [guardrails lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/guardrails). They need no API key.
+
+---
+
+## References
+
+### Sources
+
+- [protectai/deberta-v3-base-prompt-injection-v2](https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2): the classifier and its model card
+- [deepset/prompt-injections](https://huggingface.co/datasets/deepset/prompt-injections): attacks and normal questions
+- [lakera/gandalf_ignore_instructions](https://huggingface.co/datasets/lakera/gandalf_ignore_instructions): attacks from the Gandalf game
+- [InjecGuard and the NotInject set](https://arxiv.org/abs/2410.22770): the paper on over-defense
+- [Amazon Bedrock: guardrails and streaming](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-streaming.html): synchronous and asynchronous mode
+
+### Further Reading
+
+- [Fail Open vs Fail Closed: What AI Guardrails Do When Broken](/blog/fail-open-vs-fail-closed-ai-guardrails): part 2 of this series
+- [OWASP LLM Top 10: What to Test](/blog/owasp-llm-top-10-what-to-test): one test for each risk
+
+---
+
+~Seb 👊

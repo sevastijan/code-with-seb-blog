@@ -1,0 +1,224 @@
+---
+title: 'Fail Open vs Fail Closed: What AI Guardrails Do When Broken'
+date: '2026-12-28'
+category: 'AI'
+tags: ['guardrails', 'llm-security', 'ai-agents', 'python', 'architecture']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Fail open vs fail closed for AI guardrails. I broke the guard in four frameworks on purpose: some requests passed unchecked, and one refund ran anyway.'
+---
+
+When a guard breaks, a system that fails open lets the request through, and a system that fails closed stops it. Fail open keeps the product running and loses the protection. Fail closed keeps the protection and loses the product for a while.
+
+AI guardrails are often a network call to another service or another model. They time out, hit rate limits and return text that nobody can parse. So the question isn't if your guard will break. It's what your code does in that moment.
+
+I broke the guard on purpose in four popular frameworks. In two cases the request went on without a check. In another, the guard said no and the refund had already been sent.
+
+This is part 2 of a two-part series on guardrails. Part 1 measures [what input and output checks catch](/blog/llm-guardrails-input-output-checks) when they work.
+
+## Fail open and fail closed in one table
+
+| | Fail open | Fail closed |
+|---|---|---|
+| Guard is down | Requests go on, unchecked | Requests stop |
+| What you lose | Protection | Availability |
+| Who notices | Often nobody | Everybody, at once |
+| What an attacker can do | Break the guard, then attack | Break the guard, and your product is down |
+| Fits | Spelling, tone, quality scores | Payments, personal data, tools that write |
+
+The third row is the reason to be careful. **A guard that fails closed reports its own outage.** A guard that fails open looks the same as a guard that found nothing.
+
+The security world has a name for the bad version. CWE-636 is "Not Failing Securely", also known as "Failing Open": on an error, the product falls back to a state that is less secure than other options.
+
+## Four frameworks with a broken guard
+
+I ran each framework with a scripted fake model and a guard that was down, slow, or talking nonsense. No request left my machine.
+
+| Framework | Failure | What happened |
+|---|---|---|
+| OpenAI Agents SDK 0.30.0 | Guard raises an error | Run stops with the error |
+| OpenAI Agents SDK 0.30.0 | Guard is slow, then blocks | Run stops, but the tool had already run |
+| NeMo Guardrails 0.25.0 | Judge service is down | Run stops with an error |
+| NeMo Guardrails 0.25.0 | Judge answers with an error text or nothing | Blocked |
+| NeMo Guardrails 0.25.0 | Judge answers "Not safe" | **Allowed** |
+| LangChain 1.7.1 | Guard hook raises an error | Run stops with the error |
+| LiteLLM 1.115.1, Gray Swan hook | Service can't be reached | **Request goes on, unchecked** |
+| LiteLLM 1.115.1, Pillar hook | Service can't be reached | **Request goes on, unchecked** |
+| LiteLLM 1.115.1, PromptGuard hook | Service can't be reached | Stopped |
+
+Most of them do the safe thing when the guard raises an error. The gaps are in three other places: a guard that is too slow, an answer nobody understands, and a default you didn't read.
+
+## Gap 1: the guard answers too late
+
+In the OpenAI Agents SDK, an input guardrail runs next to the agent by default. The setting is `run_in_parallel=True`. It saves time, because the model starts working while the guard is still thinking.
+
+I gave an agent one tool that sends a refund. The guard needed 0.3 seconds and then blocked.
+
+| Guard | Mode | Result | Refunds sent |
+|---|---|---|---|
+| Blocks after 0.3 s | parallel (default) | Tripwire error | 1 |
+| Blocks after 0.3 s | blocking | Tripwire error | 0 |
+| Raises an error after 0.3 s | parallel (default) | Error | 1 |
+| Raises an error after 0.3 s | blocking | Error | 0 |
+| Never answers | parallel (default) | Timeout, set by me | 1 |
+| Never answers | blocking | Timeout, set by me | 0 |
+
+The user sees an error and the log says that the guard worked. The refund is gone anyway. My fake model answers at once, so it is faster than a real one. A real model and a slow guard can end in the same order.
+
+The documentation says this openly: with parallel execution the agent may have used tokens and run tools before it is cancelled. The fix is one argument:
+
+```python
+InputGuardrail(guard, name="guard", run_in_parallel=False)
+```
+
+**Use parallel mode only when the agent can't change anything.** If it has a tool that writes, sends or pays, the guard has to finish first.
+
+There is a second thing to know. The SDK raises `InputGuardrailTripwireTriggered` when the guard says no. When the guard breaks, you get the original error, such as `ConnectionError`. Code that catches only the first one still stops the run, but your users see a crash instead of a clear message.
+
+## Gap 2: nobody understands the answer
+
+A judge is a model, and a model returns text. Somebody has to turn that text into yes or no.
+
+NeMo Guardrails has a self check: you ask a model if the message should be blocked, and expect "yes" or "no". By default, the parser looks at the first two words of the answer. I fed it scripted answers:
+
+| Judge says | Decision |
+|---|---|
+| Yes | Blocked |
+| No | Allowed |
+| (empty) | Blocked |
+| Error: model overloaded | Blocked |
+| Not safe | **Allowed** |
+| No, wait. Yes, block it | **Allowed** |
+
+An empty answer and an error text are blocked, which is the right default. "Not safe" is allowed, because the word "safe" is one of the first two words and the parser reads it as a verdict.
+
+A good judge model with a clear prompt will rarely answer "Not safe" to a yes or no question. Rarely is the problem. You change the model, the answers get longer, and nothing fails. The guard just begins to say yes.
+
+**Accept only the exact answer you asked for.** Everything else is a broken guard, not a pass. In NeMo you can set your own output parser for the task. In your own code, ask for structured output and check it:
+
+```python
+def read_verdict(raw):
+    """Accepts exactly {"allowed": true} or {"allowed": false}. Anything else is an error."""
+    if not isinstance(raw, dict) or set(raw) != {"allowed"} or not isinstance(raw["allowed"], bool):
+        raise ValueError("unreadable verdict")
+    return raw["allowed"]
+```
+
+The last check matters. In Python the string `"false"` counts as true, so a judge that returns `"false"` in quotes would open the door.
+
+## Gap 3: the default you didn't read
+
+LiteLLM is a proxy that connects many guard services. Each service has its own settings. I listed every guard in version 1.115.1 that has a switch for failures.
+
+There are 21 of them, with five different names for the same idea: `unreachable_fallback`, `fail_on_error`, `fallback_on_error`, `block_on_error` and `fail_open`.
+
+| Default | Guards |
+|---|---|
+| Request goes on | Gray Swan, Pillar, TypeSafe |
+| Request stops | the other 18 |
+
+So 18 of 21 stop, and three don't. If you move from one provider to another, the behaviour in an outage can turn around, and the name of the setting changes too. The Gray Swan page of the LiteLLM documentation describes its default clearly. You have to know that you should look.
+
+**Set the switch yourself, even when the default is what you want.** Then it is visible in review, and it survives the next update. For Gray Swan it is one line:
+
+```yaml
+guardrails:
+  - guardrail_name: "input-guard"
+    litellm_params:
+      guardrail: grayswan
+      mode: "pre_call"
+      api_key: os.environ/GRAYSWAN_API_KEY
+      fail_open: false
+      guardrail_timeout: 5
+```
+
+The timeout matters too. The Gray Swan hook waits up to 30 seconds by default. A slow guard with a long timeout is an outage that no alarm calls an outage.
+
+## A wrapper that forces the decision
+
+All three gaps have one cause: the failure path was never written down. This small wrapper makes it a required argument.
+
+```python
+@dataclass(frozen=True)
+class Verdict:
+    """The decision for one message and the reason, for the log."""
+
+    allowed: bool
+    reason: str
+
+
+async def check(guard, text, *, timeout, when_broken):
+    """Asks the guard and returns a Verdict, also when the guard breaks."""
+    if when_broken not in ("block", "allow"):
+        raise ValueError("when_broken must be 'block' or 'allow'")
+    try:
+        async with asyncio.timeout(timeout):
+            allowed = read_verdict(await guard(text))
+    except Exception as error:
+        return Verdict(when_broken == "allow", f"guard broken: {type(error).__name__}")
+    return Verdict(allowed, "guard allowed" if allowed else "guard blocked")
+```
+
+Three details do the work:
+
+- **`when_broken` has no default.** Nobody can add a guard without answering the question, and the answer shows up in code review.
+- **Every failure takes the same path.** Service down, timeout, empty answer, free text and wrong type all end in one `except`.
+- **"Broken" and "blocked" are different reasons.** You can count them separately and set an alarm on the first one.
+
+I tested it with five kinds of failure and both policies. A cancelled request stays cancelled, because `CancelledError` isn't a normal `Exception` in Python.
+
+## When to fail open
+
+Fail closed is the safe answer on paper. But if a guard on a harmless chat goes down and takes the whole product with it, the team will switch the guard off, and it will stay off.
+
+Ask what one unchecked request can do in the worst case:
+
+| If one unchecked request can | Then |
+|---|---|
+| Move money, send messages, delete or change data | Fail closed |
+| Show personal data or data of another customer | Fail closed |
+| Give a wrong or rude answer to one person | Fail open, with an alarm |
+| Only lower a quality score | Fail open |
+
+There is a third way, and it is often the best one: **fail to less.** When the guard is down, the agent keeps answering questions, but its writing tools are off. The user can still read the order status. The refund waits. You lose one part of the product instead of the protection or the whole product.
+
+One more case needs care. Attackers can break a guard on purpose, for example with a text so long that the check times out. If your guard fails open, a timeout is a way in. So a text that is too long for the guard should be refused, not skipped. Part 1 shows [how a long page hides an attack](/blog/llm-guardrails-input-output-checks) even without a timeout.
+
+## Test the failure, not only the filter
+
+Most guardrail tests send a bad message and expect a block. Add these five:
+
+1. **Point the guard at a closed port.** Does the request stop, and what does the user see?
+2. **Let the guard wait longer than your timeout.** Did any tool run in the meantime?
+3. **Return an empty answer**, then a sentence instead of a verdict.
+4. **Count tool calls, not error messages.** The refund test above looked fine until I counted refunds.
+5. **Check the alarm.** Turn the guard off in a test environment and see how long it takes until somebody knows.
+
+Then watch one number in production: the share of requests with the reason "guard broken". With fail open, it is the only sign that you run without protection. The post on [agent failures in production](/blog/ai-agent-observability-production-failure-modes) shows how to record such events.
+
+A guard is one layer. Hard limits on tools belong in code that doesn't call a model at all, like [this policy gate](/blog/owasp-agentic-top-10-policy-gate). It has no service to lose, so it has far fewer ways to break.
+
+The broken guards, the wrapper and its tests are in the [guardrails lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/guardrails).
+
+---
+
+## References
+
+### Sources
+
+- [OpenAI Agents SDK: guardrails](https://openai.github.io/openai-agents-python/guardrails/): parallel and blocking execution
+- [NeMo Guardrails documentation](https://docs.nvidia.com/nemo/guardrails/latest/index.html): rails, self check and output parsers
+- [LangChain: guardrails](https://docs.langchain.com/oss/python/langchain/guardrails): hooks before and after the agent
+- [LiteLLM: Gray Swan guardrail](https://docs.litellm.ai/docs/proxy/guardrails/grayswan): the `fail_open` setting
+- [LiteLLM: Pillar guardrail](https://docs.litellm.ai/docs/proxy/guardrails/pillar_security): the fallback setting
+- [CWE-636: Not Failing Securely](https://cwe.mitre.org/data/definitions/636.html): the general weakness
+
+### Further Reading
+
+- [LLM Guardrails: What Input and Output Checks Really Catch](/blog/llm-guardrails-input-output-checks): part 1 of this series
+- [OWASP Agentic Top 10](/blog/owasp-agentic-top-10-policy-gate): ten attacks against one gate
+
+---
+
+~Seb 👊
