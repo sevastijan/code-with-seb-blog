@@ -1,0 +1,168 @@
+---
+title: 'LLM Token Cost: Estimate the Bill Before You Build'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'cost', 'ai-agents', 'prompt-caching', 'architecture']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'How to estimate LLM token cost before you build: why 40 messages cost 400 times more than one, why the average misleads, and which assumption matters most.'
+---
+
+To estimate the token cost of a language model, multiply input and output tokens by their prices for **every request**, and remember that each request sends the whole conversation again. So the cost grows with the square of the number of messages. If you only multiply one message by the number of messages, a long chat costs ten times more than planned.
+
+This article gives a method that fits into a small table, with public prices from December 2026. No model was called. The script counts what a provider would bill.
+
+This is part 2 of a two-part series. Part 1 estimates [traffic and servers](/blog/back-of-the-envelope-calculation).
+
+## The five numbers you need
+
+For an assistant that answers from documents, I assumed:
+
+| Part of a request | Tokens |
+|---|---|
+| Instructions, once | 1,500 |
+| Question of the user | 60 |
+| Documents found for each question | 2,000 |
+| Answer | 300 |
+| Messages in a conversation | varies |
+
+The question is tiny. That is typical: users write 60 tokens, and the system sends 3,500 around them. An estimate that starts with "our users write short messages" begins at the wrong end.
+
+Count the parts with the tokenizer of your model and not with "characters divided by four". In other languages and in JSON, [this rule is far off](/blog/llm-rate-limiting-tokens-per-minute).
+
+## Why the cost grows with the square
+
+A model has no memory. Your application sends the old messages again each time. These are the costs with Claude Sonnet 5.6 at [2 USD for a million input tokens and 10 USD for output](https://openrouter.ai/anthropic/claude-sonnet-5.6):
+
+| Messages | Input tokens | Simple guess | Real cost | With a prompt cache |
+|---|---|---|---|---|
+| 1 | 3,560 | 0.010 USD | 0.010 USD | 0.012 USD |
+| 5 | 41,400 | 0.05 USD | 0.10 USD | 0.05 USD |
+| 10 | 141,800 | 0.10 USD | 0.31 USD | 0.10 USD |
+| 20 | 519,600 | 0.20 USD | 1.10 USD | 0.21 USD |
+| 40 | 1,983,200 | 0.40 USD | **4.09 USD** | 0.52 USD |
+
+The simple guess is the price of the first message times the number of messages. At 40 messages, it is wrong by a factor of ten. A conversation of 40 costs 400 times as much as one with a single message.
+
+The cache changes the picture. Old messages are then read for 0.10 USD instead of 2, and the cost grows almost in a straight line. For a single message, the cache is more expensive, because writing to it costs extra.
+
+### Agents are long conversations
+
+An agent calls the model once for each step, and each result of a tool stays in the history. With 3,000 tokens of instructions and 1,500 tokens for each result:
+
+| Steps | No cache | With a cache |
+|---|---|---|
+| 5 | 0.09 USD | 0.04 USD |
+| 10 | 0.25 USD | 0.07 USD |
+| 20 | 0.84 USD | 0.15 USD |
+| 40 | **2.99 USD** | 0.36 USD |
+
+Nobody sees these 40 messages, because they happen inside one task. So ask "how many steps" before you ask "how many tasks". And set a limit for the steps, since an agent that runs in circles has no natural end.
+
+## The average is a trap
+
+You measured that a conversation has 5 messages on average. So you calculate the price of 5 messages and multiply by the number of conversations. This is wrong too, and in one direction only.
+
+I simulated 100,000 conversations. Most were short, with a median of 3 messages, and 3% had 40. The average was 5:
+
+| Calculation | Cost for each conversation |
+|---|---|
+| Price of an average conversation | 0.10 USD |
+| Average of all real prices | **0.21 USD** |
+
+The real bill was more than twice the estimate. The long 3% caused 58% of the cost. The distribution is my assumption, but the effect is general: when the cost grows with the square, a few long conversations pay for all the others.
+
+This has a practical side. You do not have to make every conversation cheaper. Look after the long ones:
+
+- summarise the history after 10 messages,
+- offer a new conversation when the subject changes,
+- set an upper limit for one user and day.
+
+## Which assumption matters most
+
+You will not know the exact numbers before the start. So find out which one is worth measuring. I doubled one assumption at a time for 10,000 conversations with 5 messages:
+
+| Twice as many or as long | Bill |
+|---|---|
+| Base | 978 USD |
+| Messages in a conversation | **+221%** |
+| Conversations | +100% |
+| Documents for each question | +61% |
+| Length of the answer | +21% |
+| Instructions | +15% |
+| Length of the question | +2% |
+
+Teams often discuss the length of the instructions, because they write them. Here they hardly matter. The number of messages and the size of the documents decide, and both are design decisions.
+
+Test this with ten people for two days before you calculate further. Their conversations are worth more than any table on the internet, this one included.
+
+## What to change when the result is too high
+
+The same 10,000 conversations, with one change each:
+
+| Change | Bill |
+|---|---|
+| Base: Claude Sonnet 5.6 | 978 USD |
+| Remove old documents from the history | 578 USD |
+| Prompt cache | 475 USD |
+| Gemini 4 Hydrogen, no other change | 734 USD |
+| Claude Haiku 5.5, no other change | **49 USD** |
+
+The first change costs a few lines of code. The documents for question 1 are rarely needed for question 5, so keep the messages and drop the documents. Be careful when you combine it with a cache: if you change the beginning of the history, [the cache no longer matches](https://platform.claude.com/docs/en/build-with-claude/prompt-caching).
+
+The smallest model is 20 times cheaper here. That says nothing about its answers. Test it on your own questions, because a [cheaper model with a few percent more errors](/blog/llm-routing-cost-vs-accuracy) can cost more in support. Tokens are also not equal between providers: each model has its own tokenizer, and the same text can give a different number.
+
+## What the table does not show
+
+Add these, or the bill will surprise you:
+
+- **Thinking tokens.** Models that reason produce tokens you never see, and you pay for them as output. In a simple estimate, multiply the output by three until you have measured it.
+- **Repeated calls.** An answer in the wrong format is called again. Five percent of repeats are five percent more cost.
+- **Tests.** An evaluation with 200 questions on every change is real traffic. In small products, it can be larger than the traffic of the users.
+- **Everything around the model.** Embeddings, search, reranking and logs. Mostly small, but look once.
+- **Long requests.** Some models have a higher price above a certain length. One example is explained in [this article on pricing](/blog/gpt-6-astra-pricing-cost-control-guide).
+
+## From cost to a decision
+
+The sum in USD says little alone. Divide it by something the business knows:
+
+```text
+cost per answer    = 0.10 USD / 5 messages       = 0.02 USD
+cost per customer  = 0.21 USD x 30 conversations = 6.30 USD a month
+```
+
+If the customer pays 200 USD a month, 6.30 is no problem, and further savings are a waste of time. If they pay 9 USD, the feature needs another design and not a better prompt.
+
+Give a range here too, for example "between 3 and 12 USD". Then agree on a number at which you act, and [record the real cost for each customer](/blog/saas-cost-per-customer) from the first day.
+
+## The method in seven lines
+
+1. Count the tokens of each part with a real tokenizer.
+2. Write down how many messages or steps a task has, as short, normal and long.
+3. Calculate each of the three with the whole history in every request.
+4. Weigh them by how often they happen. Do not calculate with the average.
+5. Add thinking, repeats and tests.
+6. Double each assumption once, and measure the one with the largest effect.
+7. Divide by customers and compare with the price.
+
+## The short version
+
+The history is the bill. One message is cheap, and 40 messages in one conversation are 400 times more expensive than one. A cache or a shorter history changes that more than any clever wording.
+
+Estimate three lengths instead of an average, find the assumption that matters, and measure it with a few real people. Then you can build without fear of the first invoice.
+
+## References
+
+### Sources
+- [OpenRouter: Claude Sonnet 5.6](https://openrouter.ai/anthropic/claude-sonnet-5.6) - prices for input, cache and output
+- [OpenRouter: models API](https://openrouter.ai/api/v1/models) - current prices of all models used here
+- [Anthropic: prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) - when a cache matches and what writing costs
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/estimation) - the cost model, ready for your own numbers
+
+### Further Reading
+- [KodeKloud: count tokens and estimate costs](https://kodekloud.com/blog/count-tokens-and-estimate-llm-api-costs/) - how wrong the rule of four characters can be
+
+---
+
+~Seb 👊

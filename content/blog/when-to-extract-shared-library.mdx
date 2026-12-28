@@ -1,0 +1,153 @@
+---
+title: 'Shared Library or Copied Code? When to Extract and When to Wait'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['architecture', 'monorepo', 'typescript', 'code-reuse', 'npm']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'When to extract a shared library and when to copy the code: four questions, five ways to share, and a test in which a one-line function cost 516 kB.'
+---
+
+Extract a shared library when the copies must change together, because a difference between them would be a bug. If they only look the same today, copy the code. A library saves writing a few lines once. It costs versions, releases and agreement between teams for as long as it exists.
+
+This article gives four questions for the decision, five ways to share code, and measurements of what a careless shared package does to its users.
+
+This is part 1 of a two-part series. Part 2 covers [versions and breaking changes in a TypeScript library](/blog/typescript-library-breaking-changes).
+
+## Same code or same reason to change?
+
+Two pieces of code can be identical for two reasons:
+
+| | Same knowledge | Same by chance |
+|---|---|---|
+| Example | How a tax is rounded on an invoice | Both forms have a name and an email |
+| If one copy changes | The other is now wrong | The other is still right |
+| Good answer | One place | Two copies |
+
+The DRY rule, "don't repeat yourself", was about knowledge and not about text. Sandi Metz put the other half into one sentence: [duplication is far cheaper than the wrong abstraction](https://sandimetz.com/blog/2016/1/20/the-wrong-abstraction).
+
+You can recognise the wrong abstraction later by its parameters. A shared function gets a flag for team A, then another for team B. After a year it has eight flags, and nobody dares to touch it.
+
+## Four questions before you extract
+
+1. **Must all copies change on the same day?** If the answer is yes, one place is right. If each team can follow when it likes, a copy may be better.
+2. **Has it been stable for a while?** Code that changes every week will produce a release every week, for everybody.
+3. **Are there three real users?** With one, you guess what others need. With two, you see one difference. With three, you see the pattern.
+4. **Who owns it?** Write down a name. A library without an owner becomes old code that everybody depends on.
+
+If one answer is no, wait. Extracting later is easy, because the copies show you what is really common. Taking a wrong library apart is hard.
+
+### What usually belongs in a library
+
+- Technical code that knows nothing about the business: logging, tracing, retries, the login check.
+- Rules that must be equal everywhere, such as tax rounding or a file format.
+- Components of a design system.
+- A client for your own API, generated from its description.
+
+### What usually does not
+
+- **Domain models**, such as one `Customer` class for all services. Billing and support need different customers. One class forces them to release together, and that was the reason to split the services.
+- **A package called `utils` or `common`.** It has no subject, so everything fits. Soon every service depends on it and gets each change.
+- **Wrappers around a library that hide it.** They always miss the one option you need.
+
+## What a shared package can cost its users
+
+I built a package as many teams have it. It has four small helpers: money, dates, a form schema and lists. The last three use date-fns, Zod and lodash. An app imports only `money`, which is one line without dependencies:
+
+| How the app gets the function | Browser bundle | Start of a Node process |
+|---|---|---|
+| Copy | 0.1 kB | 26 ms |
+| Shared, one index file | **516 kB** | **610 ms** |
+| Shared, `sideEffects: false` | 0.1 kB | **619 ms** |
+| Shared, own entry point | 0.1 kB | 28 ms |
+
+One line of code cost half a megabyte in the browser and more than half a second at each start on the server. The bundler was esbuild, and the code is in the [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/shared-library).
+
+The third row is the interesting one. The setting `sideEffects: false` tells the bundler that it may drop unused files, and in the browser it worked. Node has no bundler. It loads the index file and everything behind it. For a serverless function, that is time in every cold start.
+
+The fix works in both places: give each subject its own entry point.
+
+```json
+{
+  "name": "@acme/shared",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./money": "./dist/money.js",
+    "./dates": "./dist/dates.js"
+  }
+}
+```
+
+There is no `"."` in this list on purpose. Without an index file, nobody can import everything by accident.
+
+## Five ways to share
+
+| Way | A change reaches everybody | Good for |
+|---|---|---|
+| Copy | Never, by itself | Small things, unclear rules |
+| Package in a monorepo | With the next commit | Teams that release from one repository |
+| Published package | When each team updates | Several repositories, external users |
+| Service with an API | At once | Rules with their own data |
+| Generated code | When it is generated again | API clients, types, configuration |
+
+### Package in a monorepo
+
+This is the cheapest real library. There are no versions, and whoever changes the code also fixes the users in the same pull request. The compiler shows where. [Turborepo and Nx](/blog/monorepo-turborepo-nx-react-nextjs-guide) help to test only what changed.
+
+### Published package
+
+You need it when the users live in other repositories. From now on, several versions run at the same time. If you fix a security problem, you have to know who still uses the old version. Part 2 is about this.
+
+### Service
+
+A service is right when the rule needs data or must change for everybody at once. It is a bad way to share a function. In my test, a call to the function took 61 nanoseconds. The same call over HTTP on the same machine took 73 microseconds, more than 1,000 times longer. A real network is slower, and it can fail.
+
+### Generated code
+
+People forget this one. If the shared thing is a description, share the description. An OpenAPI file can produce a client for each language, and no team has to maintain it by hand.
+
+## An internal SDK is a product
+
+When a library wraps your own platform, people call it an SDK. The difference is not technical. Its users are colleagues who have other work to do, and they compare it with writing the call themselves.
+
+- **The first success takes five minutes.** One example in the README that works when copied.
+- **Leave a way out.** Allow access to the raw client. Otherwise one missing option stops a team.
+- **Few dependencies.** Each one is a possible conflict with a version in the user's project.
+- **Errors say what to do.** "Token expired, call `login()` again" saves a message to your team.
+- **Never read global settings.** Take the configuration as a parameter, so tests stay simple.
+
+Ask one question every few months: if the teams were free to choose, would they still use it?
+
+## How to extract without a big plan
+
+1. Leave the copies where they are and put a comment on each that names the others.
+2. When you change the third one in the same way, write tests that all three pass.
+3. Move one copy into the package. Let one team use it for a few weeks.
+4. Move the others. Delete each copy in the same pull request that adds the import.
+5. Do not add options that no current user needs.
+
+And the way back: if a user needs a flag that nobody else wants, let them take the code out of the library and own it. That is not a failure. It keeps the shared part small.
+
+## The short version
+
+Share knowledge and copy coincidence. Wait for the third user, name an owner, and prefer a package in one repository to a published one.
+
+If you build a package, give each subject its own entry point and measure what one import costs. Then read [which changes break your users](/blog/typescript-library-breaking-changes), because the list is longer than most people expect.
+
+## References
+
+### Sources
+- [Sandi Metz: The Wrong Abstraction](https://sandimetz.com/blog/2016/1/20/the-wrong-abstraction) - why a flag for each user is a warning
+- [Philipp Hauer: don't share libraries among microservices](https://phauer.com/2016/dont-share-libraries-among-microservices/) - technical code against domain models
+- [Node.js: package entry points](https://nodejs.org/api/packages.html#package-entry-points) - the `exports` field
+- [esbuild: tree shaking and side effects](https://esbuild.github.io/api/#tree-shaking) - what `sideEffects` does
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/shared-library) - bundle size, start time and call time
+
+### Further Reading
+- [Google: Why Google stores billions of lines of code in a single repository](https://research.google/pubs/why-google-stores-billions-of-lines-of-code-in-a-single-repository/) - one version for everybody
+
+---
+
+~Seb 👊

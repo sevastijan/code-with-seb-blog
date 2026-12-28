@@ -1,0 +1,192 @@
+---
+title: 'Breaking Changes in TypeScript Libraries: 15 Changes Tested'
+date: '2026-12-28'
+category: 'Development'
+tags: ['typescript', 'npm', 'semver', 'library-design', 'versioning']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Which change to a TypeScript library is a breaking change? I tested 15 harmless-looking ones: six stop the compiler, seven break the program silently.'
+---
+
+A breaking change is any change after which code that worked stops working, even if you only fixed a bug or added something. In TypeScript there are two ways to break a user: the compiler reports an error, or the program compiles and does something else. The second is worse.
+
+I made 15 changes to a small library, each one harmless at first sight. For each, I checked whether a consumer still compiles and still gives the same result.
+
+This is part 2 of a two-part series. Part 1 asks [when a shared library is worth it](/blog/when-to-extract-shared-library). For HTTP interfaces, see [breaking changes in an API](/blog/api-versioning-breaking-changes).
+
+## The result
+
+| Change | Compiler | Program |
+|---|---|---|
+| Add an optional field to the options | ok | ok |
+| Add an optional field to the result | ok | ok |
+| Add a value to a union in the result | **error** | ok |
+| Return `undefined` where it threw before | **error** | ok |
+| Return a `readonly` array | **error** | ok |
+| Add a private field to a class | **error** | ok |
+| Add a required field to an interface that users implement | **error** | crash |
+| Add an `exports` map to package.json | **error** | crash |
+| Add an optional parameter | ok | **wrong result** |
+| Make a function without a result `async` | ok | **crash** |
+| Throw another error class | ok | **wrong path** |
+| Freeze a returned object | ok | **crash** |
+| Change a default value | ok | **wrong result** |
+| Reject input that was accepted before | ok | **crash** |
+| Fix a rounding bug | ok | **wrong result** |
+
+Two of 15 were harmless. Six stopped the compiler, and seven passed it and broke the program. Each result depends on how the consumer uses the library, so the table shows what can happen and not what always happens. The [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/shared-library) has every case with its consumer.
+
+## The compiler errors that surprise maintainers
+
+### A new value in a union
+
+The library adds `'refunded'` to `'open' | 'paid'`. Careful users write a `switch` that lets the compiler check all cases:
+
+```typescript
+switch (status) {
+  case 'open': return 'Open';
+  case 'paid': return 'Paid';
+  default: {
+    const none: never = status; // error when a value is added
+    return none;
+  }
+}
+```
+
+So your best users get the error, and the careless ones get an empty label. If a list will grow, say so in the documentation from the start and ask for a default case.
+
+### A private field
+
+It is private, so nobody can see it. But TypeScript compares types by their structure, and [a class with a private field only accepts its own instances](https://www.typescriptlang.org/docs/handbook/type-compatibility.html#private-and-protected-members-in-classes). In the test, a user passed a simple object as a fake client:
+
+```typescript
+call({ get: () => 'fake' }); // compiled, until the class got a private field
+```
+
+The same happens when two versions of your library are installed. The two classes look equal and do not fit together. Accept an interface in your functions and not a class, and both problems disappear.
+
+### Fields that users read and fields that users write
+
+An extra field in a result is fine, because users only read it. A required field in something users create is an error for all of them. Before you add a field, ask who creates the object.
+
+## The silent ones
+
+These seven are dangerous, because the update looks green.
+
+### An optional parameter
+
+This is the most famous trap. The library had `toNumber(text)` and got a second, optional parameter for the base. A consumer passed the function to `map`:
+
+```typescript
+['10', '20'].map(toNumber); // before: [10, 20], after: [10, NaN]
+```
+
+The method `map` calls the function with the value, the index and the array. The index is now the base. An option object is safer: `toNumber(text, { base })`. In this example the compiler would then report the mistake, because an index is not an object.
+
+### From sync to async
+
+The function returned nothing before, and now it returns a promise. The compiler accepts that, because ignoring a result is allowed. But a `try` around the call no longer catches the error, and Node ends the process.
+
+The rule `no-floating-promises` from [typescript-eslint](https://typescript-eslint.io/rules/no-floating-promises/) finds this on the side of the user. On your side, give the new function a new name.
+
+### Errors, defaults and bug fixes
+
+An error class is part of the interface, because users check for it. Nothing in the types says which errors a function throws. So the compiler cannot help, and the changelog must.
+
+Default values work the same way. Whoever did not pass the value trusted the old one.
+
+And a bug fix changes behaviour by definition. The rounding was wrong, and somebody has a report that expects the wrong number. Release it as a patch if the documentation always promised the correct result. Write it into the changelog in any case. There is [a comic about this](https://xkcd.com/1172/) that every maintainer knows.
+
+## What tools can see
+
+Tools such as [API Extractor](https://api-extractor.com/) write the public types into one file. A change in this file is visible in the pull request. That is worth a lot, and I would use it in every library with more than one user.
+
+But look at what they can see. In my test, the generated type file changed in 10 of 15 cases. Freezing an object, a new default, stricter input, the rounding fix and the `exports` map left no trace in it.
+
+So you need two nets:
+
+| Net | Catches |
+|---|---|
+| Diff of the public types in each pull request | Changes of the interface |
+| Tests of the real consumers against the new version | Changes of the behaviour |
+
+The second net is easy inside a company. Take the three largest consumers, install the new version from the pull request and run their tests. In a [monorepo](/blog/monorepo-turborepo-nx-react-nextjs-guide) this happens by itself.
+
+## Which number to raise
+
+In [semantic versioning](https://semver.org/), a version has three numbers: a breaking change raises the first, a new feature the second and a fix the third. The rules are clear. The question is what counts as breaking, and for types there is a [separate proposal](https://www.semver-ts.org/) with the details.
+
+A practical reading for an internal library:
+
+| Change | Number |
+|---|---|
+| A correct program can stop compiling or behave differently | Major |
+| The type is stricter, but only wrong programs notice | Minor, with a note |
+| New function, new optional field in options | Minor |
+| The behaviour now matches the documentation | Patch, with a note |
+
+Write down what is not part of the promise: files that are not in `exports`, everything marked as internal, and the exact text of messages.
+
+That is also the best reason for an `exports` map on day one. In the test, adding it later broke a user who imported `lib/dist/index.js`. If it exists from the start, nobody can depend on your folders.
+
+## Old versions never leave
+
+You release a new major version and expect that people update. Here is the share of downloads by major version on npm in the last week of December 2026:
+
+| Package | Newest major in the list | Share | An old one | Share |
+|---|---|---|---|---|
+| zod | 4 | 75% | 3 | 25% |
+| react | 19 | 80% | 18 | 18% |
+| express | 5 | 64% | 4 | 36% |
+| uuid | 14 | 19% | **8** | **23%** |
+
+Version 8 of uuid is from April 2020. More than six years and six major versions later, it is still the most downloaded one. Most of these downloads come from other packages that never updated.
+
+Inside a company the numbers are smaller, but the effect is the same. Each major version creates a group of users who stay behind. So the cheapest major version is the one you avoid.
+
+## How to change without breaking
+
+1. **Add the new function next to the old one.** Both work for a while.
+2. **Mark the old one with `@deprecated`** and name the replacement. Editors draw a line through it.
+3. **Log a warning once per process**, not on every call.
+4. **Measure who still uses it.** Inside a company, search all repositories. That takes a minute.
+5. **Send the pull requests yourself.** For ten internal users, a script that changes the code is faster than ten reminders.
+6. **Remove it in a major version** that contains nothing else.
+
+```typescript
+/**
+ * Convert a text to a number.
+ * @deprecated Use `parseNumber(text, { base })`. Will be removed in version 5.
+ */
+export function toNumber(text: string): number {
+  return parseNumber(text);
+}
+```
+
+Point 6 is the one that people skip. If a major version removes one old function and also brings five new ideas, nobody can tell what broke.
+
+For consumers, one rule goes with it: update often and in small steps. Going from 4.1 to 4.2 is a coffee break. Going from 4 to 9 is a project.
+
+## The short version
+
+Types catch about half of the breaking changes. The other half is behaviour: defaults, errors, timing and order. Compare the public types in each pull request, and run the tests of your real users.
+
+Accept interfaces, take options as an object, close the package with `exports`, and add before you remove. Then you rarely need a major version.
+
+## References
+
+### Sources
+- [Semantic versioning](https://semver.org/) - the three numbers
+- [Semantic versioning for TypeScript types](https://www.semver-ts.org/) - what counts as breaking for types
+- [TypeScript: type compatibility](https://www.typescriptlang.org/docs/handbook/type-compatibility.html) - private members and structure
+- [API Extractor](https://api-extractor.com/) - the public interface in one file
+- [npm: downloads by version](https://api.npmjs.org/versions/uuid/last-week) - the public data behind the table, here for uuid
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/shared-library) - all 15 changes
+
+### Further Reading
+- [Are the types wrong?](https://arethetypeswrong.github.io/) - checks if a package works with every module setting
+
+---
+
+~Seb 👊
