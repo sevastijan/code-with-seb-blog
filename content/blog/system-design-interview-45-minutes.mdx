@@ -1,0 +1,184 @@
+---
+title: 'System Design Interview: How to Use the 45 Minutes'
+date: '2026-12-28'
+category: 'Career'
+tags: ['system-design', 'interview', 'career', 'architecture', 'postgresql']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'A system design interview in five phases, with a link shortener as the example and a test: one PostgreSQL with two cores handles 20 times its peak traffic.'
+---
+
+Use the 45 minutes of a system design interview like this: 5 for questions, 5 for numbers, 10 for a simple design that works, 20 for the one or two parts where it breaks, and 5 for operation and summary. The interviewer wants to see how you decide. A list of technologies does not show that.
+
+This article goes through the phases with a classic task, a link shortener. I also tested the database part, because the usual answer to this question is far too big.
+
+This is part 1 of a two-part series. Part 2 solves [a task with a language model](/blog/ai-system-design-interview). For browser tasks, see [the frontend version of this interview](/blog/frontend-system-design-interview-2026-guide).
+
+## What the interviewer writes down
+
+Companies use different forms, but the questions behind them are similar:
+
+| Question | You show it by |
+|---|---|
+| Does this person find the real problem? | Asking before drawing |
+| Can they build something that works? | A complete path from request to answer |
+| Do they know the price of a decision? | Naming what gets worse |
+| Do they go deep somewhere? | One part explained down to the details |
+| Would I like to work with them? | Reacting to hints, thinking aloud |
+
+The third line separates candidates most. "I use Kafka" is a word. "I use a queue, so the click is saved a second later, and that is fine for statistics" is a decision.
+
+## The plan
+
+| Minutes | Phase | Result on the board |
+|---|---|---|
+| 0 to 5 | Questions | 3 functions, 3 qualities, what is out |
+| 5 to 10 | Numbers | Requests per second, storage |
+| 10 to 20 | Simple design | One path that works from start to end |
+| 20 to 40 | Depth | One or two hard parts |
+| 40 to 45 | Operation and summary | Failures, monitoring, next step |
+
+Say the plan aloud at the start: "I will ask a few questions, then make a simple design, and then we go deeper where you like." The interviewer can now correct you early, and you look prepared because you are.
+
+## 0 to 5: questions that change the design
+
+Ask only what would lead to another drawing. For the link shortener:
+
+- How many new links and how many clicks? *100 million new links a year, 100 clicks for each.*
+- May a link change or expire? *No.*
+- Are statistics needed? *A count of clicks, and it may be late.*
+- What is worse, a slow link or a wrong one? *Both must not happen. A lost click in the statistics is fine.*
+
+Then say what you leave out: "No user accounts and no custom domains today." Write it down, so nobody asks later why it is missing.
+
+Do not ask 15 questions. If the interviewer says "you decide", take a reasonable value and go on.
+
+## 5 to 10: numbers that end discussions
+
+Use [the four steps from users to servers](/blog/back-of-the-envelope-calculation) and round everything:
+
+```text
+new links: 100 million a year  = 3 per second
+clicks:    x 100               = 300 per second
+peak:      x 5                 = 1,500 per second
+storage:   100 million x 150 B = 15 GB a year
+```
+
+Now say what the numbers mean: "Many more reads than writes, and all links of a year fit into the memory of one server." That sentence is worth more than the calculation.
+
+### Does one database do it?
+
+Many published solutions go from here to a distributed key-value store, sharding and a cache. So I tested the simple answer. One PostgreSQL with 20 million links, about two months of growth, and only two CPU cores:
+
+| Operation | Needed at the peak | Measured |
+|---|---|---|
+| Find a link by its key | 1,500 per second | **36,000 per second** |
+| Save a new link | 15 per second | **16,600 per second** |
+
+One small server has room for more than 20 times the clicks. The test program ran on the same two cores, so the database alone can do more. All data fitted into memory, which is realistic for this size. The script is in the [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/system-design).
+
+You cannot run a test in the interview. But you can say "a lookup by key on one PostgreSQL gives tens of thousands per second, so I start with one, plus a copy for failures". Then add when it stops being enough. This shows more experience than a drawing with nine boxes.
+
+If the interviewer wants more scale, they will say so. "What if it is 1,000 times more?" is an invitation, and now sharding has a reason.
+
+## 10 to 20: a design that works
+
+Draw the shortest complete path first:
+
+```text
+browser -> load balancer -> service (2 copies) -> PostgreSQL + standby
+                               |
+                               +-> queue -> counter -> statistics table
+```
+
+Then the interface and the table, because they force you to be exact:
+
+```text
+POST /links   { url }     -> 201 { key }
+GET  /{key}               -> 302 Location: url
+```
+
+```sql
+create table links (
+  id         bigint primary key,   -- the key is this number in base 62
+  url        text not null,
+  created_at timestamptz not null default now()
+);
+```
+
+Two small decisions here are good places to think aloud:
+
+- **302 or 301?** With 301, browsers may remember the target and stop asking you. That saves traffic, and you lose the clicks in the statistics. We need statistics, so 302.
+- **How to create the key?** A counter in base 62 is short and never collides. But everybody can guess the next link. A random number avoids that and needs a check for duplicates. Say which one you choose and why.
+
+After ten minutes you have something that works. If the time ended now, you would have an answer. This is the most important point of the whole plan.
+
+## 20 to 40: depth in one or two places
+
+Offer a choice: "The interesting parts are the creation of keys, the counting of clicks and what happens when the database fails. Where should I start?" If they let you choose, take the one you know best.
+
+An example for the clicks. Writing one row for each click means 1,500 inserts per second at the peak. The database could do that, but the user would wait for something they do not need. So the service puts the click into a queue and answers. A worker adds them up every few seconds.
+
+Now follow the failure before they ask:
+
+| What fails | What happens | Decision |
+|---|---|---|
+| The queue is down | The click is lost, the link works | Accepted, we said so in the beginning |
+| The worker counts and crashes before it confirms | Clicks are counted twice | [Give each message an ID](/blog/webhook-idempotency-duplicate-events) or accept it |
+| The database is down | No link works | Standby, and a cache for popular links |
+
+This table is the difference between a drawing and a design. Every arrow can break. You do not have to solve each case, but you have to know what the user sees.
+
+### When you do not know something
+
+Say it, and say how you would find out: "I don't know how fast failover is with this service. I would measure it, and until then I assume one minute." Guessing with confidence is worse, because the interviewer often knows the answer.
+
+## 40 to 45: operation and summary
+
+Most candidates run out of time here, so keep an eye on the clock. Three sentences for operation:
+
+- **What do I measure?** Share of failed redirects, 95th percentile of the answer time, age of the oldest click in the queue.
+- **How do I release?** One copy at a time, and [a new version for a few users first](/blog/canary-release-llm-prompts) if the risk is high.
+- **What breaks first when we grow?** Not the storage. One very popular link will be a problem much earlier.
+
+Then the summary in half a minute: "One database with a standby, two services, a queue for statistics. It handles 20 times the peak. The weak point is the failover, and I would look at that next."
+
+## Six mistakes
+
+1. **Starting with the solution.** The first box appears before the first question.
+2. **Building for a billion users** when the task says 100 million links.
+3. **Naming products instead of properties.** Say "a queue that keeps messages until they are confirmed", then the name.
+4. **Silence.** Nobody can rate a thought that stays in your head.
+5. **Defending everything.** A hint such as "are you sure?" is usually a gift. Look again.
+6. **Breadth without depth.** Ten areas for two minutes each prove that you have read a book.
+
+## How to practise
+
+Take a system you have worked on and explain it in the five phases, with a clock. It is better material than any list of tasks, because you know the real reasons and the real mistakes.
+
+Then do three known tasks with a friend who only asks "why?" and "what if this fails?". And once, let them change the numbers by a factor of 1,000 after 20 minutes. It happens in real interviews, and it shows if your design had reasons.
+
+If you interview for a senior role, read [how decisions are written down](/blog/architecture-decision-record-example). It is the same skill with more time.
+
+## The short version
+
+Questions, numbers, a simple design, depth, operation. Reach a complete solution after 20 minutes, and spend the rest where it breaks.
+
+Start small and name the point at which you would add more. One database is a good answer much longer than most solutions on the internet admit.
+
+Next: [the same 45 minutes for an AI assistant](/blog/ai-system-design-interview).
+
+## References
+
+### Sources
+- [PostgreSQL: pgbench](https://www.postgresql.org/docs/18/pgbench.html) - the tool behind the measurement
+- [MDN: 302 Found](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/302) and [301 Moved Permanently](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/301) - what browsers remember
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/system-design) - 20 million links in one database
+
+### Further Reading
+- [The System Design Primer](https://github.com/donnemartin/system-design-primer) - a large free collection of tasks and terms
+
+---
+
+~Seb 👊

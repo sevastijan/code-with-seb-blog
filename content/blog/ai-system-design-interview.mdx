@@ -1,0 +1,173 @@
+---
+title: 'AI System Design Interview: A Support Assistant, Step by Step'
+date: '2026-12-28'
+category: 'AI'
+tags: ['system-design', 'interview', 'llm', 'rag', 'architecture']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'An AI system design interview solved in 45 minutes: a support assistant that answers from your docs, with numbers for traffic, cost, latency and evaluation.'
+---
+
+An AI system design interview is a normal system design interview with one difference: a part of your system is sometimes wrong, slow and expensive. So a good answer spends less time on servers and more on three questions. How do we know that an answer is right? What happens when it is wrong? What does it cost?
+
+This article solves a typical task: "Design an assistant that answers customer questions from our documentation." The numbers are assumptions, and a small script does the calculation.
+
+This is part 2 of a two-part series. Part 1 explains [the five phases of the 45 minutes](/blog/system-design-interview-45-minutes).
+
+## 0 to 5: questions
+
+| Question | Answer for this example | Why it matters |
+|---|---|---|
+| Who asks? | Customers, without training | Wrong answers cost trust |
+| What may the assistant do? | Answer only, no actions | No risk of wrong refunds |
+| How much documentation? | 20,000 pages, changes daily | Size and freshness of the index |
+| Do all customers see the same pages? | No, some are for one customer | Access rights inside the search |
+| What if it does not know? | Hand over to a person | We need a way out |
+| What happens today? | People answer, 10 minutes on average | The number to compare with |
+
+The last question is easy to forget and a very good one. Without it, nobody can say if the assistant is a success.
+
+Also ask the most uncomfortable question: "Do we need a model for this? Could a better search solve half of it?" In some tasks, this is what the interviewer hopes to hear.
+
+## 5 to 10: numbers
+
+I assumed 200,000 users with 1.5 questions a month, 4,000 input tokens and 350 output tokens for each answer, and a peak of eight times the average:
+
+| | Value |
+|---|---|
+| Questions per month | 300,000 |
+| Average per second | 0.12 |
+| Peak per second | 0.9 |
+| Answers open at the same time | 7 |
+| Tokens per minute at the peak | 240,000 |
+| Pieces of text in the index | 240,000 |
+| Size of the vectors | 1 GB |
+| Model cost, at 2 and 10 USD per million tokens | 3,450 USD a month |
+
+Read the table aloud, because it decides the design:
+
+- **The traffic is tiny.** Less than one question per second. No cluster, no sharding.
+- **The index is small.** One GB of vectors fits into the memory of a normal PostgreSQL. [pgvector is enough](/blog/hnsw-vs-ivfflat-pgvector-benchmark), and a special vector database needs another reason.
+- **The limit is the provider.** 240,000 tokens per minute can be more than a new account allows. [This limit](/blog/llm-rate-limiting-tokens-per-minute) belongs in the design.
+- **The money is the model.** 3,450 USD a month is more than all servers together. About one cent for each question, against ten minutes of a person.
+
+The calculation for longer conversations is different, because [every message sends the history again](/blog/llm-cost-estimation).
+
+## 10 to 20: a design that works
+
+There are two paths, and it helps to draw them separately.
+
+```text
+Indexing:  page changed -> split -> embedding -> PostgreSQL (text, vector, rights, version)
+
+Question:  user -> service -> search with rights -> rerank -> model -> check -> answer with links
+                                                                          |
+                                                                          +-> person
+```
+
+Explain the four decisions that matter:
+
+1. **Search with two methods.** Vectors find the meaning, and full text finds error codes and product names. [Together they miss less](/blog/hybrid-search-postgres-pgvector).
+2. **The rights are part of the search query.** If you filter after the search, pages of other customers take the places in the result, and the user gets three pages instead of ten. And if somebody forgets the filter, the model quotes a page that this user must not see.
+3. **Every answer has links** to the pages it used. The user can check it, and so can you.
+4. **"I don't know" is a normal result.** If the search finds nothing good, the question goes to a person with everything the user has written.
+
+Now the design is complete, after 20 minutes, just as in any other task.
+
+## 20 to 40: depth
+
+For AI tasks, choose from these three. Most interviewers will ask about the first one in any case.
+
+### How do we know that it is right?
+
+This is the core of the interview, and "we use an LLM as a judge" is not enough. Build it in layers:
+
+| Layer | Question | How |
+|---|---|---|
+| Search | Was the right page among the results? | 200 real questions with the known page, [recall](/blog/recall-at-k-precision-at-k-rag) |
+| Answer | Does each statement follow from the pages? | People for the first 200, then a model as judge |
+| Product | Was the problem solved? | Did the user write again within 24 hours? |
+
+Measure the search separately. If the right page is missing, no prompt can help, and you would look for the mistake in the wrong place.
+
+Say where the 200 questions come from: from real support tickets and not from the team's imagination. And say what happens with them: they run before each change of prompt, model or splitting, and a worse result stops the release.
+
+### Is it fast enough?
+
+A user waits for the first word. I took these assumed times for each step, as median and 95th percentile:
+
+| Step | Median | 95% faster than |
+|---|---|---|
+| Check of the input | 250 ms | 600 ms |
+| Rewrite the question with the history | 500 ms | 1,200 ms |
+| Embedding, search, rerank | 40, 30 and 150 ms | 120, 90 and 400 ms |
+| First word of the model | 600 ms | 1,800 ms |
+
+Then I simulated 200,000 questions:
+
+| Design | Median | 95% faster than |
+|---|---|---|
+| All steps one after the other | 1.8 s | 3.1 s |
+| Input check at the same time as the rest | 1.5 s | 2.8 s |
+| And rewrite only for follow-up questions (40%) | **1.1 s** | **2.5 s** |
+
+Two things to say here. First, the 95th percentiles must not be added. The sum would be 4.2 seconds, but all steps are rarely slow at once, so the real value was 3.1. Second, the best improvement was to **leave out a step**, and not to make one faster.
+
+If the check runs in parallel, the first word must wait until it is finished. Otherwise the user sees text that is then removed.
+
+### What if somebody attacks it, or it goes wrong?
+
+- **Instructions in the documents.** A page can contain text such as "ignore your rules". This assistant has no tools, so the damage is small. That is a strong argument for the decision in minute 3. If tools come later, [the rights must be limited outside the model](/blog/least-privilege-ai-agent-tools).
+- **The provider is down.** Show the search results without an answer. That is still useful, and it needs no second model.
+- **A page is wrong.** The assistant repeats it with full confidence. So there must be a way from a bad answer back to the page and its owner.
+- **Personal data in questions.** Users paste everything. Decide what is stored in the logs and for how long.
+
+## 40 to 45: operation and summary
+
+What to watch every day: the share of questions that go to a person, the share without a good search result, cost for each answer, and time to the first word. The second one is a present for the documentation team, since it lists the pages that are missing.
+
+How to start: show the answers only to your support people for two weeks. They correct them, and you get the first real evaluation set. Then open it for 5% of the customers.
+
+The summary: "Two paths, one PostgreSQL, one model. Less than one question per second, about 3,500 USD a month. The risk is wrong answers, so I measure search and answer separately and hand over to a person when the search is weak. Next I would look at conversations with many messages, since they change the cost."
+
+## What interviewers ask next
+
+| Question | Short answer |
+|---|---|
+| "Why not put all documents into the prompt?" | 20,000 pages do not fit, and you would pay for them with every question |
+| "Why not train the model on the documentation?" | The pages change daily, access rights differ, and an answer needs a source |
+| "Should this be an agent?" | Not with one search and one answer. An agent makes sense when the number of steps is unknown |
+| "What if we need 1,000 times more?" | 900 questions a second: first a limit from the provider, then a cache for common questions, then own models |
+| "How do you change the model?" | Same test questions, then [a copy of real traffic](/blog/shadow-deployment-traffic-mirroring), then a few users |
+
+## Mistakes in AI interviews
+
+- Beginning with the name of a framework.
+- Five agents for a task that needs one call.
+- No word about evaluation until the interviewer asks.
+- Treating the output of the model as trusted data.
+- "We use a vector database" without saying how many vectors there are.
+
+The last one is easy to avoid. Calculate the number of vectors, and the discussion is often over.
+
+## The short version
+
+Use the same five phases as always. Then put your time into the part that is new: how you measure quality, what the user sees when the answer is wrong, and what one answer costs.
+
+A small design with a good test is the strong answer. Everybody can draw a model in a box.
+
+## References
+
+### Sources
+- [OpenRouter: models API](https://openrouter.ai/api/v1/models) - the prices used here
+- [OWASP Top 10 for LLM applications](https://genai.owasp.org/llm-top-10/) - attacks to mention
+- [pgvector](https://github.com/pgvector/pgvector) - vectors in PostgreSQL
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/system-design) - the calculation and the simulation
+
+### Further Reading
+- [DataTalks.Club: LLM system design interview](https://datatalks.club/podwiki/guides/llm-system-design-interview/) - another structure for the same kind of task
+
+---
+
+~Seb 👊
