@@ -9,7 +9,7 @@ docker run -d --name queue-redis -p 127.0.0.1:6391:6379 redis:8-alpine
 cd labs/job-queue && npm install && for f in 0*.js; do node "$f"; done
 ```
 
-- `queue.sql`, `jobs.js` the table and the four operations from the article
+- `queue.sql`, `jobs.js`, `worker.js` the table, the operations and the loop from the article, `09_worker_checks.js` their tests
 - `01_claim.js` three ways to take a job, `06_speed.js` jobs per second
 - `02_lease.js` leases of different length, and workers that disappear
 - `03_poison.js` a job that kills its process

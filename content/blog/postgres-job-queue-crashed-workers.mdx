@@ -3,17 +3,17 @@ title: 'Postgres Job Queue: What Happens When Workers Crash'
 date: '2026-12-28'
 category: 'Development'
 tags: ['postgresql', 'nodejs', 'backend', 'architecture', 'queues']
-draft: true
+draft: false
 featured: false
 author: 'Sebastian'
-excerpt: 'A Postgres job queue in about 40 lines, tested with crashing workers. A lease that was too short did 200 jobs 700 times. Leases, renewal and poison jobs.'
+excerpt: 'A Postgres job queue in about 60 lines, tested with crashing workers. A lease that was too short did 200 jobs 700 times. Leases, renewal and poison jobs.'
 ---
 
 Taking a job from a queue is easy. The hard question is what happens when the worker that took it never comes back. The server restarts, the process runs out of memory, or a deployment stops it in the middle.
 
 I built a small queue in Postgres and let workers disappear on purpose. With a badly chosen time limit, 200 jobs were done **700 times**. With one missing line, a single broken job crashed the worker again and again, for as long as I watched.
 
-This article shows a queue that survives both, in about 40 lines.
+This article shows a queue that survives both, in about 60 lines.
 
 This is part 1 of a three-part series on background jobs. Part 2 is about [large customers who block small ones](/blog/fair-job-queue-noisy-neighbor), and part 3 about [stalled jobs in BullMQ](/blog/bullmq-job-stalled-more-than-allowable-limit).
 
@@ -95,20 +95,36 @@ Take a short lease, and extend it as long as the worker is alive:
 export const extend = async (job, seconds = 30) =>
   (await q(`update jobs set locked_until = now() + make_interval(secs => $3)
             where id = $1 and attempts = $2 returning id`, [job.id, job.attempts, seconds])).length > 0;
+```
 
-const job = await take(30);
-const heartbeat = setInterval(() => extend(job, 30), 10_000);
-try {
-  await handlers[job.kind](job.payload);
-  await complete(job);
-} catch (error) {
-  await fail(job, error);
-} finally {
-  clearInterval(heartbeat);
+The loop of a worker then looks like this:
+
+```javascript
+import { setTimeout as sleep } from 'node:timers/promises';
+
+/** Takes and runs jobs until the signal stops it. */
+export async function work({ take, extend, complete, fail }, handlers, { lease = 30, signal }) {
+  while (!signal.aborted) {
+    const job = await take(lease);
+    if (!job) {
+      await sleep(1000);
+      continue;
+    }
+    const renew = () => extend(job, lease).catch((error) => console.warn('Lease not renewed', error.message));
+    const heartbeat = setInterval(renew, (lease * 1000) / 3);
+    try {
+      await handlers[job.kind](job.payload);
+      await complete(job);
+    } catch (error) {
+      await fail(job, error);
+    } finally {
+      clearInterval(heartbeat);
+    }
+  }
 }
 ```
 
-Now a job may take an hour, and a dead worker is still noticed within 30 seconds. Renew after a third of the time, so that one failed try does not matter.
+Now a job may take an hour, and a dead worker is still noticed within 30 seconds. Renew after a third of the time, so that one failed try does not matter. The `.catch` belongs to that: without it, one lost connection during a renewal would end the whole process, because Node.js stops on an unhandled rejection.
 
 One warning: a timer proves only that the process is alive, not that it makes progress. A job that waits forever for an answer keeps its lease forever. Give each job a maximum time as well.
 
