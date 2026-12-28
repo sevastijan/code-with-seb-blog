@@ -1,0 +1,191 @@
+---
+title: 'LLM Routing Measured: 40% Rerouted, 6% Saved'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm-routing', 'model-selection', 'cost-optimization', 'ai-workflows', 'llm']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'An LLM router sent 40% of requests to a model 20 times cheaper and saved 6%. Five routing strategies compared on accuracy, cost and latency, with the code.'
+---
+
+LLM routing means choosing a model for each request instead of sending everything to one. The promise is simple: easy requests go to a cheap model, hard ones to an expensive model, and the bill drops.
+
+I tested five strategies on 120 requests with two pairs of models. A classifier sent 40% of the requests to a model that costs 20 times less, and the bill fell by 6%. The router made the right decisions. The problem was that the easy requests had never cost much in the first place.
+
+This is part 2 of a series on prompt chaining and routing. Part 1 compares [a chain with a single prompt](/blog/prompt-chaining-vs-single-prompt), and part 3 covers [parallel calls](/blog/parallel-llm-calls). You can read this one alone.
+
+## The test
+
+Every request has one correct answer that a script can check. There are 24 requests of each kind:
+
+| Kind | Example |
+|---|---|
+| Short, easy | Classify a support ticket into four categories |
+| Long, easy | Read a 30-line order, answer whether delivery is express |
+| Short, hard | Add 58 working days to a date and skip two holidays |
+| Medium, hard | Price a 12-line order with changes and discounts |
+| Long, hard | Price a 30-line order with changes and discounts |
+
+Length and difficulty are mixed on purpose. If every long request were hard, a rule based on length would look smarter than it is.
+
+Both models in a pair answered everything once, and the small one answered twice. I then scored each strategy on those recorded answers. This is worth copying: once you have the answers of both models, trying another routing rule costs nothing.
+
+## Look at the models before the router
+
+| Kind, 24 each | GPT-6 Luna | GPT-6.2 Sol | Haiku 5.5 | Sonnet 5.6 |
+|---|---|---|---|---|
+| Short, easy | 24 | 24 | 24 | 24 |
+| Long, easy | 24 | 24 | 24 | 24 |
+| Short, hard | 22 | 24 | 23 | 24 |
+| Medium, hard | 21 | 24 | 22 | 24 |
+| Long, hard | 16 | 23 | 18 | 24 |
+
+Luna and Haiku cost $0.10 per million input tokens and $0.50 per million output tokens. Sol and Sonnet cost $2 and $10. For a twentieth of the price, the small models got 107 and 111 of 120 right.
+
+Look at the shape of the table. The small models are not a little worse everywhere. They are equal on three kinds or nearly so, and clearly worse on one. A router only has something to do where such a gap exists. If your table has no gap, use the small model and stop here.
+
+## Five strategies
+
+**Always small** and **always large** are the two baselines. Without them you cannot tell whether a router does anything.
+
+**A rule.** Anything over 1,000 characters goes to the large model. It is free, instant and easy to test.
+
+**A classifier.** The small model reads the request first and answers "small" or "large", following a short description of each.
+
+**A cascade.** The small model answers twice, in parallel. If both answers match, use the answer. If not, ask the large model. This one does not guess the difficulty from the request, it observes it.
+
+**An oracle** shows the best possible result: it calls the large model only when the small one is wrong and the large one is right. You cannot build it, but it shows how much there is to win.
+
+### Results for GPT-6 Luna and GPT-6.2 Sol
+
+| Strategy | Right of 120 | Sent to large | USD per 1,000 | Median s | p95 s |
+|---|---|---|---|---|---|
+| Always small | 107 | 0 | 0.27 | 3.5 | 10.1 |
+| Always large | 119 | 120 | 2.28 | 1.9 | 6.6 |
+| Length rule | 117 | 72 | 2.12 | 2.8 | 6.6 |
+| Classifier | 119 | 72 | 2.15 | 3.7 | 8.6 |
+| Cascade | 117 | 25 | 1.49 | 4.4 | 16.4 |
+| Oracle | 120 | 13 | 0.74 | 3.2 | 9.2 |
+
+### Results for Haiku 5.5 and Sonnet 5.6
+
+| Strategy | Right of 120 | Sent to large | USD per 1,000 | Median s | p95 s |
+|---|---|---|---|---|---|
+| Always small | 111 | 0 | 0.45 | 2.9 | 9.0 |
+| Always large | 120 | 120 | 3.93 | 2.6 | 5.3 |
+| Length rule | 119 | 72 | 3.53 | 2.9 | 5.3 |
+| Classifier | 120 | 73 | 3.74 | 3.1 | 6.0 |
+| Cascade | 120 | 18 | 2.02 | 3.0 | 14.0 |
+| Oracle | 120 | 9 | 0.99 | 2.9 | 8.8 |
+
+With this many requests, a difference of one or two right answers means nothing. The differences in cost and in the number of escalations are large enough to read.
+
+## Why the classifier saved so little
+
+The classifier made almost no mistakes. It called every hard request hard, and only one easy request too. It still saved 6% in the first pair and 5% in the second.
+
+The cost per request explains it. On GPT-6.2 Sol, classifying a ticket cost $0.17 per 1,000 requests, and pricing a long order cost $6.12. A hard request costs more because it is longer and because the model writes more. When the router moves the easy ones away, it moves away the cheap ones.
+
+The classifier also answers the wrong question. It asks "is this hard?", and what you want to know is "will the small model fail?". Haiku failed on 9 of 72 hard requests. The other 63 went to the expensive model for nothing.
+
+So count money, not requests. Before you build a router, group last week's bill by type of request:
+
+```sql
+select
+  request_type,
+  count(*) as requests,
+  sum(cost_usd) as cost,
+  sum(cost_usd) / sum(sum(cost_usd)) over () as share_of_bill
+from llm_calls
+where created_at > now() - interval '7 days'
+group by request_type
+order by cost desc;
+```
+
+If the type you want to reroute is 3% of the bill, a perfect router can save 3%.
+
+## What the cascade buys, and what it costs
+
+The cascade was the only strategy that cut the bill clearly, by 35% and 49%. It sent 25 and 18 requests to the large model instead of 72. For Haiku and Sonnet it matched the accuracy of the large model.
+
+It has two prices.
+
+**Slow requests get slower.** An escalated request waits for two small answers and then for the large one. The p95 went from 6.6 to 16.4 seconds in one pair and from 5.3 to 14.0 in the other. In a background job nobody cares. In a chat, people leave.
+
+**Two models can agree on a wrong answer.** With Luna, two wrong totals came out identical twice and went straight through. Agreement is evidence, not proof.
+
+Comparing two answers also only works when answers can be compared: a label, a number, a date, a set of fields. Two summaries of the same text will always differ. There you need another signal, and the best one is a check in code. A result that fails validation, a total that does not add up, or a quote that is not in the source is a better reason to escalate than any opinion of a model about its own work.
+
+```python
+def answer(request):
+    first, second = run_parallel(small, request, times=2)
+    if first == second and passes_checks(request, first):
+        return first
+    return large(request)
+```
+
+## The large model was faster
+
+I did not expect this one. In both pairs the large model had a lower median and a lower p95 than the small one.
+
+The small models wrote more. On the long orders, Luna produced 1,359 output tokens on average and Sol 418. A cheap model that needs three times the tokens loses part of its price advantage and all of its speed advantage. Do not assume that the small model is the fast path. Measure it on your own requests.
+
+## The option that beat every router
+
+The most expensive kind of request was pricing a long order. In [part 1](/blog/prompt-chaining-vs-single-prompt) I gave the same kind of order to Haiku, but let the model only extract the lines and did the arithmetic in code. It got 40 of 40 right for $0.93 per 1,000, and that includes writing the reply. Sonnet cost $10.14 per 1,000 to return only the total.
+
+When one kind of request needs an expensive model, first ask whether a part of it should be code. Routing helps you pay less for a badly shaped step. Fixing the step is better.
+
+## How to build a router you can trust
+
+1. **Collect 20 to 50 examples of each request type** with answers you can check.
+2. **Run every candidate model on all of them** and store answers, cost and time.
+3. **Try the smallest model for everything first.** Keep it where it is good enough.
+4. **Route by type when you know the type.** Your code often does, because the request came from a specific screen or job. That router is an `if`, it costs nothing, and it never misclassifies.
+5. **Add a cascade** only for types where the small model often succeeds, a check exists, and the latency is acceptable.
+6. **Use a model as classifier last,** for free text whose type you cannot know.
+7. **Log which model answered and why.** Without that you cannot find out later whether quality fell because of the model or because of the router.
+
+Run the comparison again when you change a model or a prompt. A new small model can make the whole router unnecessary.
+
+### What about a ready-made router?
+
+[OpenRouter's auto router](https://openrouter.ai/docs/guides/routing/routers/auto-router) rates each request and picks a model for you, without an extra fee. You can restrict the list of allowed models, and the response tells you which one answered. It is a reasonable start when requests are varied and you have no labelled examples. You give up knowing in advance which model will answer, which makes evaluation and support harder.
+
+There is also research on trained routers. [RouteLLM](https://arxiv.org/abs/2406.18665) learns from human preference data and reports cost reductions of more than two times in some cases. [FrugalGPT](https://arxiv.org/abs/2305.05176) studied cascades and reported much larger savings on its benchmarks. Read both numbers as proof that it can work, not as a forecast for your traffic. The result depends on the mix of requests and on the price gap between the models.
+
+## Two things that break routers in production
+
+**Prompt caches.** A provider's cache belongs to one model. If a conversation moves between models, each switch pays again for the full history. Choose the model once per conversation, not once per message.
+
+**Routing is not fallback.** Routing picks a model by the request. Fallback picks another one because the first is down. They need different rules, because a fallback must not depend on the provider that just failed. I described the second case in the post on [fallback models](/blog/claude-code-fallback-model-safe-mode-resilience-guide).
+
+For routing work between agents instead of single requests, see [big agent vs micro-agents](/blog/big-agent-vs-micro-agents-model-tiering-guide).
+
+## Limits of this test
+
+The mix of 24 requests per kind is mine, and it decides the savings. With 95% ticket classification, the classifier would look much better. The requests are generated, each strategy was scored on one recorded run from 28 December 2026, and prices are the OpenRouter list prices of that day. The [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/prompt-chaining) takes any two model names, so you can repeat it with your own.
+
+## The short version
+
+Start with the small model everywhere and find the kinds of request where it fails. Fix those with code if you can, send them to a large model by type if you cannot, and add a cascade where you have a check and time to wait. Before any of it, look at which requests your money goes to.
+
+The other cost of a chain is waiting. [Part 3](/blog/parallel-llm-calls) covers what happens when you run the steps at the same time.
+
+## References
+
+### Sources
+- [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents) - routing as a workflow pattern
+- [OpenRouter auto router](https://openrouter.ai/docs/guides/routing/routers/auto-router) - how it selects a model, pricing and restrictions
+- [RouteLLM](https://arxiv.org/abs/2406.18665) - routers trained on preference data
+- [FrugalGPT](https://arxiv.org/abs/2305.05176) - cascades and their reported savings
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/prompt-chaining) - `03_routing.py` holds the requests, the strategies and the scoring
+
+### Further Reading
+- [Prompt caching, Claude documentation](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) - what a cache hit requires
+- [GPT-6 Astra pricing and cost control](/blog/gpt-6-astra-pricing-cost-control-guide) - where the tokens go on a frontier model
+
+---
+
+~Seb 👊
