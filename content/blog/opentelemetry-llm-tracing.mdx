@@ -1,0 +1,256 @@
+---
+title: 'OpenTelemetry for LLM Apps: 5 Ways Traces Get Lost'
+date: '2026-12-28'
+category: 'AI'
+tags: ['opentelemetry', 'nodejs', 'llm', 'observability', 'typescript']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'OpenTelemetry for LLM apps in Node.js: five ways spans disappear without an error, each reproduced with SDK 3, plus the attribute names of GenAI conventions 0.1.'
+---
+
+OpenTelemetry records an LLM agent as a tree of spans, and it works well until a span goes missing. That happens without an error message. The five usual places are a queue, a stream, the end of the process, a burst of spans and an attribute with the wrong type.
+
+I reproduced each one with version 3.2 of the JavaScript SDK and a simulated model. All scripts are in the [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/tracing).
+
+This is part 2 of a two-part series. Part 1 covers [what to log for every agent run](/blog/llm-tracing-what-to-log).
+
+## Before you start: SDK 2 or SDK 3
+
+Version 3.0.0 of the JavaScript SDK came out in October 2026. It [removed the packages](https://github.com/open-telemetry/opentelemetry-js/blob/main/CHANGELOG.md) `sdk-trace-base`, `sdk-trace-node` and `sdk-trace-web`, and replaced them with one package, `sdk-trace`. Most tutorials still import the old names.
+
+On 28 December 2026, installing the old tracing package next to the current exporter failed:
+
+```bash
+npm install @opentelemetry/sdk-trace-node \
+  @opentelemetry/exporter-trace-otlp-http @opentelemetry/api
+# npm error code ERESOLVE
+```
+
+The exporter needs API 1.10, and the old SDK accepts only versions below it. The choice depends on your other packages:
+
+| Package on npm, 28 December 2026 | Works with |
+|---|---|
+| `@opentelemetry/sdk-node` 0.303 | SDK 3, Node.js 22.15 or newer |
+| `@opentelemetry/auto-instrumentations-node` 0.85 | SDK 3 |
+| `@vercel/otel` 2.3 | SDK 2 only |
+| `@langfuse/otel` 6.2 | SDK 2 only |
+
+If you need one of the last two, stay on SDK 2 and use the exporter from the same generation. The npm tag for it is `latest-2`:
+
+```bash
+npm install @opentelemetry/api@1.9 @opentelemetry/sdk-trace-node@latest-2 \
+  @opentelemetry/exporter-trace-otlp-http@latest-2
+```
+
+## The names to use
+
+The conventions for generative AI got their own repository, and [version 0.1.0](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/CHANGELOG.md) appeared there in November 2026. Every name still has the status "Development", so names can change.
+
+These are the attributes I would start with:
+
+| Span | Name | Attributes |
+|---|---|---|
+| Run | `invoke_agent support` | `gen_ai.operation.name`, `gen_ai.agent.name`, `gen_ai.conversation.id` |
+| Model call | `chat example-model` | `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.prompt.version`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.response.finish_reasons` |
+| Tool call | `execute_tool search_orders` | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `error.type` |
+
+Three changes in 0.1.0 can break an existing dashboard:
+
+- `gen_ai.usage.cache_creation.input_tokens` is now `gen_ai.usage.cache_write.input_tokens`.
+- The metric `gen_ai.client.token.usage` was split into separate metrics for input and output.
+- `gen_ai.workflow.name` is gone. Workflows use `gen_ai.agent.name`.
+
+Use your own prefix for fields the conventions do not have, for example `app.outcome`. Then a later version cannot collide with them.
+
+## 1. The run crosses a queue
+
+A web request puts a ticket into a queue, and a worker starts the agent. OpenTelemetry keeps the current span in the memory of the process. A message in Redis or SQS contains only what you write into it.
+
+The result in the lab:
+
+| Message contains | Span | Trace id | Has a parent |
+|---|---|---|---|
+| Only the ticket | `POST /tickets` | `f8c4b7` | No |
+| Only the ticket | `invoke_agent support` | `0fb71e` | No |
+| Ticket and context | `POST /tickets` | `836bc8` | No |
+| Ticket and context | `invoke_agent support` | `836bc8` | Yes |
+
+Without the context there are two traces, and nothing connects them. The fix is one line on each side:
+
+```js
+// Producer: write the trace context into the message.
+const headers = {};
+propagation.inject(context.active(), headers);
+await queue.send({ ticket, headers });
+
+// Worker: continue the same trace.
+const parent = propagation.extract(ROOT_CONTEXT, message.headers);
+await context.with(parent, () => runAgent(message.ticket));
+```
+
+Some instrumentation libraries do this for you. Check it with one real message, not with the documentation.
+
+If a job waits for hours, or one message starts hundreds of runs, a single trace gets hard to read. Start a new trace in that case and connect the two with a span link.
+
+## 2. The span ends before the stream
+
+A streaming call returns immediately with a stream object. If you wrap the call in a span the usual way, the span ends at that moment:
+
+```js
+// Wrong: this measures the time until the stream object exists.
+return tracer.startActiveSpan('chat', async (span) => {
+  try {
+    return client.stream(request);
+  } finally {
+    span.end();
+  }
+});
+```
+
+The fix is to put the span inside a generator, so that it ends together with the stream:
+
+```js
+/** Yields the chunks of a model stream and records them as one span. */
+async function* tracedStream(request) {
+  const span = tracer.startSpan('chat example-model');
+  try {
+    for await (const chunk of client.stream(request)) {
+      if (chunk.usage) span.setAttribute('gen_ai.usage.output_tokens', chunk.usage.output);
+      yield chunk;
+    }
+  } catch (error) {
+    span.setAttribute('error.type', error.name);
+    span.setStatus({ code: SpanStatusCode.ERROR, message: error.message });
+    throw error;
+  } finally {
+    span.end();
+  }
+}
+```
+
+I ran both against a simulated stream of 20 chunks, 10 ms apart:
+
+| Case | Wrong version | Generator |
+|---|---|---|
+| Complete stream | 1 ms, no tokens | 206 ms, 180 tokens |
+| Connection lost at chunk 10 | 0 ms, no error | 102 ms, status ERROR |
+| User leaves after 5 chunks | 0 ms | 51 ms, no tokens |
+
+The second row is the dangerous one. A broken answer appears as a successful call that took no time.
+
+The third row shows a gap that remains. When the user leaves early, the usage in the last chunk never arrives, but the provider may bill the tokens. Set an attribute such as `app.stream.aborted`, and estimate the tokens from the text you received.
+
+One more limit: if nobody ever reads the stream, the generator does not start, and no span exists.
+
+## 3. The process stops too early
+
+Spans are not sent one by one. The batch processor collects them and sends them after a delay. If the process ends before that, they are gone.
+
+I started child processes that create spans and then stop, and counted what a local HTTP receiver got:
+
+| Spans created | How the process ends | Spans received |
+|---|---|---|
+| 50 | `process.exit(0)` | 0 |
+| 50 | `await provider.shutdown()` first | 50 |
+
+This affects scheduled jobs, command line tools, serverless functions and every container during a deployment. An agent that crashes loses exactly the trace you need.
+
+```js
+process.once('SIGTERM', async () => {
+  await stopServer(); // finish open requests first
+  await provider.shutdown(); // sends what is still in memory
+  process.exit(0);
+});
+```
+
+In serverless functions, the process is often frozen and not stopped. Call `provider.forceFlush()` before the function returns, or after the response if your platform supports work at that point.
+
+## 4. A burst fills the queue
+
+In the same test, I created 5,000 spans at once and shut down correctly. Only 2,560 arrived.
+
+The [specification](https://opentelemetry.io/docs/specs/otel/trace/sdk/#batching-processor) explains the number. The processor holds 2,048 spans by default and drops everything beyond that. One batch of 512 was already on its way, and 2,048 plus 512 is 2,560.
+
+The SDK printed nothing in this test. A normal agent does not create 5,000 spans in one moment, but a nightly evaluation with parallel runs can.
+
+- Raise `maxQueueSize` for batch jobs, for example with `OTEL_BSP_MAX_QUEUE_SIZE`.
+- Send spans to a collector next to the application, so that every export is short.
+- Compare the number of started runs in your database with the number of traces, once a day. This check finds all five problems.
+
+## 5. The attribute has the wrong type
+
+Version 0.1.0 of the conventions requires messages as structured values, not as a JSON string. The two SDK versions treat this code differently:
+
+```js
+span.setAttribute('gen_ai.input.messages', [
+  { role: 'user', parts: [{ type: 'text', content: 'Where is order 42?' }] },
+]);
+```
+
+| SDK | Result |
+|---|---|
+| 3.2 | Stored as a nested structure |
+| 2.12 | Attribute missing, no exception |
+
+With SDK 2, only strings, numbers, booleans and lists of one of these types are kept. The span arrives and looks complete, only the messages are absent. Use `JSON.stringify` there, and check that your tracing tool can read both forms.
+
+Content is off by default in the conventions for good reasons. Part 1 explains [where to store it and how to keep it small](/blog/llm-tracing-what-to-log).
+
+## What does tracing cost in time?
+
+Creating and ending a span with 12 attributes took about 1 microsecond in my container. The export happens later and was not included.
+
+An agent run with 50 spans therefore spends about 0.05 ms on creating them, while a single model call takes hundreds of milliseconds or more. Speed is not a reason to leave spans out. Storage can be one.
+
+## A test you can keep
+
+All five problems have one thing in common: the application works, and the trace is wrong. So test the trace like any other output. The SDK has an exporter that keeps spans in memory:
+
+```js
+const exporter = new InMemorySpanExporter();
+const provider = new TracerProvider({
+  spanProcessors: [new SimpleSpanProcessor({ exporter })],
+});
+
+trace.setGlobalTracerProvider(provider);
+
+await runAgent('Where is order 42?');
+
+const spans = exporter.getFinishedSpans();
+const traces = new Set(spans.map((s) => s.spanContext().traceId));
+assert.equal(traces.size, 1);
+assert.ok(spans.some((s) => s.name.startsWith('chat')
+  && s.attributes['gen_ai.usage.output_tokens'] > 0));
+```
+
+It checks that there is one trace and that a model call has its tokens. With the queue and the streaming call inside the test, it finds the first two problems before a deployment does.
+
+## The short version
+
+- SDK 3 replaced the tracing packages. Check whether your other packages support it before you upgrade.
+- Write the trace context into every queue message.
+- End the span of a stream inside the generator, with `finally`.
+- Call `shutdown()` before the process ends. Without it, 0 of 50 spans arrived.
+- The queue holds 2,048 spans by default, and the rest is dropped quietly.
+- SDK 2 drops structured attributes. Use a JSON string there.
+- Test the trace, and compare the number of runs with the number of traces.
+
+For the setup inside a Next.js application, see the [guide to OpenTelemetry in Next.js](/blog/nextjs-opentelemetry-observability-guide). For the choice of a tool that receives the traces, see [Langfuse, LangSmith and Braintrust compared](/blog/langfuse-vs-langsmith-vs-braintrust-agent-observability).
+
+## References
+
+### Sources
+
+- [OpenTelemetry JavaScript: changelog](https://github.com/open-telemetry/opentelemetry-js/blob/main/CHANGELOG.md): the packages that version 3.0.0 removed.
+- [GenAI semantic conventions: changelog of version 0.1.0](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/CHANGELOG.md): renamed attributes and metrics.
+- [OpenTelemetry specification: batching processor](https://opentelemetry.io/docs/specs/otel/trace/sdk/#batching-processor): queue size, batch size and what happens when the queue is full.
+- [OpenTelemetry: context propagation](https://opentelemetry.io/docs/concepts/context-propagation/): how a trace continues in another process.
+- [Lab: traces of AI agents](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/tracing): all five experiments.
+
+### Further Reading
+
+- [How AI agents fail in production](/blog/ai-agent-observability-production-failure-modes): what to monitor before you add traces.
+- [OpenTelemetry in Next.js](/blog/nextjs-opentelemetry-observability-guide): setup, serverless functions and cold starts.
+
+~Seb 👊

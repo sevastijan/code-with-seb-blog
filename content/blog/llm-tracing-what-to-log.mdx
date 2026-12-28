@@ -1,0 +1,175 @@
+---
+title: 'LLM Tracing: What to Log for Every Agent Run'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'observability', 'tracing', 'ai-agents', 'production']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'LLM tracing in practice: which fields to store for a run, a model call and a tool call, how large the traces get, and which runs to keep when you sample.'
+---
+
+LLM tracing means that every run of an AI feature leaves a tree of steps: one entry for the run, one for each model call and one for each tool call. Store identifiers, versions, token counts, duration and the outcome for all runs. Store prompts and answers separately, with their own access rules and a shorter lifetime.
+
+This article lists the fields, measures how large the traces get, and simulates which failed runs you lose with sampling.
+
+This is part 1 of a two-part series. Part 2 covers [five ways OpenTelemetry loses the traces of an agent](/blog/opentelemetry-llm-tracing).
+
+## Start with the questions
+
+A trace is useful when it answers a question somebody really asks. These six come up when an agent gives a bad answer:
+
+| Question | Field that answers it |
+|---|---|
+| What did the user see? | Run id shown or stored with the answer |
+| Which version was it? | Release, prompt version, exact model from the response |
+| What did the model know? | Input messages, retrieved documents, tool results |
+| What did it do? | Tool names, arguments, order of the steps |
+| Was it only this one? | Outcome and error type, the same names in every run |
+| What did it cost? | Tokens per call, including cached ones |
+
+If a field answers none of your questions, leave it out.
+
+## The run
+
+The run is the root of the tree. Most searches start here, so this level needs the fields you filter by.
+
+| Field | Why |
+|---|---|
+| Run id and conversation id | Find one case from a support ticket |
+| Customer or tenant id | Is it one customer or all of them? Use an internal id, not an email address |
+| Release | Compare before and after a deployment |
+| Outcome | Resolved, handed over, refused, stopped at a limit, failed |
+| Number of steps, total tokens | Find loops and expensive runs |
+| Feedback | Thumbs down, a correction, a repeated question |
+
+The outcome is the field that is easiest to forget. A run can finish without any error and still be useless. HTTP status 200 says that the server worked, not that the user got help.
+
+Write the outcome in your own code, with a short fixed list of values. No library can know it.
+
+## The model call
+
+| Field | Why |
+|---|---|
+| Requested model and the model in the response | An alias can point to a new version tomorrow |
+| Prompt name and version | The first thing to check after a quality drop |
+| Temperature, token limit, reasoning level | Needed to repeat the call |
+| Finish reason | `length` means that the answer was cut off |
+| Input, output, cached and reasoning tokens | Cost, calculated later from a price list |
+| Time to first chunk and total time | Two different complaints: "nothing happens" and "it is slow" |
+| Response id | The provider's support asks for it |
+| Error type and number of attempts | Retries hide in the duration otherwise |
+
+Store tokens and not only the price. Prices change, and a stored amount cannot be corrected when the price list was wrong. How to turn tokens into money is described in [estimating the cost of an LLM feature](/blog/llm-cost-estimation).
+
+## The tool call
+
+Store the tool name, the call id, the arguments, the size of the result, the duration and the error type.
+
+Two details matter here. First, record an error that the tool returned as text. To your code, "customer not found" is a normal result, but the model has to deal with it.
+
+Second, record who approved the call when an action needs approval. Separate the waiting time from the working time, or a run that waited an hour for a person looks slow.
+
+## How large do traces get?
+
+The content is the problem, not the metadata. A model has no memory, so each call receives the whole history again. If you store the full input of every call, you store the first tool result as many times as there are calls after it.
+
+I built the same run in four ways and measured the data that an OpenTelemetry exporter would send. The assumptions: a system prompt of 6,000 characters, tool definitions of 8,000, and tool results of 4,000 each.
+
+| Model calls in the run | Metadata only | With references | Only new messages | Full input each time |
+|---|---|---|---|---|
+| 3 | 4.8 KB | 5.4 KB | 30 KB | 71 KB |
+| 6 | 9.1 KB | 10.4 KB | 49 KB | 185 KB |
+| 12 | 18 KB | 20 KB | 87 KB | 527 KB |
+| 24 | 35 KB | 40 KB | 163 KB | 1,674 KB |
+
+With 24 calls, the full version is ten times larger than the one that stores each message once. It contains nothing extra.
+
+At 10,000 runs of 12 calls a day, that is 158 GB a month against 26 GB, before compression. Metadata alone needs 5 GB. The [script is in the repository](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/tracing), so you can put in your own sizes.
+
+**Store each message once.** Keep the new messages on each call and rebuild the history when you need it. One exception: if your code shortens or summarizes the history, store the version the model really received. Otherwise you debug a conversation that never took place.
+
+## Where the content goes
+
+The [OpenTelemetry conventions for generative AI](https://github.com/open-telemetry/semantic-conventions-genai/tree/main/docs) describe three patterns:
+
+1. **No content.** This is the default for instrumentation libraries.
+2. **Content on the span.** Suited to test environments, or where the trace storage meets your privacy rules.
+3. **Content in separate storage, with a reference on the span.** Recommended for production when the volume or the sensitivity is a concern.
+
+The third pattern gives you two access levels. Everybody on the team can see that a run failed after four steps with prompt version 14. Only a few people can open the text.
+
+It also gives you two lifetimes. For example, keep metadata for 13 months to compare with the same month last year, and content for 30 days. These numbers are a starting point, so check them against your contracts and your privacy policy.
+
+The references are not free. The content still has to be stored somewhere, only in cheaper storage and once.
+
+## Remove personal data before you write
+
+Redaction that runs in the tracing tool is too late, because the data has already left your system. Do it in the process that creates the trace.
+
+- **Allow, do not block.** List the fields that may be stored. A new field is then missing until somebody adds it, and not public until somebody notices.
+- **Remove secrets by structure.** Never store authorization headers or complete tool configurations.
+- **Replace, do not delete.** `[EMAIL_1]` in all messages of a run still shows that the model mixed up two customers.
+- **Check error messages.** They often contain the complete input that caused them.
+
+A pattern that finds email addresses does not find names or an illness described in a sentence. The article about [personal data in AI systems](/blog/pii-redaction-llm-masking) goes through what masking catches and what it misses.
+
+## Which runs do you keep?
+
+At small volume, keep everything. The metadata of 10,000 runs a day is 5 GB a month in the example above, and sampling is not worth the trouble.
+
+When you have to reduce the volume, there are two ways, [described in the OpenTelemetry documentation](https://opentelemetry.io/docs/concepts/sampling/). **Head sampling** decides at the start of a run. It is simple, but nobody knows at that moment whether the run will fail. **Tail sampling** decides when the run is finished. It can keep all errors, but something has to hold the spans until the end.
+
+I simulated 100,000 runs in which 1% end with an error and 2% finish normally with a wrong answer. A quarter of the wrong answers leaves a signal, such as a thumbs down. These rates are assumptions.
+
+| Rule | Runs kept | Errors kept | Wrong answers kept |
+|---|---|---|---|
+| Head: 10% of all runs | 9.9% | 9% | 11% |
+| Tail: all errors, 5% of the rest | 6.0% | 100% | 6% |
+| Tail: errors, signals, expensive runs, 5% of the rest | 7.4% | 100% | 30% |
+
+Tail sampling keeps all errors and stores less. But look at the last column: wrong answers without a signal look like good runs. No sampling rule can find them.
+
+So a signal is worth more than a better sampling rule. A feedback button, a check of the output format, or the fact that a user asks the same thing again all turn a silent failure into one you can keep.
+
+[Sentry's documentation](https://docs.sentry.io/ai/monitoring/agents/sampling/) recommends keeping 100% of agent runs, for the same reason: if the root is dropped, every step below it is gone too.
+
+### Sampled traces give wrong averages
+
+The second tail rule keeps every error and 5% of the good runs. In the stored traces, 17% of all runs have an error. The true rate was 1%.
+
+Store the probability with which each run was kept, and count a run kept at 5% as 20 runs. In the simulation, this gave 1.0% again. Or calculate rates from metrics, which count every run, and use traces only to look at single cases.
+
+## What not to store
+
+- **Every chunk of a stream.** The complete answer and the time to the first chunk are enough.
+- **Embedding vectors.** Store the ids and scores of the documents that were found.
+- **The same system prompt in every run.** Store its version, and keep the text in your repository.
+- **Free text as a filter field.** Put it into the content, and use short fixed values for searching.
+
+## The short version
+
+- One tree for each run: the run, its model calls, its tool calls.
+- Outcome, release, prompt version and the exact model are the fields that solve most cases, and you have to write the outcome yourself.
+- Store each message once. Full input on every call made the trace ten times larger at 24 calls.
+- Keep content apart from metadata, with fewer readers and a shorter lifetime.
+- Head sampling at 10% lost 9 of 10 errors. Decide at the end of the run, or keep everything.
+- Never calculate rates from tail-sampled traces without weights.
+
+Next, [part 2 runs an agent through the OpenTelemetry SDK](/blog/opentelemetry-llm-tracing) and shows where spans get lost. If you first need to know what to watch at all, start with [how agents fail in production](/blog/ai-agent-observability-production-failure-modes).
+
+## References
+
+### Sources
+
+- [OpenTelemetry semantic conventions for generative AI](https://github.com/open-telemetry/semantic-conventions-genai/tree/main/docs): field names, and the three patterns for content.
+- [OpenTelemetry: Sampling](https://opentelemetry.io/docs/concepts/sampling/): head and tail sampling with their limits.
+- [Sentry: Sampling for agent monitoring](https://docs.sentry.io/ai/monitoring/agents/sampling/): why a dropped root loses the whole run.
+- [Lab: trace size and sampling](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/tracing): the scripts behind the tables.
+
+### Further Reading
+
+- [Langfuse vs LangSmith vs Braintrust](/blog/langfuse-vs-langsmith-vs-braintrust-agent-observability): where to store the traces, and what each tool charges for.
+- [Personal data in AI systems](/blog/pii-redaction-llm-masking): what masking catches and what it misses.
+
+~Seb 👊
