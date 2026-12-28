@@ -61,6 +61,10 @@ OPENROUTER_API_KEY=... node scripts/cross-review.mjs content/blog/<slug>.mdx
 
 - The key comes from the environment or `.env.local`. Use a key created for this
   blog, never one that belongs to another product.
+- In a cloud environment where a proxy adds the key for `openrouter.ai`, run it as
+  `NODE_USE_ENV_PROXY=1 OPENROUTER_API_KEY=injected-by-proxy node scripts/cross-review.mjs <file>`.
+  Node ignores `HTTPS_PROXY` without the first variable, and the request fails with 401. The owner approved this setup for scheduled runs.
+- One review costs about $0.09 (measured on 2026-12-28 on a 2,000-word article).
 - Without a key the script exits with code 0 and prints `skipped`.
 - Requests set `zdr: true` and `data_collection: "deny"`.
 - `OPENROUTER_REVIEW_MODEL` overrides the default model. Keep it outside the

@@ -13,7 +13,8 @@ import { fileURLToPath } from 'node:url';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_MODEL = 'google/gemini-4-hydrogen';
 const TIMEOUT_MS = 120_000;
-const MAX_OUTPUT_TOKENS = 8_000;
+/** Covers hidden reasoning too: on a 2,000-word article the default model used over 10,000 tokens. */
+const MAX_OUTPUT_TOKENS = 24_000;
 
 /** Reads one variable from the environment, then from .env.local. */
 const readSetting = (name) => {
@@ -92,7 +93,11 @@ if (!response.ok) {
 }
 
 const payload = await response.json();
-const text = payload.choices?.[0]?.message?.content ?? '';
+const choice = payload.choices?.[0];
+const text = choice?.message?.content ?? '';
+if (choice?.finish_reason === 'length') {
+  finish({ status: 'failed', model, reason: `The answer hit the ${MAX_OUTPUT_TOKENS} token limit`, costUsd: payload.usage?.cost ?? null });
+}
 try {
   const { findings } = JSON.parse(text);
   finish({ status: 'done', model: payload.model ?? model, costUsd: payload.usage?.cost ?? null, findings });
