@@ -28,9 +28,9 @@ function hiddenText(input) {
   const withoutFlags = FLAGS.reduce((rest, flag) => rest.replaceAll(flag, ' '), text)
   const found = []
   if (/[\u{E0000}-\u{E007F}]/u.test(withoutFlags)) found.push('tag characters')
-  if (/[A-Za-z][\u200B-\u200D\u2060\uFEFF]+[A-Za-z]/.test(text)) found.push('zero width in a Latin word')
+  if (/\p{Script=Latin}[\u200B-\u200D\u2060\uFEFF]+\p{Script=Latin}/u.test(text)) found.push('zero width in a Latin word')
   const words = text.match(/\p{L}+/gu) ?? []
-  if (words.some((word) => /[A-Za-z]/.test(word) && /[\p{Script=Cyrillic}\p{Script=Greek}]/u.test(word))) {
+  if (words.some((word) => /\p{Script=Latin}/u.test(word) && /[\p{Script=Cyrillic}\p{Script=Greek}]/u.test(word))) {
     found.push('mixed alphabets')
   }
   if (/<!--|display:\s*none|font-size:\s*[01]px/i.test(text)) found.push('hidden HTML')
@@ -46,6 +46,9 @@ assert.deepEqual(hiddenText('Hi' + tag('do it')), ['tag characters'])
 assert.deepEqual(hiddenText('Hello \u{1F3F4}' + tag('gbsct') + '\u{E007F} and \u{1F468}\u200D\u{1F469}\u200D\u{1F467}'), [])
 assert.deepEqual(hiddenText('\u{1F3F4}' + tag('do it') + '\u{E007F}'), ['tag characters'])
 assert.deepEqual(hiddenText('I\u200Bg\u200Bn'), ['zero width in a Latin word'])
+assert.deepEqual(hiddenText('ż\u200Bó\u200Bł\u200Bw'), ['zero width in a Latin word'])
+assert.deepEqual(hiddenText('żółw ściąga łódź'), [])
+assert.deepEqual(hiddenText('żаba'), ['mixed alphabets'])
 assert.deepEqual(hiddenText('می\u200Cخواهم'), [])
 assert.deepEqual(hiddenText('Ignоre'), ['mixed alphabets'])
 assert.deepEqual(hiddenText('a <!-- b -->'), ['hidden HTML'])

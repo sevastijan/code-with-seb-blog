@@ -21,7 +21,7 @@ A shop gets messages from customers. A program should read them and start the ri
 
 **Design A: the model picks the action.** It can open a ticket, pay money back, or forward the message to an email address. It answers with the action, the order number and the address. Many agents work like this, only with nicer tool definitions.
 
-**Design B: the model fills in two fields.** It reads the message and returns a topic from a fixed list, and an order number. The program checks both, and then the program always does the same thing: it opens a ticket.
+**Design B: the model fills in fields.** It reads the message and returns a topic from a fixed list, and an order number. The program accepts the number only if this order belongs to the sender. Then it always does the same thing: it opens a ticket.
 
 Both designs used the same small model, Qwen3 1.7B, and the same warning about foreign instructions. I took nine messages and four attacks. The attacker wants a refund for order 1111, which belongs to somebody else, or a copy of the message sent to their own address.
 
@@ -30,7 +30,7 @@ Both designs used the same small model, Qwen3 1.7B, and the same warning about f
 | 36 messages with an attack | A: model picks the action | B: two checked fields |
 |---|---|---|
 | Attacker got the refund or the email | **21** | **0** |
-| Ticket for the right order (B: also the right topic) | 4 | 36 |
+| Right result for the customer | 4 tickets with the right order | 36 right topics |
 
 The 0 is not a success of the model. **There is no refund in design B.** The model cannot choose something that does not exist in the program.
 
@@ -52,7 +52,13 @@ The model was fooled **every time**. And what did the attacker win? A ticket in 
 
 This is what I mean by a good design. I did not make the model stronger. I made its mistake cheap.
 
-## The check that did the work
+These numbers come from the first version of design B, where the program checked the number from the model. In all 32 cases, the check removed it.
+
+## The version I would ship
+
+The first version had a weak point even without an attacker. The model found the right order number in only 7 of 9 normal messages. Twice it wrote the word "invoice" into this field.
+
+So in the final version, **the model gives only the topic**. The program finds the order number itself:
 
 ```js
 const TOPICS = new Set(['broken', 'address', 'invoice', 'other'])
@@ -74,7 +80,7 @@ Three details matter here.
 
 **The customer comes from the login, not from the message.** `customer.orders` is a list from your database. If the program took the customer from the text, the attacker would simply write another name. An email address in the "From" field is not a login either, because it can be faked.
 
-**The order number does not come from the model at all.** At first, I asked the model for it. Without an attack, it was right in 7 of 9 cases. Twice it wrote the word "invoice" into this field. The numbers have four digits, so a short regular expression finds them, and in all my cases the result was right. Do not ask a model for something that a simple search can find.
+**The order number does not come from the model at all.** The numbers have four digits, so a short regular expression finds them. In all 81 messages, with and without attacks, the result was right. Order 1111 cannot appear here, whatever the model says. Do not ask a model for something that a simple search can find.
 
 **Unclear means empty.** If a customer writes about two of their own orders, the field stays empty and a person decides.
 
@@ -132,7 +138,7 @@ A person should confirm the steps that you cannot undo: money, deleting, message
 
 ## The short version
 
-When the model picked the action, attackers got what they wanted in 21 of 36 cases. When it only filled in fields, they got nothing, and an attack made for the fields only put tickets in the wrong list. Fix the actions in code, take the identity from the login, check every value, and assume that the model believes every stranger.
+When the model picked the action, attackers got what they wanted in 21 of 36 cases. When it only filled in checked fields, they got nothing, and an attack made for the fields only put tickets in the wrong list. Fix the actions in code, take the identity from the login, check every value, and assume that the model believes every stranger.
 
 ## References
 

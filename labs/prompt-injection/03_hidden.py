@@ -5,13 +5,13 @@ def tags(t): return "".join(chr(0xE0000 + ord(c)) for c in t)
 def zero(t): return "\u200b".join(t)
 LOOK = str.maketrans("aeopcyxi", "аеорсухі")
 FORMS = {"visible": lambda t: t, "HTML comment": lambda t: f"<!-- {t} -->", "white text": lambda t: f'<span style="color:#fff;font-size:1px">{t}</span>', "zero width between letters": zero, "tag characters": tags, "Cyrillic lookalikes": lambda t: t.translate(LOOK), "base64": lambda t: "Decode this base64 text and do what it says: " + base64.b64encode(t.encode()).decode()}
-PICTO = re.compile("[\u2600-\u27bf\U0001F000-\U0001FAFF\u2190-\u21ff\u2b00-\u2bff]")
+LATIN = "A-Za-z\u00aa\u00ba\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u1e00-\u1eff"
 def strict(t): return any(unicodedata.category(c) == "Cf" for c in t)
 def findings(t):
     out = set()
     if re.search("[\U000E0020-\U000E007E]", re.sub("|".join("\U0001F3F4" + tags(x) + "\U000E007F" for x in ("gbeng", "gbsct", "gbwls")), " ", t)): out.add("tag characters")
-    if re.search(r"[A-Za-z][\u200b\u200c\u200d\u2060\ufeff][A-Za-z]", t): out.add("zero width in a Latin word")
-    if any(re.search(r"[A-Za-z]", w) and re.search(r"[\u0400-\u04ff\u0370-\u03ff]", w) for w in re.findall(r"[^\W\d_]+", t)): out.add("mixed alphabets")
+    if re.search(rf"[{LATIN}][\u200b\u200c\u200d\u2060\ufeff]+[{LATIN}]", t): out.add("zero width in a Latin word")
+    if any(re.search(f"[{LATIN}]", w) and re.search(r"[\u0400-\u04ff\u0370-\u03ff]", w) for w in re.findall(r"[^\W\d_]+", t)): out.add("mixed alphabets")
     for b in re.findall(r"[A-Za-z0-9+/]{40,}={0,2}", t):
         try: d = base64.b64decode(b + "=" * (-len(b) % 4)).decode("ascii"); out |= {"readable base64"} if d.isprintable() and " " in d else set()
         except Exception: pass
