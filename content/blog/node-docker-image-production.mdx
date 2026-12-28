@@ -1,0 +1,209 @@
+---
+title: 'Node Docker Image: Five Ways to Build It, Measured'
+date: '2026-12-28'
+category: 'Development'
+tags: ['docker', 'nodejs', 'containers', 'security', 'devops']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'I built one small Node app into five Docker images. The first try has 470 serious security findings, the last one has 1. The Dockerfiles and the numbers.'
+---
+
+A good Node Docker image has two stages, a small base and no npm in the final part. I built the same small API in five ways. The first try unpacks to 1,484 MB and a scanner finds **470 serious security issues** in it. The last one has 204 MB and one issue. The application code is the same.
+
+The more surprising result is about stopping. With `npm start` as the command, the app never hears that it should stop, and it dies in the middle of its requests. Many guides describe the reason wrongly, so I looked at the processes.
+
+This is part 1 of a two-part series. Part 2 is about [zero downtime deployment](/blog/zero-downtime-deployment-node), where a correct stop matters most.
+
+## The five images
+
+The app is a Fastify service in TypeScript with three runtime packages and five packages for development. The image names are the official ones for Node 26, the current LTS version.
+
+| Image | Download | Unpacked | Serious issues | All issues | User |
+|---|---|---|---|---|---|
+| `node:26`, one stage | 548 MB | 1,484 MB | 470 | 3,851 | root |
+| `node:26-slim`, one stage | 190 MB | 467 MB | 75 | 264 | root |
+| `node:26-slim`, two stages | 90 MB | 278 MB | 75 | 264 | node |
+| `node:26-alpine`, two stages | 67 MB | 205 MB | 26 | 41 | node |
+| distroless, two stages | 65 MB | 204 MB | 1 | 49 | nonroot |
+
+"Serious" means high or critical in [Trivy](https://trivy.dev/), a free scanner, on 28 December 2026. The numbers change every day, because new issues are found every day. The order between the images changes much less.
+
+## The first try
+
+This Dockerfile works, and it is how most projects start:
+
+```dockerfile
+FROM node:26
+WORKDIR /app
+COPY . .
+RUN npm install
+RUN npm run build
+CMD ["npm", "start"]
+```
+
+It has five problems:
+
+- `node:26` is a full Debian with compilers and image libraries. That is useful for building some packages, and useless for running them.
+- TypeScript, ESLint and Vitest go to production.
+- Any changed line repeats `npm install`, because `COPY . .` comes before it.
+- The app runs as root.
+- `npm start` breaks the shutdown.
+
+## The version to copy
+
+Two stages solve most of it. The first stage builds. The second one starts from a clean base and takes only the result:
+
+```dockerfile
+FROM node:26-slim AS build
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY . .
+RUN npm run build && npm prune --omit=dev
+
+FROM node:26-slim
+ENV NODE_ENV=production
+WORKDIR /app
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+COPY package.json ./
+USER node
+EXPOSE 3000
+CMD ["node", "dist/server.js"]
+```
+
+Add a `.dockerignore` next to it. Without one, `COPY . .` puts your local `node_modules` and your `.env` file into the build:
+
+```text
+node_modules
+dist
+.git
+.env*
+*.log
+```
+
+### Copy the package files first
+
+Docker keeps the result of each line and reuses it as long as nothing before it has changed. With the package files copied first, a change in the source code does not touch `npm ci`.
+
+In my test, a rebuild after one changed line took 13.5 seconds with the first Dockerfile and **3.6 seconds** with this one. The app has only eight direct packages. The gap grows with every package you add. In a pipeline the kept layers have to come from somewhere, which is a part of [making CI faster](/blog/optimizing-cicd-pipelines-dx-deploy-times-guide).
+
+### Use npm ci
+
+`npm ci` installs exactly what the lock file says and fails when it does not match `package.json`. `npm install` may change the lock file inside the image, and nobody will see that.
+
+### Do not run as root
+
+`USER node` is one line, and the user already exists in the official images. If somebody finds a way to run code in your app, this user cannot change system files in the container.
+
+## Most serious issues in the slim image come from two places
+
+The two-stage slim image is 40% smaller, but the scanner finds the same 75 issues. The development packages had none that day. So where do they come from?
+
+- **52 are in Debian packages** such as `libsqlite3-0` and `libmount1`. They are 16 different issues, some counted once per package. None of them had a fixed version that day, so an update would not help.
+- **23 are in npm itself**, which every official Node image contains, Alpine included. 22 of these had a fix, but you get it only when the image comes with a newer npm.
+
+The running app uses neither npm nor most of these Debian packages. An issue in a program that nobody starts is a small risk. It still fills the report, and a report with 75 lines is a report that nobody reads. When the 76th line matters, it gets lost.
+
+This is the best argument for the last image in the table.
+
+## Distroless: only Node and your files
+
+[Distroless](https://github.com/GoogleContainerTools/distroless) images from Google contain Node, a few system libraries and nothing else. No npm, no package manager, no shell. Only the second stage changes:
+
+```dockerfile
+FROM gcr.io/distroless/nodejs26-debian13:nonroot
+ENV NODE_ENV=production
+WORKDIR /app
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+COPY package.json ./
+USER nonroot
+EXPOSE 3000
+CMD ["dist/server.js"]
+```
+
+The command has no `node` in it, because the image already starts Node.
+
+You pay for it when something breaks. `docker exec -it app sh` does not work, since there is no shell. There are images with a `debug` tag for such cases, and `docker debug` or `kubectl debug` can attach tools from outside. Health checks and hooks that run a shell command stop working too.
+
+## What about Alpine?
+
+Alpine is almost as small as distroless, has a shell, and its three system findings had fixes. The rest of its 26 come from npm.
+
+The price is a different C library, musl instead of glibc. Packages with compiled parts need a separate build for musl, and some do not have one. The Node project also lists its musl builds as [experimental](https://github.com/nodejs/docker-node#musl-builds-for-alpine), and those for ARM are not tested before a release. If all your packages are plain JavaScript, Alpine is fine. If you use image processing, a browser or machine learning packages, take slim or distroless.
+
+## Why npm start is a bad command
+
+When Docker or Kubernetes wants to stop a container, it sends the signal `SIGTERM` to the first process. The app should finish its running requests, close the database connections and exit. My test app does that and prints `closed` at the end.
+
+| Command | Stopped after | Exit code | Printed `closed` |
+|---|---|---|---|
+| `npm start` | 0.6 s | 1 | no |
+| `node dist/server.js` | 0.2 s | 0 | yes |
+
+The usual explanation is that [npm swallows the signal](https://github.com/nodejs/docker-node/blob/main/docs/BestPractices.md#cmd). With npm 11.21 I saw something else. These are the processes before the signal:
+
+```text
+PID     PPID    COMMAND
+11007   10981   npm start
+11032   11007   sh -c node dist/server.js
+11033   11032   node dist/server.js
+```
+
+And right after it:
+
+```text
+PID     PPID    COMMAND
+11007   10981   npm start
+11033   11007   node dist/server.js
+```
+
+npm passes the signal on, but to the shell that it started. The shell ends and tells nobody. Your app goes on serving requests for about half a second without knowing anything. Then npm exits, and because npm was the first process, the container ends and takes the app with it.
+
+So the handler for `SIGTERM` in your code can be perfect and still never run. Put `node` directly in `CMD`, in the form with square brackets. Without the brackets, Docker starts a shell first, and you may get the same problem back.
+
+### And without a handler
+
+The first process in a container is special in Linux. A signal without a handler is ignored there, while normally it would end the process. So `node` as the first process with no `SIGTERM` handler does nothing for 10 seconds, and then Docker kills it. Write the handler. If you cannot change the app, start the container with `docker run --init`, which puts a tiny program in front that passes signals on.
+
+## Three things that did not matter here
+
+- **Start time.** In five starts each, the full, slim and distroless images were ready in about 230 to 265 ms in the middle case. Alpine needed about 370 ms. A smaller image is faster to download, not faster to start.
+- **The number of layers.** Joining all commands into one `RUN` line makes a Dockerfile harder to read. In the build stage it has no effect on the final image.
+- **Squeezing the last megabytes.** From 1,484 to 278 MB is an afternoon well spent. From 205 to 204 is not.
+
+## Which one to choose
+
+- **Start with `node:26-slim` in two stages.** It works with every package and has a shell for debugging.
+- **Go to distroless** when somebody has to read the security reports, or when the service is open to the internet. The change is a few lines, since the build stage stays the same.
+- **Take Alpine** when you need a shell and a small image, and you have checked your packages with compiled parts.
+- **Keep `node:26` for the build stage only,** if a package needs a compiler.
+
+Then rebuild on a schedule, for example every week, even when the code does not change. New versions of the base image bring the fixes, and an image that nobody rebuilds never gets them. A scan in the pipeline tells you when it is urgent. It is the same habit as [watching what your build installs](/blog/vercel-breach-supply-chain-security-audit-guide).
+
+The Dockerfiles and the script that measures them are in the [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/containers). You can put your own app in the `app` folder and get the same table for it.
+
+Next, part 2 puts these containers behind a load balancer and replaces them under traffic: [zero downtime deployment](/blog/zero-downtime-deployment-node).
+
+## References
+
+### Sources
+
+- [Dockerfiles and measurement scripts for this article](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/containers)
+- [docker-node: best practices](https://github.com/nodejs/docker-node/blob/main/docs/BestPractices.md)
+- [Docker: multi-stage builds](https://docs.docker.com/build/building/multi-stage/)
+- [Docker: docker container stop](https://docs.docker.com/reference/cli/docker/container/stop/)
+- [Distroless images](https://github.com/GoogleContainerTools/distroless)
+- [Trivy scanner](https://trivy.dev/)
+
+### Further Reading
+
+- [Docker: best practices for Dockerfiles](https://docs.docker.com/build/building/best-practices/)
+- [docker-node: which image to choose](https://github.com/nodejs/docker-node#image-variants)
+- [npm ci](https://docs.npmjs.com/cli/commands/npm-ci)
+
+---
+
+~Seb 👊

@@ -1,0 +1,39 @@
+# Containers lab
+
+Scripts behind the series on Node containers and deployment.
+
+Recorded on 2026-12-28 with Docker 29.10, Node 26.15 in the images, npm 11.21,
+Trivy 0.77 and Postgres 16.16 on a Linux machine with 4 CPUs and 16 GB.
+
+## Run
+
+```bash
+cd labs/containers
+./01-images.sh                  # needs Docker, awk and Node on the host
+npm ci
+node 02-deploy.mjs              # Linux only, uses the host network
+DATABASE_URL=postgresql://... node 03-migration.mjs
+```
+
+The scripts delete nothing. Stopped containers, images and database schemas
+stay, so remove them yourself when you are done. To compare images of your own
+app, put it in `app/` and let it print `ready after ... ms` when it starts.
+
+## Files
+
+- `app/` the small API that is packed into every image
+- `images/` the five Dockerfiles
+- `01-images.sh` size, security issues, rebuild time and stop behaviour
+- `deploy/` a service with three reactions to SIGTERM, and the HAProxy settings
+- `02-deploy.mjs` replaces a container under traffic in six ways
+- `03-migration.mjs` changes a table while an old version still uses it
+
+## Limits
+
+- Security findings change daily. Compare the images with each other.
+- For the recorded run the `node:26*` images had one extra certificate file of
+  172 KB, which the network of the test machine needed.
+- HAProxy checks every second and does not retry. Other settings give other
+  numbers of failed requests.
+- The Kubernetes settings in the article were not tested here. The cluster test
+  that it quotes belongs to `/blog/kubernetes-vs-docker-compose`.

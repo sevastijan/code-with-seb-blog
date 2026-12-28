@@ -1,0 +1,210 @@
+---
+title: 'Zero Downtime Deployment: Six Ways to Swap a Container'
+date: '2026-12-28'
+category: 'Development'
+tags: ['deployment', 'docker', 'kubernetes', 'nodejs', 'postgresql']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'A zero downtime deployment needs the right order of steps. I replaced a container under traffic in six ways: up to 908 of 2,000 requests failed, or none.'
+---
+
+A zero downtime deployment starts the new version first, waits until it is ready, and then stops the old one slowly. "Slowly" is the part that is usually missing. The old version has to say "I am not ready any more", **keep working for a few seconds**, and only then close.
+
+I replaced a small Node service under steady traffic in six ways. Stopping the old one first lost 908 of 2,000 requests. Starting the new one first and stopping the old one with `npm start` as the command still lost about 100. The full order lost none.
+
+The database needs its own care, because for a while two versions of your code use the same tables. The second half of this article is about that.
+
+This is part 2 of a two-part series. Part 1 builds the [Node Docker image](/blog/node-docker-image-production) and explains the `npm start` problem.
+
+## The test
+
+HAProxy stands in front of two slots. It asks each slot for `/ready` once a second, takes it out after two bad answers, and does not repeat failed requests. The service takes 2 seconds to start and 200 ms for each request. A script sends 100 requests a second for 20 seconds, and after 3 seconds the deployment begins.
+
+| Way | Failed of 2,000 | Exit code of the old one |
+|---|---|---|
+| Stop the old one, then start the new one | 907 to 908 | 0 |
+| Start both at the same moment, do not wait | 47 to 148 | 0 |
+| New first, but run with `npm start` | 73 to 110 | 1 |
+| New first, no handler for `SIGTERM` | 97 to 109 | 137 |
+| New first, close at once on `SIGTERM` | 6 to 7 | 0 |
+| **New first, "not ready", wait 4 s, close** | **0** | 0 |
+
+Each way ran twice. The exact numbers depend on my settings, such as the time between two checks. The order does not.
+
+## Why the usual ways lose requests
+
+### Old one first
+
+There is a gap with no version at all: the time to stop, plus the time to start, plus the time until the load balancer notices. In my test that was about 9 seconds. This is what you get from `docker compose up -d` with one container, and for an internal tool at night it may be good enough.
+
+### No waiting for ready
+
+"The container is running" and "the app can answer" are two different moments. Between them the app loads its settings and opens connections. If the old version leaves during that time, requests have nowhere to go.
+
+### The old one dies too fast
+
+With `npm start`, or with no `SIGTERM` handler, the process is simply killed. Two things break. About 10 requests that were running at that moment were cut off. And for the next second or so the load balancer went on sending new requests to a dead address, because it had not checked yet. That second group is ten times bigger.
+
+### Closing at once
+
+Here the app does the right thing in the wrong moment. `server.close()` finishes the running requests but refuses new connections immediately, and the load balancer still sends some.
+
+Only 6 or 7 requests failed, and there is a reason why the number is so small. HAProxy keeps connections open and uses them again, and Node goes on answering on [connections that are busy](https://nodejs.org/api/http.html#serverclosecallback) when the close starts. A load balancer that opens a new connection for every request would show more errors. Fastify is also stricter than plain Node here: after `close()` it answers requests on old connections [with a 503](https://fastify.dev/docs/latest/Reference/Server/#return503onclosing) by default. So do not count on this luck.
+
+## The order that works
+
+The old version needs three steps, and the middle one is just waiting:
+
+```js
+let ready = true;
+
+process.once('SIGTERM', async () => {
+  // 1. The load balancer asks /ready and stops sending new requests.
+  ready = false;
+  // 2. It needs a few seconds to notice. Keep answering normally.
+  await sleep(4000);
+  // 3. Now nothing new arrives. Finish what is running and exit.
+  server.close(() => process.exit(0));
+});
+```
+
+The handler for requests has one more line, which tells the load balancer not to use this connection again:
+
+```js
+if (!ready) res.setHeader('connection', 'close');
+```
+
+Without it, the stop can take long. In the "close at once" test the old container needed 7.4 seconds to end, because connections that were used again and again stayed open until Node's own limit for idle ones.
+
+**How long to wait?** Time between checks, times the number of bad answers needed, plus a reserve. My load balancer checks every second and needs two bad answers, so 4 seconds is safe.
+
+### Two questions, two addresses
+
+Use separate addresses for the two kinds of checks:
+
+- `/ready`: may I send you requests? It says no during the start and during the stop.
+- `/live`: are you stuck, should I restart you? It says yes as long as the process works.
+
+If you use one address for both, a normal stop looks like a failure, and the platform may kill the container that is just finishing its work. Do not check the database in `/live` either. When the database has a bad minute, all your containers would restart at once.
+
+## The same in Kubernetes
+
+Kubernetes replaces containers in the right order when you have a readiness probe. It also has the same gap at the end: it sends `SIGTERM` and removes the pod from the list of addresses [at the same time](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/). The news needs a moment to reach every machine, and until then new requests still come. When I [updated a service on a small cluster](/blog/kubernetes-vs-docker-compose), 72 of 2,200 requests failed with probes alone, and none with a pause before the stop.
+
+The wait can be written in the configuration instead of the code, with a hook that runs before `SIGTERM`:
+
+```yaml
+spec:
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    spec:
+      terminationGracePeriodSeconds: 40
+      containers:
+        - name: orders
+          readinessProbe:
+            httpGet: { path: /ready, port: 3000 }
+            periodSeconds: 5
+          lifecycle:
+            preStop:
+              sleep: { seconds: 10 }
+```
+
+Three details matter:
+
+- The `sleep` hook is built into Kubernetes, so it works in [images without a shell](/blog/node-docker-image-production). The older form, `exec` with a `sleep` command, does not.
+- `terminationGracePeriodSeconds` covers the hook and the shutdown together. The default is 30 seconds. After that the process is killed.
+- `maxUnavailable: 0` means that no old pod leaves before a new one is ready. The default of 25% can remove one earlier when you have four or more.
+
+If Kubernetes is not your platform yet, a load balancer and two containers do the same job. The article linked above has a short script for Docker Compose.
+
+## The database: two versions at once
+
+For a few seconds, or hours if you release step by step, the old and the new code read the same tables. I ran 100 queries a second from an "old version" against PostgreSQL 16 while the table changed:
+
+| Change | Failed queries | Slowest query |
+|---|---|---|
+| Rename a column, old version runs 3 more seconds | 285 of 383 | 9 ms |
+| Add a new column, keep the old one | 0 of 390 | 4 ms |
+| Add a column while a 3-second read is open | 0 of 438 | **2,802 ms** |
+| The same, with a lock timeout and retries | 0 of 440 | 202 ms |
+
+### Never rename in one step
+
+After the rename, every query of the old version fails until its last container is gone. The same happens when you remove a column. Split the change into releases instead:
+
+1. **Add** the new column. Both versions work.
+2. **Write both** columns in the new code, and copy the old rows in small batches.
+3. **Read the new** column.
+4. **Remove the old** one in a later release, when no running version uses it.
+
+This is often called expand and contract. It also keeps a way back: until step 4, you can return to the previous version at any moment. The copying in step 2 has traps of its own when two places are written, and I measured them in [legacy system migration](/blog/legacy-system-migration-dual-write).
+
+### A harmless change can stop everything
+
+The third row is the one that surprises people. Adding an empty column takes a few milliseconds. It also needs a lock on the whole table, and it has to wait for every transaction that uses the table. While it waits, **all new queries wait behind it**, even simple reads.
+
+So one report that runs for three seconds, plus one tiny change, gave 225 queries that took more than half a second. With a report of three minutes, the service is down for three minutes.
+
+The cure is to give up quickly and try again:
+
+```sql
+SET lock_timeout = '200ms';
+ALTER TABLE customers ADD COLUMN full_name text;
+```
+
+If the lock does not come within 200 ms, PostgreSQL cancels the change with the error `55P03`, and the waiting queries go on. Wait half a second and repeat. In my test it needed five tries, and no query took longer than about 200 ms.
+
+Run the changes as a separate step before the new version starts, not in the start of the app. Otherwise three new containers try to change the same table at once.
+
+## Long connections and background work
+
+Some work does not fit in a few seconds:
+
+- **WebSockets and streams.** Close them on purpose during the stop and let the client connect again, with a small random delay. Otherwise all clients come back in the same second.
+- **Jobs from a queue.** Stop taking new ones when `SIGTERM` comes, and finish the current one. If a job can take longer than the time you have, it must be safe to run it twice. An [idempotency key](/blog/idempotency-key-postgres) does that for requests.
+- **Timers in the process.** For a while two versions run, so a timer fires twice.
+
+## When you do not need this
+
+- **An internal tool with a quiet hour.** Stop, start, done. Nine seconds at 6 in the morning hurt nobody.
+- **One small server without a load balancer.** You can still run two containers behind nginx on the same machine. Do it when somebody complains, not before.
+- **A managed platform.** Many of them already do the order from this article. Check two things: that your app handles `SIGTERM`, and how long the platform waits before it kills the process.
+
+No lost requests also does not mean that the new version is good. It only means that nobody noticed the change. To find out whether the new version works, send it a small part of the traffic first. A test with [mirrored traffic](/blog/shadow-deployment-traffic-mirroring) goes one step further and shows no user anything.
+
+## A checklist
+
+- The command in the image is `node`, not `npm start`
+- The app handles `SIGTERM`
+- `/ready` says no before the server closes, and the app waits a few seconds
+- The total time is shorter than the limit of the platform
+- Changes in the database work with the old and the new code
+- Changes in the database use a lock timeout
+
+Then test it the way I did: send steady traffic at your test environment during a deployment and count the errors. It takes ten minutes, and the script is in the [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/containers).
+
+## References
+
+### Sources
+
+- [Test scripts and settings for this article](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/containers)
+- [Kubernetes: pod termination](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/)
+- [Kubernetes: container lifecycle hooks](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/)
+- [Node.js: server.close](https://nodejs.org/api/http.html#serverclosecallback)
+- [Fastify: return503OnClosing](https://fastify.dev/docs/latest/Reference/Server/#return503onclosing)
+- [PostgreSQL: explicit locking](https://www.postgresql.org/docs/current/explicit-locking.html)
+- [PostgreSQL: lock_timeout](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-LOCK-TIMEOUT)
+
+### Further Reading
+
+- [HAProxy: health checks](https://www.haproxy.com/documentation/haproxy-configuration-tutorials/reliability/health-checks/)
+- [Martin Fowler: Parallel Change](https://martinfowler.com/bliki/ParallelChange.html)
+- [Kubernetes: rolling update](https://kubernetes.io/docs/tutorials/kubernetes-basics/update/update-intro/)
+
+---
+
+~Seb 👊
