@@ -1,0 +1,194 @@
+---
+title: 'AI Agent Cost: Price per Solved Task, Not per Call'
+date: '2026-12-28'
+category: 'AI'
+tags: ['ai-agents', 'cost', 'llm', 'latency', 'sql']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'AI agent cost per solved task: add failed runs, handovers to people and unnoticed mistakes. With a calculation, a step limit test and an SQL report to copy.'
+---
+
+The real cost of an AI agent is the price of one solved task. Add all model calls, including failed runs, then add the people who finish what the agent did not, and the mistakes that nobody noticed. In my calculation, a model with an eight times higher price per attempt was 38% cheaper per task.
+
+This article shows the formula, what a step limit does to it, and how to get the number out of your traces with SQL.
+
+This is part 1 of a two-part series. Part 2 covers [alerts for a drop in answer quality](/blog/llm-quality-alerts).
+
+## Three prices for the same work
+
+Take a support agent. These numbers are assumptions, chosen to show the effect:
+
+| | Small model | Large model |
+|---|---|---|
+| Model cost per attempt | $0.03 | $0.24 |
+| Tasks solved | 62% | 80% |
+| Handed over to a person | 32% | 17% |
+| Wrong, and nobody noticed | 6% | 3% |
+
+A person needs $4 to solve a case. An unnoticed mistake costs $15, because it comes back later as a complaint. Now calculate the price in three ways:
+
+| Price | Small model | Large model | Cheaper |
+|---|---|---|---|
+| Per attempt | $0.03 | $0.24 | Small |
+| Model cost per solved task | $0.05 | $0.30 | Small |
+| Everything, per task | $2.21 | $1.37 | **Large** |
+
+The first two prices recommend the wrong model. Only the last one contains the work that the small model leaves for people.
+
+## The formula
+
+```text
+cost per task = model cost
+              + handover rate × cost of a person
+              + rate of unnoticed mistakes × cost of a mistake
+```
+
+A [recent book on agentic AI](https://arxiv.org/abs/2606.24937) recommends a close relative: the average cost of an attempt, divided by the success rate, plus the cost of the failures for each success. My version divides by all tasks, because that is the number you can compare with doing the work without an agent.
+
+The rate of unnoticed mistakes is the hard part. Nobody reports them. Take a random sample of finished tasks each week and let a person check it. Without this number, the agent that hides its mistakes best looks like the cheapest one.
+
+## When the small model wins
+
+It depends on what a person costs. In this table, the cost of a mistake grows together with the cost of a handover:
+
+| Cost of a handover | Small model | Large model | Small first, then large |
+|---|---|---|---|
+| $0.50 | **$0.30** | $0.38 | $0.31 |
+| $1 | $0.57 | **$0.52** | **$0.52** |
+| $2 | $1.12 | **$0.80** | $0.93 |
+| $4 | $2.21 | **$1.37** | $1.75 |
+| $8 | $4.39 | **$2.50** | $3.40 |
+
+The last column sends a task to the large model only when the small one gives up. That sounds like the best of both, and here it is not. The small model's unnoticed mistakes stay in the result, because it never gave up on them.
+
+A chain of models is only as good as the first model's ability to say "I do not know". The article about [routing between models](/blog/llm-routing-cost-vs-accuracy) measures that part.
+
+If the result of a task has little value, such as a tag on a photo, the small model wins. If a person is waiting at the other end, solved tasks matter more than tokens.
+
+## A few runs create most of the bill
+
+Some tasks cannot be solved, and an agent does not know that. It tries again until something stops it. Every step sends the history again, so the late steps are also the expensive ones.
+
+I simulated 100,000 tasks. 8% of them are impossible, and each step solves one of the others with a chance of 22%. A handover costs $4.
+
+| Step limit | Tasks solved | Model cost per task | Model cost per solved task | With people, per task | Share of the most expensive 10% of runs |
+|---|---|---|---|---|---|
+| 60 | 92.0% | $0.57 | $0.62 | $0.89 | 87% |
+| 30 | 91.9% | $0.22 | $0.24 | $0.55 | 66% |
+| 20 | 91.3% | $0.15 | $0.17 | **$0.50** | 51% |
+| 15 | 89.7% | $0.12 | $0.14 | $0.53 | 39% |
+| 10 | 84.2% | $0.09 | $0.11 | $0.72 | 27% |
+| 5 | 65.6% | $0.05 | **$0.08** | $1.43 | 16% |
+
+Three things are visible here:
+
+- **The median says nothing.** It is $0.06 for every limit in the table, while the average changes by a factor of ten.
+- **The first cut is free.** A limit of 20 instead of 60 lost 0.7 percentage points of solved tasks and removed 73% of the model cost.
+- **The usual metric leads too far.** Model cost per solved task is lowest at a limit of 5, where a third of all tasks goes to people.
+
+Your own curve comes from your traces: for each step number, count how many tasks were solved at that step. Set the limit where almost nothing is solved any more.
+
+Set a second limit in money. A step with a very long document can cost as much as twenty normal steps.
+
+## Failed runs belong to a task
+
+When a run fails and the user tries again, that is one task with two runs. A report that counts runs shows a cheap failure and a normal success.
+
+So you need an id for the task that is not the id of the run. A ticket number, an order number or the id of the conversation works. The other fields are listed in [what to log for every agent run](/blog/llm-tracing-what-to-log).
+
+This report works on three small tables: runs, model calls and prices. I tested it in SQLite with invented rows:
+
+```sql
+WITH call_cost AS (
+  SELECT r.id AS run_id,
+         ((c.input - c.cached) * p.input
+          + c.cached * p.cached
+          + c.output * p.output) / 1e6 AS usd
+  FROM model_call c
+  JOIN run r ON r.id = c.run_id
+  JOIN price p ON p.model = c.model
+   AND p.valid_from = (SELECT MAX(valid_from) FROM price
+                       WHERE model = c.model AND valid_from <= r.started_at)
+), run_cost AS (
+  SELECT run_id, SUM(usd) AS usd FROM call_cost GROUP BY run_id
+), task AS (
+  SELECT r.task_id, r.release, SUM(rc.usd) AS usd,
+         MAX(r.outcome = 'solved') AS solved,
+         MAX(r.outcome = 'handed_over') AS handed_over
+  FROM run r LEFT JOIN run_cost rc ON rc.run_id = r.id
+  GROUP BY r.task_id, r.release
+)
+SELECT release,
+       COUNT(*) AS tasks,
+       SUM(solved) AS solved,
+       SUM(usd) / NULLIF(SUM(solved), 0) AS usd_per_solved_task,
+       (SUM(usd) + 4.0 * SUM(handed_over)) / COUNT(*) AS usd_per_task_with_people
+FROM task
+GROUP BY release;
+```
+
+Four details are easy to get wrong:
+
+- **Prices have a start date.** Otherwise last month's report changes when a provider changes its prices.
+- **Input includes cached tokens.** The GenAI conventions of OpenTelemetry count it this way, but not every provider's API does. Check yours, or you count these tokens twice.
+- **Group by release.** One average over two versions hides which of them is expensive.
+- **In PostgreSQL**, write `MAX(CASE WHEN r.outcome = 'solved' THEN 1 ELSE 0 END)`. There, `MAX` does not accept a boolean.
+
+## Time adds up in the same way
+
+A user does not wait for one model call but for the whole task. Rare slow calls become common when a task has many of them.
+
+I simulated calls with a median of 2 seconds, of which 3% take ten seconds longer, for example because of a retry:
+
+| Calls in a row | Median | 95th percentile | Tasks with at least one slow call |
+|---|---|---|---|
+| 1 | 2.0 s | 4.1 s | 3% |
+| 3 | 6.4 s | 16.1 s | 9% |
+| 6 | 13.1 s | 24.0 s | 17% |
+| 12 | 27.0 s | 41.8 s | 31% |
+
+A dashboard for single calls shows a 95th percentile of 4 seconds and looks healthy. With twelve calls, almost every third user meets a slow one.
+
+- Measure the time of the task, from the click to the last word.
+- Run independent tool calls in parallel, and send several questions in one model call.
+- Give every call a timeout that is short compared with the whole task.
+- Show progress. The first visible step matters more than the last second.
+
+## What to put on the dashboard
+
+Four numbers per week and release are enough:
+
+1. Cost per task with people included.
+2. Share of tasks solved, handed over, and wrong in the sample that a person checked.
+3. Share of the cost that comes from the most expensive 10% of runs.
+4. The 95th percentile of the time for a whole task.
+
+Compare the first one with the cost of the work before the agent existed. If nobody measured that, measure a week by hand. For the calculation before you build anything, use the [method for estimating the cost of an LLM feature](/blog/llm-cost-estimation).
+
+## The short version
+
+- Price per token and price per call rank models in the wrong order when people finish the rest.
+- Count failed runs, handovers and unnoticed mistakes. The last one needs a weekly sample.
+- A step limit removes the expensive tail. In the simulation, 20 steps instead of 60 cut 73% of the model cost.
+- Do not optimize model cost per solved task alone, because it favours giving up early.
+- Store a task id, an outcome and tokens, and calculate money with prices that have a start date.
+
+All numbers come from [scripts you can change](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/llm-operations). Put your own rates in before you decide.
+
+## References
+
+### Sources
+
+- [The Hitchhiker's Guide to Agentic AI, chapter on operations](https://arxiv.org/abs/2606.24937): a formula for the cost per successful task with the cost of failures.
+- [GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai/tree/main/docs): how input tokens and cached tokens are counted.
+- [Lab: cost per task and quality alerts](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/llm-operations): all calculations, with the assumptions at the top of each file.
+
+### Further Reading
+
+- [Estimating the cost of an LLM feature](/blog/llm-cost-estimation): the calculation before the first line of code.
+- [Cost per customer in a SaaS](/blog/saas-cost-per-customer): the same question, asked for each customer.
+
+---
+
+~Seb 👊

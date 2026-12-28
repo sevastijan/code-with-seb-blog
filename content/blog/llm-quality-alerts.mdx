@@ -1,0 +1,190 @@
+---
+title: 'LLM Quality Alerts: Fewer False Alarms with CUSUM'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'monitoring', 'alerting', 'statistics', 'evaluation']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'LLM quality alerts tested: a daily limit and a rolling test alarm for nothing. CUSUM with 15 lines of code found a drop from 92% to 85% in about four days.'
+---
+
+An alert on LLM quality should not compare one day with a fixed limit. With 50 checked answers a day, that rule gave a false alarm in every simulated quarter. A running sum called CUSUM gave one in 5% of them, and still found a drop from 92% to 85% in about four days.
+
+This article compares three rules at four traffic levels, shows the code, and explains what an imperfect judge does to the signal.
+
+This is part 2 of a two-part series. Part 1 covers the [cost of a solved task](/blog/llm-cost-per-task).
+
+## Why normal alerts do not see quality
+
+An alert for a web service watches errors and response time. A bad answer has neither: the status is 200, the time is normal, and the text is wrong.
+
+So you need a stream of judged answers. Each one gets "pass" or "fail". The judgement can come from different places:
+
+| Signal | Good | Bad |
+|---|---|---|
+| A rule in code: valid JSON, a cited source exists, the price matches the database | Exact, free, covers all answers | Sees only what a rule can describe |
+| User behaviour: handover, correction, the same question again | Real, free | Late, and most people say nothing |
+| A second model as a judge | Covers meaning | Costs money, makes mistakes |
+| A person who checks a sample | The best judgement | Slow, only a few cases a day |
+
+Start with rules in code. They have the most answers per day, and you will see below that the number of answers decides how fast an alert can be.
+
+## Three rules, one test
+
+The normal pass rate is 92%. After a change, it falls to 85%. I compared three rules on simulated streams:
+
+1. **Daily limit.** Alarm when the pass rate of one day is under 88%.
+2. **Rolling test.** After every answer, test whether the last 200 are significantly worse than 92%, at the usual 5% level.
+3. **CUSUM.** Add up evidence for a worse rate, and alarm when the sum reaches a threshold.
+
+"False alarms" is the share of 90-day periods with at least one alarm although nothing changed. "Days to alarm" is the median after a real drop. A dash means that the rule had false alarms almost always, so its speed has no meaning.
+
+| Judged a day | Rule | Periods with a false alarm | Days to alarm | 9 of 10 alarms within |
+|---|---|---|---|---|
+| 20 | Daily limit | 100% | - | - |
+| 20 | Rolling test | 78% | 4.5 | 8.2 days |
+| 20 | CUSUM | 5% | 8.4 | 17.1 days |
+| 50 | Daily limit | 100% | - | - |
+| 50 | Rolling test | 98% | - | - |
+| 50 | CUSUM | 5% | 4.1 | 8.1 days |
+| 200 | Daily limit | 81% | 1.0 | 2.0 days |
+| 200 | Rolling test | 100% | - | - |
+| 200 | CUSUM | 4% | 1.3 | 2.3 days |
+| 1,000 | Daily limit | 0% | 1.0 | 1.0 days |
+| 1,000 | Rolling test | 100% | - | - |
+| 1,000 | CUSUM | 5% | 0.3 | 0.6 days |
+
+### The daily limit
+
+It works with 1,000 answers a day. With 50, a normal day has four failures on average, and a day with seven is nothing special. Seven of 50 is a pass rate of 86%, so the alarm rings.
+
+### The rolling test
+
+This rule looks scientific, and it is the worst one. A 5% level is meant for one test. Here the test runs again after each answer, thousands of times in a quarter, and sooner or later chance wins.
+
+This is not only a problem of my simulation. A [2026 paper on evaluation pipelines](https://arxiv.org/abs/2606.15474) reports that repeated tests on a rolling window gave false alarms on 75% of the streams in which nothing had changed. The same mistake ruins A/B tests, as described in the [canary release for prompts](/blog/canary-release-llm-prompts).
+
+### CUSUM
+
+CUSUM is short for cumulative sum. The method comes from factories, where it finds small changes in a process. The [NIST handbook of statistics](https://www.itl.nist.gov/div898/handbook/pmc/section3/pmc323.htm) recommends it over simple control limits for small shifts.
+
+Every failure adds to the sum, and every pass takes a little away. The sum never falls below zero. In normal times it stays near zero. When failures become more frequent, it climbs.
+
+## The code
+
+```js
+/**
+ * One-sided CUSUM for pass or fail results.
+ * @param {number} good normal pass rate
+ * @param {number} bad pass rate that must be found
+ * @param {number} threshold alarm level, see the table
+ */
+function createQualityAlert({ good, bad, threshold }) {
+  const onPass = Math.log(bad / good);
+  const onFail = Math.log((1 - bad) / (1 - good));
+  let sum = 0;
+
+  return function add(passed) {
+    sum = Math.max(0, sum + (passed ? onPass : onFail));
+    return { sum, alarm: sum > threshold };
+  };
+}
+
+const add = createQualityAlert({ good: 0.92, bad: 0.85, threshold: 7.3 });
+```
+
+With these rates, a failure adds 0.63 and a pass takes away 0.08. One failure is balanced by eight passes. That is the whole mechanism.
+
+The state is a single number, so you can keep it in one database row. Three practical rules:
+
+- **Reset the sum** after an alarm was handled, and after each release.
+- **Draw the sum as a line.** People see it climb days before the alarm.
+- **Keep the values fixed.** If `good` follows the last weeks automatically, a slow decline becomes the new normal.
+
+## Choosing the three values
+
+`good` comes from a few quiet weeks, `bad` from the business. Ask at which pass rate you would stop the other work and repair this.
+
+`threshold` controls false alarms. These values gave about 5% false alarms in 90 days for 92% against 85%:
+
+| Judged a day | Threshold |
+|---|---|
+| 20 | 6.4 |
+| 50 | 7.3 |
+| 200 | 8.6 |
+| 1,000 | 10.3 |
+
+For other rates, use the calibration in the [lab script](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/llm-operations). It simulates quiet periods and searches for the threshold, which takes less than a minute.
+
+If you run several alerts, the false alarms add up. Ten separate alerts with 5% each give at least one false alarm in 40% of the periods. Use a higher threshold, or fewer alerts.
+
+## The judge hides part of the drop
+
+When a model judges the answers, it makes mistakes in both directions. This makes the drop look smaller than it is:
+
+| Judge accepts good answers | Judge catches bad ones | Rate before | Rate after | Visible drop |
+|---|---|---|---|---|
+| 100% | 100% | 92.0% | 85.0% | 7.0 points |
+| 95% | 90% | 88.2% | 82.3% | 5.9 points |
+| 95% | 70% | 89.8% | 85.3% | 4.5 points |
+| 90% | 50% | 86.8% | 84.0% | 2.8 points |
+
+A judge that catches only half of the bad answers hides more than half of the problem. Therefore set `good` and `bad` to the rates your judge reports, not to the true ones.
+
+First measure the judge against people. The article on [how far an LLM judge agrees with humans](/blog/llm-as-a-judge-human-agreement) shows how.
+
+A new version of the judge also changes the rate. Fix its version, and calculate `good` again after each change. Otherwise you get an alarm about the judge and look for the mistake in the product.
+
+## What else can cause an alarm
+
+A real alarm says that the numbers changed. It does not say why. Check in this order:
+
+1. **A release.** Prompt, model, tool or search index changed on that day.
+2. **The provider.** Compare the model name in the response with last week.
+3. **The questions.** A new customer or a campaign brings different users. The pass rate falls although the system is the same.
+4. **The judge.** Let a person check 20 of the failed answers.
+
+For the third point, record the pass rate for each type of question too. If every type is stable and only the mix changed, no code has to be repaired.
+
+## Who gets the alert?
+
+An alert is useful when somebody can do something now. Google's [workbook on reliability](https://sre.google/workbook/alerting-on-slos/) judges alerts by four properties: how many alarms were real, how many real problems were found, how fast, and how long the alarm stays after the repair.
+
+For quality, I suggest two levels:
+
+| Level | Condition | Reaction |
+|---|---|---|
+| Page a person | A rule in code fails for many answers at once, such as invalid JSON | Roll back now |
+| Create a ticket | CUSUM passes the threshold | Look at failed answers on the same day |
+
+A slow drop of seven points does not need anybody at three in the morning. A broken output format does.
+
+Write the first step into the alert itself: a link to the last 20 failed answers and the last release. If you store [the outcome and the prompt version in each trace](/blog/llm-tracing-what-to-log), this is one query.
+
+## The short version
+
+- Quality needs its own signal, because a wrong answer looks healthy to normal monitoring.
+- A daily limit works from about 1,000 judged answers a day. Below that it alarms at random.
+- Never repeat a significance test after every answer.
+- CUSUM needs one number of state and 15 lines of code. At 50 answers a day it found a drop of 7 points in about four days.
+- Few answers mean slow alarms. More rules in code help more than better statistics.
+- Measure the judge, fix its version, and use the rates it reports.
+
+## References
+
+### Sources
+
+- [Li: Who Drifted, the System or the Judge?](https://arxiv.org/abs/2606.15474): false alarms of repeated tests, and how to separate the system from the judge.
+- [NIST/SEMATECH handbook: CUSUM control charts](https://www.itl.nist.gov/div898/handbook/pmc/section3/pmc323.htm): definition and when to use it.
+- [Google SRE workbook: alerting on SLOs](https://sre.google/workbook/alerting-on-slos/): four properties of a good alert, and low traffic.
+- [Lab: cost per task and quality alerts](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/llm-operations): the simulation and the calibration.
+
+### Further Reading
+
+- [Canary release for prompts](/blog/canary-release-llm-prompts): find the problem before all users have it.
+- [Bias in LLM judges](/blog/llm-judge-bias-position-length): why a judge prefers long answers.
+
+---
+
+~Seb 👊
