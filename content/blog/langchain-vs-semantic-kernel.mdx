@@ -1,0 +1,185 @@
+---
+title: 'LangChain vs Semantic Kernel: Same Agent, 12 Tests'
+date: '2026-12-28'
+category: 'AI'
+tags: ['langchain', 'semantic-kernel', 'ai-agents', 'agent-frameworks', 'python']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'LangChain vs Semantic Kernel, tested with one agent in 12 situations: failing tools, broken arguments, endless loops. The defaults differ more than the APIs.'
+---
+
+For a new Python project, choose LangChain over Semantic Kernel. Microsoft itself now calls [Agent Framework the successor](https://github.com/microsoft/semantic-kernel) of Semantic Kernel, so the real question for a Microsoft stack is **LangChain or Agent Framework**.
+
+I built the same small agent in all three and put it into 12 situations. When everything works, they behave the same. When a tool fails, one stops the whole run, one **sends the internal error text to the model**, and one hides it.
+
+This is part 1 of a two-part series. Part 2 covers [the migration from Semantic Kernel to Agent Framework](/blog/semantic-kernel-migration-agent-framework).
+
+## The three in short
+
+| | LangChain 1.7 | Semantic Kernel 1.48 | Agent Framework 1.29 |
+|---|---|---|---|
+| From | LangChain | Microsoft | Microsoft |
+| Languages | Python, TypeScript | C#, Python, Java | C#, Python |
+| Status | Active | Maintained, successor exists | Stable since April 2026 |
+| A tool is | A function | A method in a plugin class | A function |
+| Runs on | [LangGraph](/blog/langchain-vs-langgraph) | Its own kernel | Its own loop |
+
+If your team writes C#, the choice is short: LangChain has no official C# version. For TypeScript, it is the other way round.
+
+## The test
+
+The agent belongs to a shop. It has one instruction and two tools, `get_order` and `get_parcel`. A fake model server answers in the format of OpenAI's chat completions. The name of the model decides what happens: a correct tool call, a wrong argument, an error 429, or tool calls without an end.
+
+The fake model costs nothing and always does the same. So every difference comes from the framework. It also writes down each request, and that shows what a framework really sends.
+
+## When all goes well
+
+Nothing to see here. All three send two requests, call the tool once, and return the answer.
+
+The requests are almost identical too. No framework adds a hidden prompt. Semantic Kernel puts the class name in front of the tool, `ShopPlugin-get_order`, and Agent Framework adds a few titles to the schema. The old complaint that frameworks secretly write long prompts was not true for this agent.
+
+## When things go wrong
+
+| Situation | LangChain | Semantic Kernel | Agent Framework |
+|---|---|---|---|
+| The tool throws an error | **The run stops** with this error | The model gets the **full error text** | The model gets "Function failed." |
+| The tool fails each time | The run stops | 5 tries, then an **empty answer** | 3 tries, then a fixed sentence |
+| Wrong type of argument | The model gets the details | The model gets the details | The model gets "Argument parsing failed." |
+| Argument is missing | Details | Details | "Argument parsing failed." |
+| Arguments are broken JSON | **Empty answer** | The model may try again | The model may try again |
+| Unknown tool | List of valid tools | "Not part of the provided tools" | "Not found" |
+| Answer cut at the limit | Looks finished | Looks finished | Looks finished |
+| Error 429 or 500 | 3 requests, then an error | 3 requests, then an error | 3 requests, then an error |
+| Three calls at once | At the same time | **One after the other** | At the same time |
+| Tool calls without an end | Up to a limit of **9,999 steps** | 5 rounds, empty answer | 40 rounds, fixed sentence |
+
+Four of these differences can hurt you in production.
+
+### The error text goes to the model
+
+My tool failed with this message: `connection to db-internal-7 refused, user=shop_admin`. Semantic Kernel sent the whole sentence to the model. From there, it can reach the customer, because the model likes to explain why something did not work.
+
+LangChain protects you in the opposite way. The error comes out of the agent, and the user gets nothing until you catch it.
+
+### An empty answer without an error
+
+Semantic Kernel returns an empty text after five rounds. LangChain returns an empty text when the arguments are not valid JSON. No exception, no warning. If your code shows the answer directly, the user sees an empty bubble.
+
+### No framework tells you about a cut answer
+
+The model stopped in the middle of "You can return it within 30 days but". All three gave me this text as the answer. The reason is in the metadata, and you have to look for it. The same problem exists [when you stream](/blog/llm-streaming-errors-mid-response).
+
+### The limits are far apart
+
+5, 40 and 9,999. These numbers are three opinions about how long an agent should work. An agent that needs six lookups returns nothing in Semantic Kernel. An agent that is stuck in LangChain can go on [for thousands of steps](/blog/langchain-vs-langgraph).
+
+## The same three fixes for all
+
+You can repair this in every framework with little code. The first part is a wrapper around the tool, so it does not depend on the framework at all:
+
+```python
+import functools
+import logging
+
+TOOL_FAILED = (
+    "The tool failed for a technical reason. Do not try again. "
+    "Tell the customer that you cannot see the order right now."
+)
+
+
+class IncompleteAnswer(Exception):
+    """The run ended, but not with a normal answer of the model."""
+
+
+def safe(tool):
+    """The log gets the real error, the model a neutral sentence."""
+    @functools.wraps(tool)
+    def wrapper(*arguments, **named):
+        try:
+            return tool(*arguments, **named)
+        except Exception:
+            logging.exception("tool %s failed", tool.__name__)
+            return TOOL_FAILED
+    return wrapper
+
+
+def checked(text, reason):
+    """Returns the text only when the model ended it by itself."""
+    if str(getattr(reason, "value", reason)) != "stop" or not text:
+        raise IncompleteAnswer(f"finish reason {reason}, text {text!r}")
+    return text
+```
+
+The limit is a setting:
+
+| Framework | Set the number of rounds | Where the finish reason is |
+|---|---|---|
+| LangChain | `ModelCallLimitMiddleware(run_limit=8, exit_behavior="error")` | `message.response_metadata["finish_reason"]` |
+| Semantic Kernel | `FunctionChoiceBehavior.Auto(maximum_auto_invoke_attempts=8)` | `message.finish_reason` |
+| Agent Framework | `client.function_invocation_configuration["max_iterations"] = 8` | `response.finish_reason` |
+
+I ran all situations again with these three changes. No internal text reached the model, no broken answer looked finished, and every endless run stopped after eight rounds with an error.
+
+What you write into `TOOL_FAILED` matters more than it seems. [The wording of a tool error](/blog/llm-tool-call-errors) decides whether the model tries again or tells the user.
+
+## What you install
+
+A fresh Python 3.13 environment, without `pip` itself:
+
+| Package | Number of packages | Size |
+|---|---|---|
+| `openai` only | 14 | 29 MB |
+| `agent-framework-openai` | 21 | 41 MB |
+| `langchain` and `langchain-openai` | 44 | 85 MB |
+| `semantic-kernel` | 95 | 384 MB |
+| `agent-framework`, everything | 208 | 894 MB |
+
+Install the small package of Agent Framework and not the big one. In a serverless function, 894 MB is a real problem. Each package is also something that you must keep up to date.
+
+## Which one should you take?
+
+| Your situation | My choice |
+|---|---|
+| New project in Python or TypeScript | LangChain, or no framework |
+| New project in C#, or a Microsoft stack | Agent Framework |
+| Semantic Kernel already in production | Keep it for now, and [plan the migration](/blog/semantic-kernel-migration-agent-framework) |
+| Long runs that must survive a restart | LangGraph, or durable workflows of Agent Framework |
+| One model, two tools, one loop | [Your own loop](/blog/agent-loop-from-scratch) |
+
+The last row is meant seriously. The loop itself has about 40 lines, and then all defaults are yours. A framework pays off when you use what is around it: storage, approvals, tracing, or many model providers.
+
+## Test your framework like this
+
+You do not need my results. You need your own, after each update:
+
+1. Start a fake model that returns what you want. Mine has fewer than 70 lines.
+2. Point the base URL of your framework at it.
+3. Let a tool fail, and read what the model receives.
+4. Let the model call tools forever, and count.
+5. Cut an answer, and check whether your code notices.
+
+This test runs in seconds, without a key. It belongs in your CI.
+
+## Limits of this test
+
+One small agent, Python only, versions from 28 December 2026: `langchain` 1.7.1, `semantic-kernel` 1.48.0, `agent-framework-core` 1.29.0. The C# versions can have other defaults. I did not compare memory, search or workflows. For LangChain, I took the number of 9,999 from its source code and did not wait for the end. All scripts are in the [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/agent-frameworks).
+
+## The short version
+
+Do not start new work with Semantic Kernel. LangChain and Agent Framework are both fine, and your language probably decides. Whatever you take, wrap your tools, set a limit, and check the finish reason, because no default gets all three right.
+
+## References
+
+### Sources
+- [Semantic Kernel on GitHub](https://github.com/microsoft/semantic-kernel) - the note about its successor
+- [Microsoft Agent Framework on GitHub](https://github.com/microsoft/agent-framework) - source code and packages
+- [LangChain documentation, agents](https://docs.langchain.com/oss/python/langchain/agents) - `create_agent` and middleware
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/agent-frameworks) - the fake model and all agents
+
+### Further Reading
+- [Tool calling, OpenAI documentation](https://developers.openai.com/api/docs/guides/function-calling) - the format below all three frameworks
+
+---
+
+~Seb 👊

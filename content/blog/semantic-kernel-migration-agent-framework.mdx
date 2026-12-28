@@ -1,0 +1,186 @@
+---
+title: 'Semantic Kernel Migration: 8 Changes in Behaviour'
+date: '2026-12-28'
+category: 'AI'
+tags: ['semantic-kernel', 'microsoft-agent-framework', 'migration', 'ai-agents', 'python']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'A Semantic Kernel migration to Agent Framework changes more than names: the limit goes from 5 to 40 rounds, tools run in parallel, and the documented bridge fails.'
+---
+
+A migration from Semantic Kernel to Microsoft Agent Framework is easy to compile and easy to get wrong. The new code is shorter, but the **behaviour** changes: the default limit goes from 5 to 40 rounds, ordinary Python tools suddenly run at the same time, and the default client talks to another API.
+
+I ran the same agent in both, against a fake model that records each request. With the current versions, the bridge from the official guide, `as_agent_framework_tool()`, **did not work** in Python. A replacement with a few lines is below.
+
+This is part 2 of a two-part series. Part 1 compares [LangChain, Semantic Kernel and Agent Framework in 12 situations](/blog/langchain-vs-semantic-kernel).
+
+## Do you have to migrate now?
+
+No, but you should have a date. Here is what Microsoft has said:
+
+- Agent Framework is "[Semantic Kernel v2.0](https://devblogs.microsoft.com/agent-framework/semantic-kernel-and-microsoft-agent-framework/)", built by the same team.
+- Semantic Kernel 1.x still gets fixes for critical bugs and security. Most new features go to Agent Framework.
+- The support lasts while many developers use it, and **at least one year** after Agent Framework is generally available.
+
+Version 1.0 of Agent Framework came out [in early April 2026](https://pypi.org/project/agent-framework/#history). So the promised minimum ends in April 2027. This is not an end date, and Semantic Kernel still got a release in December 2026. But after April, you depend on goodwill.
+
+## The names that change
+
+The [migration guide](https://learn.microsoft.com/en-us/agent-framework/migration-guide/from-semantic-kernel) covers these well:
+
+| Semantic Kernel | Agent Framework |
+|---|---|
+| `semantic-kernel` | `agent-framework-openai` and other small packages |
+| `ChatCompletionAgent` | `Agent`, or `client.as_agent(...)` |
+| `Kernel` with services and plugins | No kernel, tools go directly to the agent |
+| `@kernel_function` in a plugin class | A normal function, `@tool` if you want another name |
+| `ChatHistoryAgentThread` | `agent.create_session()` |
+| `get_response()`, `invoke()` | `run()` |
+| `invoke_stream()` | `run(..., stream=True)` |
+
+The code gets shorter:
+
+```python
+from agent_framework.openai import OpenAIChatCompletionClient
+
+
+def get_order(order_id: int) -> str:
+    """Returns the status and the parcel number of one order."""
+    return f"Order {order_id}: sent"
+
+
+client = OpenAIChatCompletionClient(model="your-model")
+agent = client.as_agent(
+    instructions="You are the support agent of a shop. Answer in one sentence.",
+    tools=[get_order],
+)
+# response = await agent.run("Where is my order 70112?")
+```
+
+## The behaviour that changes
+
+The guide is mostly about names and says little about this part. All of it comes from the test:
+
+| | Semantic Kernel 1.48 | Agent Framework 1.29 |
+|---|---|---|
+| 1. Rounds of tool calls | 5 | 40 |
+| 2. At the limit | Empty answer | "Function invocation limit reached before a final answer could be produced." |
+| 3. A tool fails | The model sees the error text | The model sees "Function failed." |
+| 4. A tool fails again and again | Stops after 5 rounds | Stops after 3 errors in a row |
+| 5. Wrong arguments | The model sees which one | The model sees "Argument parsing failed." |
+| 6. Three calls to ordinary functions | One after the other, 1.6 s | Together, 0.6 s |
+| 7. Name of a tool | `ShopPlugin-get_order` | `get_order` |
+| 8. API of `OpenAIChatClient` | Chat completions, in `OpenAIChatCompletion` | Responses |
+
+### Limit: from 5 to 40
+
+An agent that stopped after five rounds can now make 40. For a hard task, this is good. For an agent in a loop, it is eight times the rounds, and each round sends a longer history. Set your own number before the first real user:
+
+```python
+client.function_invocation_configuration["max_iterations"] = 8
+```
+
+There is also `max_function_calls` for the total number of tool runs. It is off by default.
+
+### The new text at the limit
+
+Semantic Kernel gave you an empty answer. Perhaps your code checks for that: `if not answer: ask_a_person()`. In Agent Framework, this check never fires again. The answer is an English sentence, and your customer reads it. Look at `response.finish_reason`. In my test it was `tool_calls` and not `stop`.
+
+### Tools run at the same time
+
+When the model asks for three tools at once, Semantic Kernel ran my ordinary functions one by one. Agent Framework ran them together. Async functions were already parallel before.
+
+This is faster, and it can break code that was never made for it. Think of a shared database session, a counter in the plugin object, or two bookings for the same place. If you are not sure, turn it off first:
+
+```python
+client.function_invocation_configuration["allow_concurrent_invocation"] = False
+```
+
+Tools that write should be [safe to repeat](/blog/idempotent-tools-ai-agents) anyway.
+
+### Errors are hidden now
+
+The new default is the better one, because internal names no longer reach the model. But your agent may have used this text. A message such as "order 70112 does not exist, ask for the number again" was useful, and it is gone.
+
+Do not turn on `include_detailed_errors` for everything. Return the helpful sentence from the tool, as a normal result, and throw only for real failures.
+
+### Another API behind a similar name
+
+`OpenAIChatClient` sends requests to `/v1/responses`. If you use a gateway or a local server that only knows chat completions, you get an error at the first call. Then take `OpenAIChatCompletionClient`, as in the example above.
+
+### Tool names without a plugin
+
+The prefix disappears. Search your code for the old names: in prompts ("use ShopPlugin-get_order"), in dashboards, in filters, and in test data. Two plugins with a function of the same name now collide.
+
+## The bridge that did not work
+
+You do not want to rewrite 40 plugins in one day. For this, the guide shows `as_agent_framework_tool()`. In Python, with `semantic-kernel` 1.48.0 and `agent-framework-core` 1.29.0, I got two errors:
+
+- **On a decorated method, as in the guide:** `AttributeError: 'function' object has no attribute 'as_agent_framework_tool'`.
+- **On a real `KernelFunction`:** `ImportError: agent_framework is not installed`. The package was installed. The code tries to import a class called `AIFunction`, and that name does not exist any more in the current version.
+
+The replacement uses only the name and the description that the decorator stores on each method:
+
+```python
+import inspect
+
+from agent_framework import tool
+
+
+def tools_of(plugin):
+    """Turns every @kernel_function method of a plugin object into a tool."""
+    methods = [
+        method
+        for _, method in inspect.getmembers(plugin, inspect.ismethod)
+        if hasattr(method, "__kernel_function__")
+    ]
+    return [
+        tool(name=m.__kernel_function_name__, description=getattr(m, "__kernel_function_description__", None))(m)
+        for m in methods
+    ]
+
+
+# agent = client.as_agent(instructions="...", tools=tools_of(ShopPlugin()))
+```
+
+It worked for my plugin with typed parameters. It relies on attributes with underscores, so treat it as scaffolding: use it to move the agent, then replace the plugins one by one. Functions made from prompt templates are not covered.
+
+## A plan for the migration
+
+1. **Write down today's behaviour.** Point the old agent at a fake model and save what happens with a failing tool, wrong arguments and endless calls.
+2. **Set limits explicitly in the old version.** Then the default does not matter when you switch.
+3. **Make tool errors explicit.** Return helpful sentences, log the rest.
+4. **Move one agent with the bridge.** Choose the one with the fewest users.
+5. **Run your evaluation on both.** The prompts are the same, but tool names and error texts are not, and [what the model reads changes its answers](/blog/prompt-versioning-git-vs-registry).
+6. **Send a small part of the traffic to the new one.** [A canary release](/blog/canary-release-llm-prompts) works for agents too.
+7. **Replace the plugins, then remove `semantic-kernel`.** That removes most of its 384 MB.
+
+Steps 2 and 3 are useful even if you never migrate.
+
+## What about C#?
+
+The guide describes the same ideas for .NET: no kernel, one agent type, `RunAsync` instead of `InvokeAsync`, and tools without attributes. I tested only Python. The numbers in my table can be different there, so run step 1 for your version.
+
+## Limits of this test
+
+One agent with two tools, on 28 December 2026, against a fake model. I did not test memory, vector stores, process flows or multi-agent orchestration. Both packages change often, and the bridge may be repaired in the next version. The [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/agent-frameworks) shows it in seconds.
+
+## The short version
+
+The renaming is an afternoon. The defaults are the risk: set the limit, decide about parallel tools, check the finish reason, and choose the right client. Record the old behaviour first, or you will not know what changed.
+
+## References
+
+### Sources
+- [Migration guide, Microsoft Learn](https://learn.microsoft.com/en-us/agent-framework/migration-guide/from-semantic-kernel) - the official list of API changes
+- [Semantic Kernel and Microsoft Agent Framework](https://devblogs.microsoft.com/agent-framework/semantic-kernel-and-microsoft-agent-framework/) - the statement on support
+- [Release history of agent-framework, PyPI](https://pypi.org/project/agent-framework/#history) - versions and dates
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/agent-frameworks) - both agents, the bridge and the fake model
+
+### Further Reading
+- [Function calling in Semantic Kernel](https://learn.microsoft.com/en-us/semantic-kernel/concepts/ai-services/chat-completion/function-calling/) - the behaviour you are leaving
+
+---
+
+~Seb 👊
