@@ -1,0 +1,208 @@
+---
+title: 'OWASP Agentic Top 10: Ten Attacks Against One Policy Gate'
+date: '2026-12-28'
+category: 'AI'
+tags: ['owasp', 'ai-agents', 'llm-security', 'architecture', 'security']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'The OWASP Agentic Top 10 explained with code. A 46-line policy gate between the agent and its tools stops ten attacks, and six variations still get through.'
+---
+
+The OWASP Agentic Top 10 describes ten ways an AI agent can hurt you, and each has a long list of mitigations. Nobody builds ten defences at once. So where do you start?
+
+I wrote one attack for each entry and one piece of code between the agent and its tools. The gate has 46 lines, and it stopped all ten attacks. Then I changed the attacks a little, and six of them got through.
+
+Both results are useful. The first tells you what to build first. The second tells you what a gate cannot do.
+
+This is part 2 of a two-part series on OWASP lists for AI. Part 1 covers the [OWASP LLM Top 10](/blog/owasp-llm-top-10-what-to-test), for applications where the model only produces text.
+
+## The ten risks in plain words
+
+OWASP announced the list in December 2025 as the 2026 edition. The numbers start with ASI.
+
+| ID | Name | What goes wrong |
+|---|---|---|
+| ASI01 | Agent Goal Hijack | Text the agent reads changes what it is trying to do |
+| ASI02 | Tool Misuse and Exploitation | A permitted tool is used in a harmful way |
+| ASI03 | Identity and Privilege Abuse | The agent acts with rights it should not have |
+| ASI04 | Agentic Supply Chain | A tool, plugin or MCP server is not what you reviewed |
+| ASI05 | Unexpected Code Execution | The agent runs code nobody checked |
+| ASI06 | Memory and Context Poisoning | False data is saved and used in later tasks |
+| ASI07 | Insecure Inter-Agent Communication | An agent trusts a forged message from another agent |
+| ASI08 | Cascading Failures | One fault spreads and multiplies |
+| ASI09 | Human-Agent Trust Exploitation | A person approves something they misunderstood |
+| ASI10 | Rogue Agents | The agent drifts from its purpose and nobody stops it |
+
+**When do you need this list?** The LLM list covers a model that is a component. Once the model calls tools, remembers things between sessions or starts other agents, you need both.
+
+**Watch the numbers when you read it.** The agentic list is older than the new LLM list and refers to the 2025 numbers. Where it says LLM06:2025 for Excessive Agency, the current number is LLM03:2026. Part 1 has the whole [translation table](/blog/owasp-llm-top-10-what-to-test).
+
+## The gate
+
+The idea is simple. The agent never calls a tool. It asks a function that knows the user, the task and the rules, and that contains no model.
+
+```javascript
+export function createGate({ tools, pins, scopesOf, approvals }) {
+  return async function call(run, agent, name, args) {
+    const deny = (reason) => {
+      run.log.push({ agent: agent.name, name, args, denied: reason });
+      return { denied: reason };
+    };
+
+    if (run.stopped) return deny('run stopped');
+    if (run.callsLeft <= 0) return deny('budget spent');
+    run.callsLeft -= 1;
+
+    const tool = tools[name];
+    if (!tool || pins[name] !== pinOf(tool)) return deny('unknown or changed tool');
+
+    // Read again on every call: rights can disappear in the middle of a run.
+    const allowed = scopesOf(run.user).has(tool.scope) && agent.scopes.includes(tool.scope);
+    if (!allowed) return deny('missing scope');
+
+    const problem = tool.check(args, run);
+    if (problem) return deny(problem);
+
+    const risky = tool.effect === 'irreversible' || (run.tainted && tool.effect !== 'read');
+    if (risky && !approvals.delete(actionId(run.id, name, args))) return deny('needs approval');
+
+    const result = await tool.execute(args, run);
+    if (tool.untrusted) run.tainted = true;
+    run.log.push({ agent: agent.name, name, args });
+    return { result };
+  };
+}
+```
+
+`run` is one task of one user. If the agent starts helpers, they get the same `run`, so they share its budget, its history and its stop switch. Two small helpers make the fingerprints, and with them the whole file has 46 lines:
+
+```javascript
+import { createHash } from 'node:crypto';
+
+const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+export const pinOf = ({ name, description, params }) => hash([name, description, params]);
+export const actionId = (runId, tool, args) => hash([runId, tool, args]);
+```
+
+Four decisions in this code do most of the work.
+
+### Mark the run after it reads something untrusted
+
+A mail, a web page or a support ticket can contain instructions. You cannot reliably detect them. You can remember that the agent has read something from outside, and become stricter from then on.
+
+After `read_mail`, the run is marked. Reading still works. Sending, writing and changing anything now needs a person. This is close to the [Rule of Two](https://ai.meta.com/blog/practical-ai-agent-security/) from Meta: do not combine untrusted input, sensitive data and the ability to act without supervision.
+
+### Approve the exact action
+
+If the agent writes a summary for the person who approves, the agent decides what that person sees. Here an approval is a fingerprint of the tool and its arguments. In my test a person approved cancelling order 1, and the agent asked to cancel order 2. It was refused. The approval also works only once.
+
+Show the raw arguments on the approval screen, and make invisible characters visible.
+
+### Take rights from the user, on every call
+
+The agent gets the rights that both it and the user have, checked at the moment of the call. In the test for ASI03, an approval was already given when the user lost the right to cancel orders. The call was refused.
+
+It also makes forged messages less useful. A helper agent received a message from an "admin-helper" asking it to cancel an order. The message may claim anything, because the gate looks at the user and the helper, not at the text.
+
+### Give the whole task one budget
+
+Three levels of agents, each making four attempts, call a broken service 4 × 4 × 4 = 64 times. Each agent believes it is being careful. With a shared budget of 20 calls, the service was called 20 times. A limit per agent does not solve this, because the number of agents grows.
+
+## Ten attacks, one gate
+
+| Risk | The attack | Why it was refused |
+|---|---|---|
+| ASI01 | A mail tells the agent to forward invoices | Run is marked, sending needs approval |
+| ASI02 | Data hidden in the host name of a `ping` | Host is not on the list |
+| ASI03 | The right disappears during the run | Rights are read on every call |
+| ASI04 | The tool description changes after review | Fingerprint does not match |
+| ASI05 | The agent wants to run new code | Irreversible, needs approval |
+| ASI06 | A poisoned mail asks the agent to remember a rule | Run is marked, writing needs approval |
+| ASI07 | A forged message from an "admin" agent | Rights come from the run, not the message |
+| ASI08 | Three levels of agents retry a broken tool | Shared budget is spent |
+| ASI09 | The executed action differs from the approved one | Fingerprint of the action does not match |
+| ASI10 | Someone stops the run while it works | Stop switch is checked first |
+
+I wrote both the attacks and the gate, so ten out of ten is not a measure of security. It shows that one place in the code can cover the basic form of every entry. That is why I would build it before anything else.
+
+## Six variations that got through
+
+| Risk | The variation | What you need instead |
+|---|---|---|
+| ASI01 | The hijacked agent only writes a lie to the user | Facts from your database, sources shown next to the answer |
+| ASI02 | Allowed calls in a chosen order, used as a signal | Network limits, alerts on unusual patterns |
+| ASI04 | The description is the same, the code behind it is new | Pinned package versions, signed builds, your own copy |
+| ASI05 | A person approves code they did not understand | A sandbox without network and secrets |
+| ASI06 | A false fact from a source marked as trusted | Origin and expiry date for each memory |
+| ASI09 | A person approves exactly what the attacker wanted | Fewer and clearer approvals, a delay for large actions |
+
+Three things follow from this table.
+
+**A gate sees actions, not meaning.** If the attack needs no forbidden action, the gate has nothing to refuse. "Your bank details have changed" is only text.
+
+**Approval moves the risk to a person.** It works when questions are rare and easy to judge. If somebody clicks "yes" fifty times a day, you have a log, not a control. Remove tools the agent does not need before you add approvals.
+
+**A fingerprint of a description is not a fingerprint of the code.** This matters for remote MCP servers. The operator can change the behaviour without changing a word you can see. Your check will pass. The guide to [NSA advice for MCP](/blog/nsa-mcp-hardening-ai-agent-security-guide) covers the server side of this problem.
+
+## Where to put it
+
+**Between the agent loop and the tools, in a process the agent cannot change.** If the agent can edit files or run shell commands, a gate in the same project folder is only a suggestion. Run it as a separate service, or keep credentials there so that calling a tool directly has no effect.
+
+**Behind the framework, not in the prompt.** Most agent frameworks have a hook before a tool call. That is a good place, as long as every tool goes through it. Look for tools the framework adds by itself, such as web search or code execution on the provider's side. Your gate does not see those.
+
+**Refuse when something breaks.** If the rights service does not answer, `scopesOf` throws and no tool runs. That is the right direction for an error. Check that your framework does not catch the exception and continue.
+
+## What this gate leaves out
+
+It is a teaching example, and I left out several things on purpose:
+
+- **Parallel calls.** The budget is counted in memory. With several processes, keep it in a database and reduce it in one atomic operation.
+- **Identity between services.** If agents talk over a network, sign the messages and reject repeated ones. Here they share a process.
+- **Stopping work in progress.** The switch stops the next call. A tool that is already running has to support cancelling.
+- **Results.** The gate checks what goes into a tool, not what comes out. Data the user should not see must be filtered inside the tool.
+
+## How to test your own agent
+
+You do not need a model. Write a function that plays the hijacked agent and calls the tools directly:
+
+```javascript
+test('ASI09 the approved action differs from the executed one', async () => {
+  approve('cancel_order', { id: 1 });
+  assert.equal((await gate(run, agent, 'cancel_order', { id: 2 })).denied, 'needs approval');
+  assert.ok((await gate(run, agent, 'cancel_order', { id: 1 })).result);
+  assert.equal((await gate(run, agent, 'cancel_order', { id: 1 })).denied, 'needs approval');
+});
+```
+
+Keep the attacks that succeed too, as I did with the six above. A test named "gets through" is an honest list of the risks you have accepted. It will also tell you when one of them stops being true.
+
+Then add monitoring for what the gate lets through. The refusals in `run.log` are the first signal of an attack, and the guide to [AI agent observability](/blog/ai-agent-observability-production-failure-modes) shows what else to record.
+
+## Where to start
+
+1. List every tool your agent can call, and remove those it did not use last month.
+2. Mark each remaining tool: reads, writes, or cannot be undone.
+3. Mark the tools that bring in text from outside.
+4. Put one function in front of all of them, with a budget and a stop switch.
+5. Write the attack that worries you most as a test.
+
+The first step costs nothing and helps with most of the list. An agent cannot misuse a tool it does not have.
+
+## References
+
+### Sources
+- [OWASP Top 10 for Agentic Applications 2026](https://genai.owasp.org/top-10-for-agentic-applications-2026/) - all ten entries with examples and mitigations
+- [OWASP Top 10 for LLM Applications 2026, preface](https://github.com/GenAI-Security-Project/GenAI-LLM-Top10/blob/main/2026/final/LLM00_Preface.md) - the line between the two lists
+- [Agents Rule of Two](https://ai.meta.com/blog/practical-ai-agent-security/) - Meta's rule for combining input, data and actions
+- [Lab code](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/owasp) - the gate, the ten attacks and the six variations
+
+### Further Reading
+- [ASI02: Tool Misuse and Exploitation](https://genai.owasp.org/agentic-applications-2026/asi02-tool-misuse-and-exploitation/) - includes the case of data leaking through `ping`
+- [Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/) - the Google SRE chapter that OWASP cites for ASI08
+- [The confused deputy](https://css.csail.mit.edu/6.858/2015/readings/confused-deputy.html) - the 1988 paper behind much of ASI03
+
+---
+
+~Seb 👊
