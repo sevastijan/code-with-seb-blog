@@ -1,0 +1,151 @@
+---
+title: 'Right to Erasure in an AI App: Where the Data Stays'
+date: '2026-12-28'
+category: 'AI'
+tags: ['privacy', 'gdpr', 'llm', 'postgres', 'security']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'The right to erasure is harder in an AI app. I deleted a user and searched for one sentence: it was still in four tables, a trace file and a backup.'
+---
+
+The right to erasure means that a person can ask you to delete their data, and in many cases you have to. In an AI app, deleting the user row isn't enough. The conversation also lives in memories, search chunks, cached answers, tool logs, traces, backups and at the model provider.
+
+I put one sentence into a small assistant and deleted the user the usual way. The messages were gone. The sentence was still in four other tables and in a trace file. After I deleted those too, it was still in the raw database file, in the write-ahead log and in the backup.
+
+This is part 3 of a three-part series. Part 1 covers [what reaches the model](/blog/what-personal-data-reaches-llm), part 2 [masking](/blog/pii-redaction-llm-masking). Both make this part easier, since data you never stored doesn't have to be found.
+
+## Step 1: delete the user
+
+The lab is a Postgres database with the tables a normal assistant has. The messages point to the user with `ON DELETE CASCADE`. One sentence about a knee surgery comes in, and the app does what apps do with it.
+
+| Place | How the sentence got there | After `DELETE FROM users` |
+|---|---|---|
+| Messages | The user wrote it | gone |
+| Memories | The app stored a summary | **still there** |
+| Search chunks | The conversation was indexed | **still there** |
+| Answer cache | The answer repeats it | **still there** |
+| Tool log | It was an argument of a tool call | **still there** |
+| Trace file | The full prompt was logged | **still there** |
+
+The chunks had no user ID, only a source name. The cache had only a hash of the prompt. That's normal, because nobody thinks of these tables as personal data. It also means that you can't delete by user, even if you want to.
+
+**The fix is a column.** Every table and every log line that can hold text from a conversation gets a user ID, from the first day. For the cache, a short lifetime is simpler than searching it.
+
+Embeddings count as well. The numbers were made from the person's text, so delete the vector together with the chunk.
+
+## Step 2: delete it everywhere
+
+Next I removed the rows from the other four tables and the line from the trace file. Every query came back empty. Then I read the raw files:
+
+| Where I looked | Sentence found |
+|---|---|
+| All tables, by query | no |
+| Raw file of the messages table | **yes** |
+| The same file after `VACUUM` | **yes** |
+| The new file that `VACUUM FULL` writes | no |
+| Write-ahead log | **yes** |
+| Backup made before the deletion, restored | **yes, in all five tables** |
+
+A `DELETE` in Postgres marks the row as dead. `VACUUM` makes the space free for new rows, and doesn't promise to wipe it. Whether old text is overwritten depends on what lands there next. `VACUUM FULL` writes a new copy of the table and locks it while it works, so it isn't something to run for every request.
+
+For most teams the raw file isn't the urgent problem, since only a database admin can read it, and it goes away with normal use. The backup is different. If you restore it after an incident, every deleted person comes back.
+
+So keep a list of deletion requests outside the backup, with user IDs and dates and nothing else. After each restore, run the list again. Test this once, before you need it.
+
+## Step 3: delete the key instead
+
+There's another way for data you can't reach. Encrypt the text of each user with their own key. To delete the user, delete the key. The encrypted text stays in the backup, and nobody can read it. This is called **crypto shredding**.
+
+I tried it with keys in two places:
+
+| Where the keys were | Backup restored after the key was deleted |
+|---|---|
+| In the same database as the messages | text **readable** |
+| In a separate database | not readable |
+
+The first row is the trap. The keys sat next to the data, so the backup had both. Restore it, and the deleted key is back too.
+
+Crypto shredding works only if the keys live elsewhere, and if the backups of the keys have a short life of their own. It also has a price:
+
+- You can't search encrypted text in SQL, and you can't build an index from it.
+- Memories, chunks and traces need the same treatment, or the sentence survives there in plain text.
+- Losing the key store means losing all conversations.
+
+I'd use it where backups must be kept for long. For a small app with backups that expire after 30 days, the list of deletions is simpler. NIST covers the general method under the name [cryptographic erase](https://csrc.nist.gov/pubs/sp/800/88/r2/final).
+
+## Step 4: the provider's copy
+
+You also sent the text to a model provider. What they keep depends on the API and on the feature. I read these pages on 28 December 2026:
+
+| Provider and feature | What the documentation says |
+|---|---|
+| OpenAI, abuse monitoring logs | Up to 30 days by default, for all API use |
+| OpenAI, Responses API | Response data stored for at least 30 days by default. `store: false` turns this off |
+| OpenAI, Conversations API | Until you delete it |
+| Anthropic API, inputs and outputs | Deleted within 30 days, with exceptions |
+| Anthropic, Message Batches | 29 days |
+| Anthropic, Files API | Until you delete it or it expires |
+
+Both providers list exceptions, for example for content flagged by their safety systems. Both offer zero data retention by agreement, and not every feature is covered. Read [the OpenAI page](https://developers.openai.com/api/docs/guides/your-data) and [the Anthropic page](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention) for the model and feature you use, because these rules change.
+
+For your code this means two things. Store the ID of everything you create at the provider, such as files and conversations, next to the user ID. Without it you can't delete them. And turn off storage you don't use.
+
+If you fine-tune a model on conversations, no `DELETE` helps. Taking one person out of a trained model isn't a routine operation. Keep personal data out of training sets.
+
+## What the law asks for
+
+In short, from the [GDPR](https://eur-lex.europa.eu/eli/reg/2016/679/oj):
+
+- **Article 17**: the person can ask for erasure "without undue delay" when one of the listed reasons applies, for example when the data is no longer needed. There are exceptions, such as a legal duty to keep invoices.
+- **Article 5(1)(e)**: don't keep personal data longer than the purpose needs, even if nobody asks.
+- **Article 28**: your contract with a provider has to cover deletion at the end of the service.
+
+The regulation doesn't mention raw files, `VACUUM` or crypto shredding. How far you have to go with backups is a question for your data protection officer or lawyer. I can only show where the data is.
+
+## Set lifetimes first
+
+Requests from single users are rare. A daily job that deletes old data does more, and it works even when nobody asks. This is a starting point to discuss, not a rule:
+
+| Data | A lifetime I would start with |
+|---|---|
+| Answer cache | Hours |
+| Full prompts in traces | 7 to 14 days |
+| Tool logs | 30 days with arguments, longer without them |
+| Conversations | As long as the user can see them in the app |
+| Memories | Same as conversations, and visible to the user |
+| Backups | 30 days |
+
+## Test the deletion
+
+A list in a wiki gets old with the next feature. A test doesn't, and like [a guardrail](/blog/llm-guardrails-input-output-checks), it only counts if it runs on every change:
+
+1. Create a user and send one unusual sentence through the whole app.
+2. Delete the user with the same function that production uses.
+3. Search every table for the sentence, not only the ones you know. In Postgres, `row::text LIKE` does this for a whole row.
+4. Search log and trace storage as well.
+5. Restore the latest backup, apply the list of deletions, and search again.
+
+Step 3 is the important one. When someone adds a table with a copy of the conversation, this test fails, and nobody has to remember the rule.
+
+The lab with all three ways of deleting is [on GitHub](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/personal-data).
+
+---
+
+## References
+
+### Sources
+
+- [General Data Protection Regulation, (EU) 2016/679](https://eur-lex.europa.eu/eli/reg/2016/679/oj): Articles 5, 17 and 28
+- [PostgreSQL: VACUUM](https://www.postgresql.org/docs/16/sql-vacuum.html)
+- [OpenAI: Data controls in the API platform](https://developers.openai.com/api/docs/guides/your-data)
+- [Anthropic: API and data retention](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention)
+- [Anthropic: How long do you store my organization's data?](https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data)
+
+### Further Reading
+
+- [NIST SP 800-88 Rev. 2: Guidelines for Media Sanitization](https://csrc.nist.gov/pubs/sp/800/88/r2/final)
+
+---
+
+~Seb 👊

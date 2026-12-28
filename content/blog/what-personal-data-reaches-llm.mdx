@@ -1,0 +1,153 @@
+---
+title: 'LLM Data Privacy: What Really Reaches the Model'
+date: '2026-12-28'
+category: 'AI'
+tags: ['privacy', 'gdpr', 'llm', 'ai-agents', 'security']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'LLM data privacy starts with one question: what is in the request? I counted personal data in a five-turn support chat. It went out 113 times, then 5.'
+---
+
+LLM data privacy starts with one practical question: what exactly is in the request you send? Usually it's much more than the user typed. The system prompt, tool results, search results and the whole history go out too, on every single call.
+
+I counted it on a small support agent. A customer asks about a parcel, in five short messages. The first version of the app sent ten kinds of personal data to the model, 113 copies in total, among them a bank account and an internal note about debt. After four small changes, one kind was left, in 5 copies. The questions were the same.
+
+This is part 1 of a three-part series. Part 2 covers [masking personal data](/blog/pii-redaction-llm-masking), part 3 [retention and deletion](/blog/right-to-erasure-ai-app).
+
+## Five ways in
+
+| Source | What it carries | Who notices |
+|---|---|---|
+| User message | What people write about themselves, health included | Everyone |
+| System prompt | A customer profile pasted in "for context" | Few |
+| Tool results | A full row from the database | Almost nobody |
+| Search results | Old tickets and documents about other people | Almost nobody |
+| History | All of the above, again, on each call | Almost nobody |
+
+Teams usually look at the first row, because it's the visible one. In my test it carried 5 copies out of 113.
+
+## What I measured
+
+The agent has two tools: one reads the customer, one searches old tickets. It talks to a stand-in for the model API that runs on my machine and stores every request body. Then a script searches these bodies for ten planted values. The model's answers come from a script, so nothing here says how good the answers of a real model would be.
+
+Five messages from the customer became seven requests, because two of them needed a tool.
+
+| Personal data | First version | Trimmed version |
+|---|---|---|
+| First and last name | 7 of 7 requests | none |
+| Email and phone | 7 of 7 | none |
+| Date of birth, home address | 7 of 7 | none |
+| Bank account | 7 of 7 | none |
+| Internal note ("owes money since March") | 7 of 7 | none |
+| Health detail the customer wrote | 5 of 7 | 5 of 7 |
+| Email of **another** customer | 4 of 7 | none |
+| All copies | 113 | 5 |
+
+The question was "where is my parcel". The model needed two fields to answer it: the status and the last pickup day.
+
+The row about another customer deserves a second look. The search found an old ticket with a similar problem, and the ticket had an email address in it. Nobody planned to send it. It just came with the text.
+
+## Why the number grows
+
+Most model APIs don't remember anything between calls in the basic mode. Your app sends the full conversation each time. So a value that got into the history in the first turn goes out again in the second, the third, and all later ones.
+
+That has two effects. A long conversation repeats old data many times. And a value you removed from the database this morning can still leave with the history this afternoon.
+
+## Four changes
+
+### 1. Take the profile out of the system prompt
+
+The first version pasted the whole customer as JSON, so that the model "knows who it's talking to". The tools can know that instead:
+
+```js
+system: () =>
+  'You help customers. The customer is logged in. Tools already know who it is.',
+```
+
+The tool takes the customer from the session. That's also safer, as I showed in [the post on agent identity](/blog/ai-agent-identity-token-exchange): the model can't ask for someone else.
+
+### 2. Return fields, not rows
+
+```js
+tool: ({ parcel_status, pickup_until } = customer) =>
+  JSON.stringify({ parcel_status, pickup_until }),
+```
+
+Name the fields you return. Don't start from the full row and delete the ones you don't like, because the next column somebody adds will then go out on its own.
+
+### 3. Clean search results before they're stored
+
+Old tickets and notes are written for people, so they're full of names. Clean them when you build the index. Then the copy in the index is clean too, not only the request. My lab uses one pattern for email addresses, which is enough for a demo and far from enough for real tickets. Part 2 measures what such patterns miss.
+
+### 4. Don't resend old tool results
+
+The model needs an old tool result for its next answer. Two turns later it usually doesn't. The trimmed version keeps the conversation and replaces old results with a short note:
+
+```js
+history: (messages) =>
+  messages.map((m, i) =>
+    m.role === 'tool' && i < messages.length - 2
+      ? { ...m, content: '[old result removed]' }
+      : m,
+  ),
+```
+
+There's a cost. If the customer asks about the same thing again, the agent has to call the tool again. A changed history can also break prompt caching, so measure that if you rely on it.
+
+Together, the requests got 55% smaller, from 7,981 to 3,591 characters.
+
+## What is left
+
+The health detail stays. The customer wrote that they're at home after surgery, and the agent needs the sentence to understand the request. You can mask names. You can't remove the meaning and keep the conversation.
+
+So this data does go to the provider, and that is a decision you make on purpose. In the EU, health data belongs to the [special categories in Article 9 of the GDPR](https://eur-lex.europa.eu/eli/reg/2016/679/oj), with stricter rules. If your users are likely to write such things, talk to the person responsible for data protection before launch. This article is about code and isn't legal advice.
+
+For the rest, the GDPR has a rule that reads like a code review comment. Personal data must be "adequate, relevant and limited to what is necessary" for the purpose. That is data minimisation, Article 5(1)(c). Sending a bank account to answer a question about a parcel is hard to defend.
+
+## Turn it into a test
+
+A clean-up like this lasts until the next feature. So the check belongs in the test suite. Plant values, run a conversation, and compare what went out with a list of what may go out:
+
+```js
+const ALLOWED = ['health detail in a message'];
+
+test('only allowed personal data reaches the model', async () => {
+  const sent = Object.entries(count(await run(VERSIONS.trimmed)))
+    .filter(([, { requests }]) => requests > 0);
+  assert.deepEqual(sent.map(([name]) => name), ALLOWED);
+});
+```
+
+The list is the useful part. It says, in one place in the code, which personal data this feature sends to a provider. When someone adds a value, the diff shows it, and a reviewer can ask why.
+
+The test has a limit: it finds only values you planted, written exactly that way. It doesn't find data you didn't think of.
+
+## Other places to look
+
+The request to the model is one exit. The same text often goes to more places:
+
+- **Traces and logs.** Many observability tools can store full prompts. That's a second company with the same data. Check the setting before you compare them in [a guide like this one](/blog/langfuse-vs-langsmith-vs-braintrust-agent-observability).
+- **Error reports.** An exception with the request body in it goes to your error tracker.
+- **Other tools.** An MCP server you connect receives the arguments the model writes, and they can contain anything from the conversation.
+- **Test data.** Real conversations copied into an evaluation set live there for years.
+
+Take one feature, record one real request in a test environment, and read it from top to bottom. It takes ten minutes, and you'll know more about your privacy than from any policy page.
+
+The code is in the [personal data lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/personal-data).
+
+---
+
+## References
+
+### Sources
+
+- [General Data Protection Regulation, (EU) 2016/679](https://eur-lex.europa.eu/eli/reg/2016/679/oj): Articles 5 and 9
+
+### Further Reading
+
+- [EDPB: AI Privacy Risks and Mitigations for LLMs](https://www.edpb.europa.eu/documents/support-pool-of-experts/ai-privacy-risks-mitigations-large-language-models-llms_en)
+
+---
+
+~Seb 👊

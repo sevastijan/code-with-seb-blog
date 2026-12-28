@@ -1,0 +1,149 @@
+---
+title: 'PII Redaction for LLMs: What Three Methods Missed'
+date: '2026-12-28'
+category: 'AI'
+tags: ['privacy', 'gdpr', 'llm', 'python', 'security']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'PII redaction before an LLM call: patterns, Presidio and a list of known values, tested on 30 hard messages. The best mix hid 22 of 26 values.'
+---
+
+PII redaction for an LLM means that you replace names, emails and numbers with placeholders before the request leaves your app, and put the real values back in the answer. It works well for data with a fixed shape. It misses a part of everything else, so treat it as a filter that lowers the risk and not as a wall.
+
+I tested three methods on 30 short messages with 26 personal values, which I wrote to be difficult. Patterns alone hid 8. Presidio, a popular open source tool, hid 20 and also hid 7 harmless things, such as a tracking number. All methods together hid 22.
+
+This is part 2 of a three-part series. Part 1 shows [what reaches the model](/blog/what-personal-data-reaches-llm) and how to send less. Do that first: data you don't send needs no mask. Part 3 covers [retention and deletion](/blog/right-to-erasure-ai-app).
+
+## The three methods
+
+1. **Patterns.** Regular expressions for emails, phones, bank accounts and cards. Card numbers also have to pass the usual checksum.
+2. **Presidio.** A library from Microsoft that mixes patterns, checksums and a language model for names and places. I used version 2.2.366 with its default settings for English.
+3. **Known values.** Your app often knows who is talking. So take the customer's record and look for exactly these values in the text.
+
+## The result
+
+| Method | Hidden | Partly | Missed | Hidden without need |
+|---|---|---|---|---|
+| Patterns | 8 | 0 | 18 | 0 |
+| Patterns and known values | 14 | 0 | 12 | 0 |
+| Presidio | 20 | 2 | 4 | 7 |
+| All three | 22 | 1 | 3 | 7 |
+
+Please don't read this as a benchmark. It's a small list of hard cases, most of them in English, and I wrote both the messages and the customer record. On your data the numbers will differ. What stays is the kind of mistake.
+
+### What got through
+
+These were missed or only partly hidden even with all three methods:
+
+| Text | What happened |
+|---|---|
+| `my number is six hundred, zero zero zero, one zero one` | Nobody expects digits as words. Voice transcripts are full of them |
+| `Deliver to 7 Example Street` | No default rule for street addresses. The city was hidden, the street was not |
+| `My neighbour Will can sign for it` | "Will" was taken for the verb |
+| `anna dot kowalska at example dot com` | Only the start was hidden, the rest still shows the surname |
+
+### What was hidden for no reason
+
+Presidio also masked "5 pm", "Monday", an order date, an app version that looks like an IP address, a tracking number, an order number and the word "Jordan" in "Jordan backpack".
+
+This matters more than it seems. If a customer asks about a parcel and the tracking number is gone, the agent can't help. You can switch off the types you don't need. I'd start with dates and times, and with US bank numbers if you have no US customers.
+
+### What no method can see
+
+One message had no name at all: "I'm the only wheelchair user in the Springfield office, desk 14." The city was hidden. The rest still points to one person, and says something about their health.
+
+Masking looks for values. Identity can also sit in the combination of ordinary words. The GDPR says it in Article 4: a person can be identified "directly or indirectly".
+
+## Combine by strength
+
+- **Known values are the cheapest win.** They found the login, the lowercase name and the street address that patterns can't know. They also gave no false alarms in this test.
+- **Patterns** are right for bank accounts, cards and emails, where the shape is strict.
+- **Presidio** is for the names of other people, which you can't know in advance. In my list it found Rose, Mark, Joanna and Nguyen.
+
+The known values take a few lines:
+
+```python
+def known_spans(text, record):
+    return [
+        (m.start(), m.end(), kind)
+        for kind, value in record.items()
+        for m in re.finditer(rf"(?<!\w){re.escape(value)}(?!\w)", text, re.IGNORECASE)
+    ]
+```
+
+If you work in more than one language, set that up on purpose. Presidio's default is English. It did find the Polish name "Zażółć Gęślą" in an English sentence, and it took a Polish national number for a US bank account. The value was hidden, but by luck.
+
+## Use placeholders you can reverse
+
+Replacing everything with three stars protects the data and breaks the conversation. The model can't tell two people apart. Numbered placeholders keep the structure:
+
+```text
+Contact my wife [PERSON_1], [EMAIL_1]. My own email is [EMAIL_2].
+```
+
+Three rules make this work.
+
+**The same value gets the same placeholder** for the whole conversation. Otherwise the model sees two people where there is one.
+
+**The list of pairs stays in your app.** It's the key to all the hidden data. It needs the same protection and the same deletion as the data itself.
+
+**Only your code puts the values back**, after the answer arrives. An unknown placeholder stays as it is, because models can invent one that looks right.
+
+### Streaming needs a buffer
+
+When the answer comes in pieces, a placeholder can be cut in half: `[EMA` in one piece, `IL_1]` in the next. Replace each piece on its own, and the user sees the placeholder. The fix is to hold back an open bracket until it closes:
+
+```python
+def restore_stream(self, chunks):
+    rest = ""
+    for chunk in chunks:
+        rest += chunk
+        cut = rest.rfind("[")
+        if cut == -1 or "]" in rest[cut:] or len(rest) - cut > 40:
+            cut = len(rest)
+        yield self.restore(rest[:cut])
+        rest = rest[cut:]
+    yield self.restore(rest)
+```
+
+My test splits an answer into three pieces at every possible pair of points, and the result is always the same.
+
+One thing I didn't measure: how often a real model changes a placeholder, for example by translating it or dropping the brackets. Check that with your model before you rely on the way back.
+
+## Masked isn't anonymous
+
+It's tempting to say that after masking, the GDPR no longer applies. For the kind described here, that isn't so. You keep the list that leads back to the person. The regulation calls this pseudonymisation, and recital 26 says that such data "should be considered to be information on an identifiable natural person".
+
+It's still worth doing. The GDPR names pseudonymisation as a protective measure, and a leaked prompt with placeholders does less harm than one with names. The EU data protection board has [guidelines on it](https://www.edpb.europa.eu/public-consultations/guidelines-012025-on-pseudonymisation_en) that went through public consultation in 2025. This article describes code and isn't legal advice.
+
+## How to add it
+
+1. Send less first. Drop fields the model doesn't need.
+2. Mask known values from the customer's record.
+3. Add patterns for the types with a strict shape.
+4. Add Presidio, or a similar tool, for other people's names. Switch off the types you don't need.
+5. Write 30 messages from your own domain, ugly ones, and count what gets through. Run them in CI, like the checks in [my guardrails post](/blog/llm-guardrails-input-output-checks).
+6. Decide what happens when the masking step crashes. For personal data, [the request should stop](/blog/fail-open-vs-fail-closed-ai-guardrails).
+
+If a missed value would be a disaster, masking is the wrong tool. Then the data shouldn't leave at all, and the choice is a model you run yourself or a feature without a model.
+
+The messages, the code and the tests are in the [personal data lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/personal-data).
+
+---
+
+## References
+
+### Sources
+
+- [Presidio: documentation](https://microsoft.github.io/presidio/)
+- [General Data Protection Regulation, (EU) 2016/679](https://eur-lex.europa.eu/eli/reg/2016/679/oj): Article 4, Article 25, recital 26
+- [EDPB: Guidelines 01/2025 on Pseudonymisation](https://www.edpb.europa.eu/public-consultations/guidelines-012025-on-pseudonymisation_en)
+
+### Further Reading
+
+- [Presidio: supported entities](https://microsoft.github.io/presidio/supported_entities/)
+
+---
+
+~Seb 👊
