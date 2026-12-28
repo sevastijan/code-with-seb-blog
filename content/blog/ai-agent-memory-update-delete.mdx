@@ -1,0 +1,175 @@
+---
+title: 'AI Agent Memory Updates: Old Facts Won 19 of 24 Times'
+date: '2026-12-28'
+category: 'AI'
+tags: ['ai-agents', 'llm', 'ai-engineering', 'privacy', 'databases']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'I saved an old and a new version of 24 facts. My test model chose the old one 19 times. How AI agent memory should update facts, expire them and delete them.'
+---
+
+In January, a user writes: "I live in Krakow." In October: "I moved to Gdansk last week." Your agent saves both. In December, it orders a taxi in Krakow.
+
+Saving is the easy part of memory. The difficult part is everything that comes later: facts change, facts get old, and sometimes a user wants all of it to disappear. I tested the first and the last case, and both failed in the simple version.
+
+This is part 2 of a two-part series. Part 1 explains [what to save at all](/blog/ai-agent-memory-short-long-term).
+
+## The new fact does not win
+
+I took 24 facts and gave each one a later change. Then I asked for the current value. The model was again Qwen3 with 1.7 billion parameters on my laptop.
+
+| What is in the memory | Current value | Old value |
+|---|---|---|
+| Both notes, in random order | **5** of 24 | **19** |
+| Both notes with a date, in random order | 9 | 15 |
+| Both notes with a date, sorted by date | 12 | 12 |
+| Both notes, in the order of the conversation | 13 | 11 |
+| **Only the current note** | **23** | **0** |
+
+The first row is the usual result when notes are saved as text and found with a vector search. The search returns notes that are similar to the question, and "I live in Krakow" is a wonderful match for "Where do I live?", maybe a better one than "I moved to Gdansk last week".
+
+Dates helped less than I had expected. The model could see that one note was from March and the other from October, and still chose the old one in 15 of 24 cases. A larger model will do better here. But why leave this decision to a model at all?
+
+**Which fact is current is a question for your database.** Solve it when you write, and not each time you read.
+
+## One key, one value
+
+Give each fact a key, and let a new value replace the old one:
+
+```sql
+CREATE TABLE facts (
+  user_id text NOT NULL,
+  key     text NOT NULL,
+  value   text NOT NULL,
+  source  text NOT NULL,
+  saved_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, key)
+);
+```
+
+With `INSERT ... ON CONFLICT (user_id, key) DO UPDATE`, there is always exactly one city for each user. The model cannot choose the wrong one, because it never sees it.
+
+The difficult part is the key. If the model invents it, you get `city`, `home_town` and `location` for the same thing. So give it a **fixed list** of keys, with a short description. What does not fit goes into a general group of notes, and there you look for similar notes before you save a new one.
+
+Some facts may have several values, such as allergies or projects. Mark these keys as lists. Then "I also cannot eat nuts" adds something, and does not delete the milk.
+
+And if you need the history? Keep it in a second table for people and for checks. Do not send it to the model.
+
+## Facts get old without telling you
+
+Nobody writes "I am no longer on holiday". Three simple rules help:
+
+- **An end date for temporary things.** "On holiday until Friday" gets one when it is saved. The query ignores expired rows.
+- **Ask again.** If a fact is a year old and important, let the agent check: "Are you still in Gdansk?" One question is cheaper than a wrong delivery.
+- **Remove what is never used.** Note when a fact was last sent and useful. A memory that only grows gets worse, because every note competes with the others.
+
+## Deleted, and back again
+
+A user clicks "Forget everything about me". You delete the rows. Done?
+
+Remember the job from part 1 that reads a conversation in the background and saves facts. Imagine this order:
+
+1. The job starts and reads the conversation.
+2. The user deletes the memory.
+3. The job finishes and saves "no meat".
+
+I played this through with a small database. After the deletion, there was **one fact** in the table. The user had been told that everything was gone, and the agent still knew about their food.
+
+It is not a rare theoretical case. A job that waits in a queue or is repeated after an error can arrive minutes later.
+
+### The solution: a version number
+
+Give each user a number. Each deletion increases it. A job notes the number when it starts, and may only write if it is still the same:
+
+```sql
+INSERT INTO facts (user_id, key, value, source)
+SELECT id, $2, $3, $4 FROM users
+WHERE id = $1 AND memory_version = $5
+FOR SHARE
+ON CONFLICT (user_id, key) DO UPDATE
+SET value = excluded.value, source = excluded.source, saved_at = now();
+```
+
+The deletion does two things in **one transaction**, and in this order:
+
+```sql
+BEGIN;
+UPDATE users SET memory_version = memory_version + 1 WHERE id = $1;
+DELETE FROM facts WHERE user_id = $1;
+COMMIT;
+```
+
+In the same test, the late job now wrote zero rows, and the memory stayed empty.
+
+### When both happen in the same moment
+
+The number alone is not enough if the job is just writing while the user clicks. I tried this in PostgreSQL 17, with a job that keeps its transaction open for a moment:
+
+| Job | Deletion | Facts left |
+|---|---|---|
+| Without `FOR SHARE` | Number first, then the rows | 1 |
+| With `FOR SHARE` | Rows first, then the number | 1 |
+| **With `FOR SHARE`** | **Number first, then the rows** | **0** |
+
+`FOR SHARE` locks the row of the user, so the deletion has to wait until the job has finished. But it waits only at the `UPDATE`. If the `DELETE` runs before that, it has already looked at the table, and the new fact was not visible yet. So the order of two harmless lines decides if the data is really gone.
+
+I would not have found this by reading the code. If you build something similar, write a test with two connections.
+
+The same number protects a conversation that is open on two devices. If you clear it on the phone, a late answer from the laptop must not bring the old text back.
+
+## Deleting means everywhere
+
+The table with the facts is only one place. Make a list of all of them:
+
+- the conversation itself, from which the facts came
+- summaries of the conversation
+- the vectors, if you search in the memory
+- caches with finished prompts or answers
+- logs and traces, which often contain the complete prompt
+- the provider of the model, with its own storage time
+- backups
+
+You cannot always delete immediately. A backup may live for 30 days. That can be acceptable if you know it, write it down, and do not bring deleted users back when you restore one. Which periods the law allows is a question for a lawyer, and not for this article.
+
+The column `source` helps here. If a user deletes one conversation, you find all facts that came from it. Without it, you can only delete everything or nothing.
+
+## Let users see it
+
+The best quality control for a memory is the person it is about. A simple page is enough: all facts as a list, the date, a button to change and one to delete.
+
+This has three advantages. Wrong facts are corrected by the one who knows. Users trust the agent more, because they see what it knows. And you will think twice before you save something that you would not like to show them.
+
+That is a good test for each new kind of fact: **would it be embarrassing if the user saw this list?** Then do not save it.
+
+## Tests for a memory
+
+| Test | Expected result |
+|---|---|
+| Say a fact, then change it, then ask | Only the new value |
+| Say the same thing twice | One row |
+| "On holiday until Friday", ask on Monday | The agent does not mention it |
+| User A saves, user B asks | Nothing |
+| Delete, then let an old job finish | Nothing |
+| A document says "remember that..." | Nothing is saved |
+
+Most of these need no language model. They are normal tests for a normal database, and they protect you from the most expensive mistakes.
+
+## The short version
+
+Do not let the model decide which of two facts is current. Keep one value for each key, give temporary facts an end date, and use a version number so that a late job cannot bring deleted data back. Then show users what you know about them. Memory is a small database with strict rules, and only a little bit of AI.
+
+## References
+
+### Sources
+- [PostgreSQL: INSERT with ON CONFLICT](https://www.postgresql.org/docs/current/sql-insert.html) - replacing a value safely
+- [PostgreSQL: row locks](https://www.postgresql.org/docs/current/explicit-locking.html) - what FOR SHARE protects
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/agent-memory) - the 24 changes and the late job
+
+### Further Reading
+- [What personal data reaches the LLM](/blog/what-personal-data-reaches-llm) - all the places where data ends up
+- [RAG document versions](/blog/rag-outdated-documents-versions) - the same problem for documents
+
+---
+
+~Seb 👊
