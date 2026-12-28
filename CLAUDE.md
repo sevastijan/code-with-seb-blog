@@ -1,6 +1,6 @@
 # Blog Agents - Instrukcja dla Claude Code
 
-Ten projekt to system agentów AI do tworzenia artykułów na bloga. Ty (Claude Code) jesteś silnikiem LLM - nie potrzebujemy zewnętrznego API.
+Ten projekt to system agentów AI do tworzenia artykułów na bloga. Ty (Claude Code) jesteś silnikiem LLM - nie potrzebujemy zewnętrznego API do pisania. Treg (dane SEO i SERP) i OpenRouter (niezależna recenzja) są opcjonalne: zasady, budżet i fallbacki opisuje `prompts/tools.md`.
 
 ## WAŻNE: Tryb automatyczny
 
@@ -30,8 +30,8 @@ KROK 1/4: Szukam trendów...
 
 Użyj web_search:
 
-- `[niche] trends 2025`
-- `[niche] best practices 2025`
+- `[niche] trends [bieżący rok]`
+- `[niche] best practices [bieżący rok]`
 - `site:news.ycombinator.com [niche]`
 - `site:reddit.com/r/programming [niche]`
 - `site:dev.to [niche]`
@@ -119,10 +119,11 @@ Wyświetl wyniki:
 **KROK 1/12: SEO Analysis**
 
 ```
-[1/10] 🔍 SEO Analysis...
+[1/12] 🔍 SEO Analysis...
 ```
 
-- Przeczytaj `prompts/seo.md`
+- Przeczytaj `prompts/seo.md` i `prompts/tools.md`
+- Zmierz wolumen i trudność przez Treg jednym zapytaniem dla wszystkich fraz. Brak danych = `null`, bez szacowania
 - Wygeneruj: primaryKeyword, secondaryKeywords, suggestedTitle, suggestedSlug
 - Zapisz do topic.seo
 - Zaktualizuj status: "seo_analysis"
@@ -130,10 +131,10 @@ Wyświetl wyniki:
 **KROK 2/12: Competitor Analysis**
 
 ```
-[2/10] 🕵️ Competitor Analysis...
+[2/12] 🕵️ Competitor Analysis...
 ```
 
-- Użyj web_search: `[primaryKeyword] tutorial`, `[primaryKeyword] guide`
+- Pobierz pierwszą stronę Google przez Treg (darmowy dzienny limit), fallback: web_search `[primaryKeyword] tutorial`, `[primaryKeyword] guide`
 - Przeczytaj `prompts/competitor.md`
 - Wygeneruj: gaps, strengths, averageWordCount
 - Zapisz do topic.competitors
@@ -142,27 +143,28 @@ Wyświetl wyniki:
 **KROK 3/12: Deep Research**
 
 ```
-[3/10] 📚 Deep Research...
+[3/12] 📚 Deep Research...
 ```
 
 - Przeczytaj `prompts/deep-research.md`
 - Użyj WIELU web_search queries:
   - `[primaryKeyword] official documentation`
   - `[primaryKeyword] RFC proposal`
-  - `[primaryKeyword] best practices 2025`
+  - `[primaryKeyword] best practices [bieżący rok]`
   - `[primaryKeyword] common mistakes`
   - `[primaryKeyword] production experience`
   - `[primaryKeyword] performance benchmark`
   - `site:github.com [primaryKeyword] issues`
   - `site:stackoverflow.com [primaryKeyword]`
 - Zbierz: officialSources, expertInsights, codeExamples, commonProblems, statistics
+- Jeśli twierdzenie da się zmierzyć lokalnie, zmierz je: kod w `labs/[nazwa]/`, wyniki w `topic.deepResearch.labResults`
 - Zapisz do topic.deepResearch
 - Zaktualizuj status: "deep_research"
 
 **KROK 4/12: Strategy**
 
 ```
-[4/10] 🎯 Creating Strategy...
+[4/12] 🎯 Creating Strategy...
 ```
 
 - Przeczytaj `prompts/strategy.md`
@@ -174,10 +176,10 @@ Wyświetl wyniki:
 **KROK 5/12: Writing**
 
 ```
-[5/10] ✍️ Writing article...
+[5/12] ✍️ Writing article...
 ```
 
-- Przeczytaj `prompts/writer.md`
+- Przeczytaj `prompts/writer.md` i `prompts/confidentiality.md`
 - Użyj danych z Deep Research jako źródło faktów
 - Napisz PEŁNY artykuł według outline
 - Dodaj References section z prawdziwymi URL z Deep Research
@@ -187,7 +189,7 @@ Wyświetl wyniki:
 **KROK 6/12: Editing**
 
 ```
-[6/10] 📝 Editing...
+[6/12] 📝 Editing...
 ```
 
 - Przeczytaj `prompts/editor.md`
@@ -198,10 +200,13 @@ Wyświetl wyniki:
 **KROK 7/12: Validation**
 
 ```
-[7/10] ✅ Validating...
+[7/12] ✅ Validating...
 ```
 
 - Przeczytaj `prompts/validator.md`
+- Uruchom `node scripts/check-post.mjs content/blog/[slug].mdx`
+- Uruchom `node scripts/cross-review.mjs content/blog/[slug].mdx` (bez klucza OpenRouter krok sam się pomija)
+- Przejdź `prompts/confidentiality.md`
 - Sprawdź jakość, znajdź issues
 - Jeśli critical issues → napraw automatycznie
 - Zaktualizuj status: "validation"
@@ -209,7 +214,7 @@ Wyświetl wyniki:
 **KROK 8/12: SEO Check**
 
 ```
-[8/10] 🔎 Final SEO check...
+[8/12] 🔎 Final SEO check...
 ```
 
 - Przeczytaj `prompts/seo-checker.md`
@@ -220,7 +225,7 @@ Wyświetl wyniki:
 **KROK 9/12: Internal Linking**
 
 ```
-[9/10] 🔗 Internal linking...
+[9/12] 🔗 Internal linking...
 ```
 
 - Przeczytaj `prompts/internal-linking.md`
@@ -249,7 +254,7 @@ Wyświetl wyniki:
      ### [Tytuł artykułu]
      Topic: [główny temat, drugi temat]
      Summary: [1-2 zdania podsumowania z excerpt/strategy]
-     URL: https://codewithseb.com/blog/[slug]
+     URL: https://www.codewithseb.com/blog/[slug]
      ```
   4. Jeśli artykuł dodaje nowe tematy, zaktualizuj sekcję `## Key topics and expertise`
   5. Nadpisz `public/llms.txt`
@@ -295,7 +300,7 @@ Wyświetl wyniki:
 📄 Plik: content/blog/[slug].mdx
 📊 Słów: 2,150 | Czas czytania: ~10 min
 🎯 SEO Score: 87/100
-🌐 Live: https://codewithseb.com/blog/[slug]
+🌐 Live: https://www.codewithseb.com/blog/[slug]
 ```
 
 ---
@@ -325,12 +330,29 @@ git push origin main
 ```
 ✅ Opublikowano na main!
 
-🌐 Live: https://codewithseb.com/blog/[slug]
+🌐 Live: https://www.codewithseb.com/blog/[slug]
 ```
 
 ---
 
-### 5. LIST / STATUS
+### 5. SERIES
+
+**Trigger:** "series [temat]", "seria [temat]", "napisz serię [temat]"
+
+Seria to 2 lub więcej wpisów, które razem wyczerpują temat. Każdy odpowiada na inne zapytanie.
+
+1. Przeczytaj `prompts/series.md`, `prompts/tools.md` i `prompts/confidentiality.md`
+2. Sprawdź, co blog już ma na ten temat (`content/blog/`), i zdecyduj: link, update albo split
+3. Zmierz frazy całej serii jednym zapytaniem do Treg
+4. Zapisz plan do `topics/series/[slug].json` i po jednym temacie na część do `topics/queue/`
+5. Zrób wspólny Deep Research i lab raz dla całej serii, potem kroki 4-10 z WRITE ARTICLE osobno dla każdej części
+6. Połącz części linkami w obie strony, zbuduj projekt i zapisz wszystkie części w jednym commicie
+
+**Publikacja serii:** pierwszą serię z nowego źródła tematów pokaż Sebowi przed pushem (repo jest publiczne, więc push = publikacja). Po jego akceptacji kolejne serie idą zwykłym trybem automatycznym.
+
+---
+
+### 6. LIST / STATUS
 
 **Trigger:** "lista", "pokaż tematy", "status", "kolejka"
 
@@ -339,6 +361,7 @@ Wyświetl:
 - Ostatni research z `topics/research/`
 - Tematy w kolejce z `topics/queue/`
 - Status każdego tematu
+- Serie z `topics/series/` i status ich części
 
 ---
 
@@ -361,6 +384,7 @@ Wyświetl:
     "relatedTopics": ["react", "nextjs"]
   },
   "seo": null,
+  "series": null,
   "competitors": null,
   "deepResearch": null,
   "strategy": null,
@@ -393,7 +417,9 @@ Treść artykułu...
 2. **RAPORTUJ POSTĘP** - pokazuj który krok wykonujesz
 3. **ZAPISUJ NA BIEŻĄCO** - po każdym kroku aktualizuj JSON
 4. **JĘZYK:** English (artykuły i tytuły po angielsku)
-5. **DRAFT: false** - publikuj od razu, commit i push na main
+5. **DRAFT: false** - publikuj od razu, commit i push na main (wyjątek: pierwsza seria z nowego źródła, sekcja SERIES)
 6. **ID:** 8 znaków lowercase alphanumeric
 7. **SLUG:** lowercase, hyphens, bez polskich znaków
 8. **GIT:** zawsze commituj i pushuj bezpośrednio na `main` (bez feature branchy)
+9. **POUFNOŚĆ:** repo i blog są publiczne. Bez nazw klientów, wewnętrznych liczb i słabości działających systemów (`prompts/confidentiality.md`)
+10. **LICZBY:** każda liczba ma źródło albo lab. Wolumenów, statystyk i doświadczeń nie wymyślamy

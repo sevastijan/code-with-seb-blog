@@ -1,0 +1,216 @@
+---
+title: 'HNSW vs IVFFlat in pgvector: Recall, Build Time, Drift'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['pgvector', 'postgres', 'hnsw', 'ivfflat', 'vector-search']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'HNSW vs IVFFlat in pgvector, measured on 100,000 vectors: recall, latency, build time, inserts and the drift that cut IVFFlat recall from 0.98 to 0.77.'
+---
+
+An IVFFlat index built in 1.5 seconds. The HNSW index on the same data took 11. If the comparison ended there, IVFFlat would win, and a lot of older advice still leans that way.
+
+Then new data arrived. After half of the topics were added later, the IVFFlat index found 77% of the right rows where a fresh one found 98%. Nothing failed and nothing was logged.
+
+That is the real difference in HNSW vs IVFFlat. One pays when you write, the other pays when your data changes, and only the first bill is visible. This article puts numbers on both, shows which settings matter, and covers what pgvector 1.0 changed.
+
+This is part 3 of a three-part series on vector indexes in Postgres. Part 1 explains [why Postgres may ignore your HNSW index](/blog/pgvector-hnsw-index-not-used), and part 2 covers [filters that make rows disappear](/blog/pgvector-filtering-iterative-scan).
+
+## How the two indexes work
+
+**IVFFlat** sorts vectors into lists. At build time it runs k-means on your data to find the list centers, then assigns each vector to the nearest one. A query compares itself with the centers and searches the closest lists. How many is set by `ivfflat.probes`.
+
+**HNSW** builds a graph. Each vector is linked to its near neighbours, with a few sparse upper layers for long jumps. A query enters at the top and walks towards the closest nodes. How widely it looks is set by `hnsw.ef_search`.
+
+Most of the practical differences follow from this:
+
+- IVFFlat needs data before you build it, because the centers come from the data. HNSW can start on an empty table.
+- IVFFlat centers stay where they were at build time. The HNSW graph grows with each insert.
+- Adding a row to IVFFlat means finding a list. Adding a row to HNSW means searching the graph and rewiring neighbours.
+
+## HNSW vs IVFFlat: the numbers
+
+The data set has 100,000 unit-length vectors with 384 dimensions in 500 clusters of uneven size. Queries come from the same distribution but are not in the table. Recall@10 is the share of the exact top 10 that the index returned, averaged over 200 queries. The test ran on Postgres 16.14 with pgvector 0.8.5, on an Apple M2 Pro with everything in memory.
+
+An exact scan with one process took 134 ms at the median, so every row below is a large improvement on having no index.
+
+| Index | Query setting | Recall@10 | p50 | p95 |
+|---|---|---|---|---|
+| HNSW, m 16 | ef_search 10 | 0.857 | 0.23 ms | 0.35 ms |
+| HNSW, m 16 | ef_search 40 (default) | 0.967 | 0.37 ms | 0.60 ms |
+| HNSW, m 16 | ef_search 100 | 0.993 | 0.56 ms | 1.06 ms |
+| HNSW, m 16 | ef_search 200 | 0.995 | 0.95 ms | 1.71 ms |
+| IVFFlat, 316 lists | probes 1 (0.8 default) | 0.761 | 0.19 ms | 0.30 ms |
+| IVFFlat, 316 lists | probes 5 | 0.977 | 0.53 ms | 1.06 ms |
+| IVFFlat, 316 lists | probes 18 | 0.998 | 1.59 ms | 2.29 ms |
+| IVFFlat, 316 lists | probes 50 | 1.000 | 4.43 ms | 6.09 ms |
+
+HNSW is ahead at the same recall. For about 0.99 it needs 0.56 ms, while IVFFlat needs somewhere between 0.53 and 1.59 ms. That is a real gap and also a small one. At 100,000 rows, neither latency will be the slow part of your request.
+
+I ran the whole lab twice. Index builds have a random part, so recall for the same setting moved by up to 0.03 between runs, while every conclusion here stayed the same. A difference of 0.01 in this table means nothing.
+
+Clustered synthetic data is kind to both indexes. Real embeddings can behave differently, so use the shape of this table and not its third decimal. The [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/pgvector-hnsw) has the generator and the SQL, and pointing it at your own table is a small change.
+
+### What it costs to build and store
+
+| Index | Build time | Size |
+|---|---|---|
+| IVFFlat, 100 lists | 1.5 s | 157 MB |
+| IVFFlat, 316 lists | 2.6 s | 158 MB |
+| HNSW, m 16, ef_construction 64 | 11.0 s | 195 MB |
+| HNSW, m 32, ef_construction 128 | 21.5 s | 202 MB |
+| HNSW on `halfvec`, m 16 | 5.2 s | 112 MB |
+
+All builds had 1.5 GB of `maintenance_work_mem` and up to four parallel workers. HNSW took about four times longer to build than IVFFlat with 316 lists and used about a quarter more space. The last row is the most useful one, and I come back to it below.
+
+### What it costs to insert
+
+I added 5,000 rows in one statement to a table of 50,000 that had only the vector index:
+
+| Index | 5,000 inserts | Per row |
+|---|---|---|
+| IVFFlat | 0.24 s | 0.05 ms |
+| HNSW | 6.86 s | 1.4 ms |
+
+HNSW inserts were about 28 times slower. For an application that saves a document now and then, 1.4 ms is nothing. For a nightly job that rewrites two million embeddings, it decides how the job is designed.
+
+## Drift: the cost nobody sees
+
+IVFFlat centers are a snapshot. If new content is about new subjects, no center is close to it, and those vectors end up in lists that fit them badly.
+
+To test that, I built an IVFFlat index on rows from half of the topics, about 45,000, and then inserted the other half.
+
+| State of the index | probes | Recall@10 | p50 |
+|---|---|---|---|
+| Built on half of the topics, rest added later | 5 | 0.772 | 0.89 ms |
+| Same index, more probes | 18 | 0.927 | 2.24 ms |
+| After `REINDEX` | 5 | 0.975 | 0.64 ms |
+
+Same table, same queries, same setting. The old index missed almost a quarter of the right rows and was slower as well, because the new vectors crowded into a few lists.
+
+This is a harsh test on purpose. If your topics are stable, drift will be milder. But it is the normal path of a growing product: launch in one country, build the index, add the second country. HNSW has no trained centers, so it does not have this failure.
+
+If you run IVFFlat, reindex on a schedule and after every large import:
+
+```sql
+REINDEX INDEX CONCURRENTLY items_embedding_idx;
+```
+
+## What pgvector 1.0 changes
+
+Version 1.0 was released on December 8, 2026. Three changes affect this comparison. I took them from the release notes and did not rerun the lab on 1.0.
+
+**IVFFlat has a sane default.** Until now `ivfflat.probes` defaulted to 1, which gave 0.761 recall in my test. Many people who judged IVFFlat inaccurate were judging that default. In 1.0 it is the square root of the number of lists. For 316 lists that is about 18, the setting that reached 0.998 here.
+
+**HNSW scans continue by default.** Iterative scans are now on for HNSW, so filtered queries return full pages more often. The details and one serious slowdown are in [part 2](/blog/pgvector-filtering-iterative-scan).
+
+**Old Postgres versions are gone.** 1.0 drops Postgres 13 and 14.
+
+There is also a security reason to check your version. Building an IVFFlat index in pgvector 0.8.6 and older has a buffer overflow, [CVE-2026-103484](https://github.com/pgvector/pgvector/issues/1036), that lets a database user who can create such an index write out of bounds and possibly run code. It is fixed in 0.8.7. See what you run:
+
+```sql
+SELECT extversion FROM pg_extension WHERE extname = 'vector';
+```
+
+## The settings that matter
+
+### For HNSW
+
+**`hnsw.ef_search`** comes first, because you can change it per query without rebuilding. Going from 40 to 100 took recall from 0.967 to 0.993 for an extra 0.2 ms. From 100 to 200 brought almost nothing. Set it inside a transaction so it does not leak through a connection pool:
+
+```sql
+BEGIN;
+SET LOCAL hnsw.ef_search = 100;
+SELECT id FROM items ORDER BY embedding <=> $1 LIMIT 10;
+COMMIT;
+```
+
+**`m` and `ef_construction`** are fixed at build time. Doubling both doubled the build time, and recall at `ef_search = 40` rose from 0.967 to 0.996. Query time rose too, from 0.37 to 0.58 ms, which is roughly what the default index needs at `ef_search = 100` for 0.993. So raise `ef_search` first, and rebuild only when that stops helping.
+
+**`maintenance_work_mem`** decides whether a build takes minutes or hours. When the graph does not fit, pgvector tells you:
+
+```text
+NOTICE:  hnsw graph no longer fits into maintenance_work_mem after 28359 tuples
+DETAIL:  Building will take significantly more time.
+HINT:  Increase maintenance_work_mem to speed up builds.
+```
+
+With the Postgres default of 64 MB, 55,000 rows took 9.2 seconds. With 1.5 GB the same build took 4.1. The gap grows with the table. Set it for the session that builds the index, not for the whole server.
+
+### For IVFFlat
+
+The documentation suggests `rows / 1000` lists for up to a million rows, and the square root of the row count above that. For 100,000 rows that means 100 lists. In this lab 316 lists did better: 0.977 recall at 0.53 ms, against 0.948 at 0.78 ms for 100 lists with 3 probes. Use the formula as a start and test one value above it.
+
+## Try halfvec before you tune anything else
+
+`halfvec` stores each number in 2 bytes instead of 4. You can keep full precision in the table and use half precision only in the index:
+
+```sql
+CREATE INDEX items_half ON items
+USING hnsw ((embedding::halfvec(384)) halfvec_cosine_ops);
+
+SELECT id
+FROM items
+ORDER BY embedding::halfvec(384) <=> $1::halfvec(384)
+LIMIT 10;
+```
+
+In the lab this index was 43% smaller, built in half the time, and reached 0.970 recall at 0.34 ms. The full-precision index had 0.967 at 0.37 ms. I would not read the difference as an improvement, but there was no loss to measure.
+
+It also raises the dimension limit. HNSW on `vector` stops at 2,000 dimensions, on `halfvec` at 4,000, which matters for embedding models with 3,072.
+
+The query has to repeat the cast exactly. Without it, Postgres scans the whole table, which is [one of the shapes from part 1](/blog/pgvector-hnsw-index-not-used).
+
+## Which one to choose
+
+| Situation | Choice |
+|---|---|
+| Not sure | HNSW with defaults, on `halfvec` |
+| A few thousand rows | No index, exact search |
+| Data arrives over time | HNSW |
+| Table is empty at launch | HNSW |
+| Bulk load, then read-only until the next load | IVFFlat is worth testing |
+| Heavy insert volume, recall can dip between reindexes | IVFFlat with scheduled reindexing |
+| Build memory is very tight | IVFFlat |
+
+The case for IVFFlat is narrow but real: a data set that is replaced as a whole. You load it, build the index in seconds, and the centers fit the data until the next load. For anything that grows with use, HNSW is the safer default, because its cost shows up in insert time, where you can see it.
+
+If you load in bulk and still want HNSW, insert first and build after. Dropping and rebuilding the index is often faster than inserting into a live graph: here 100,000 rows took 11 seconds to index in one go, while 5,000 inserts alone took 7.
+
+## Monitor recall, not only latency
+
+Neither index reports that it has started to miss rows. You have to ask. Keep 100 or so real query vectors, and compare the index with an exact scan every week and after each large import:
+
+```sql
+BEGIN;
+SET LOCAL enable_indexscan = off;
+SELECT id FROM items ORDER BY embedding <=> $1 LIMIT 10;
+COMMIT;
+```
+
+Store the overlap as a number and alert when it falls. A recall chart would have shown the drift above on the day of the import. Latency would have shown little: the median moved from 0.64 to 0.89 ms.
+
+Recall against an exact scan tells you whether the index is faithful to your embeddings. It does not tell you whether the embeddings are any good. That needs questions with known answers, and a trace of what reached the model, which I covered in [AI agent observability](/blog/ai-agent-observability-production-failure-modes) and in the [comparison of Langfuse, LangSmith and Braintrust](/blog/langfuse-vs-langsmith-vs-braintrust-agent-observability).
+
+## The short version
+
+Pick HNSW unless you replace the whole data set at once. Build it on `halfvec`, give the build enough memory, and tune `ef_search` before anything else. If you already run IVFFlat, check three things today: the extension version, the value of `probes`, and the date of the last reindex.
+
+## References
+
+### Sources
+- [pgvector README: HNSW and IVFFlat](https://github.com/pgvector/pgvector#indexing) - parameters, defaults, limits and the suggested number of lists
+- [pgvector 1.0 upgrade notes](https://github.com/pgvector/pgvector#upgrade-notes) - new defaults for probes and iterative scans
+- [pgvector changelog](https://github.com/pgvector/pgvector/blob/master/CHANGELOG.md) - release dates and dropped Postgres versions
+- [CVE-2026-103484, issue 1036](https://github.com/pgvector/pgvector/issues/1036) - the IVFFlat build overflow and the fixed version
+- [Efficient and robust approximate nearest neighbor search using HNSW graphs](https://arxiv.org/abs/1603.09320) - the original algorithm
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/pgvector-hnsw) - data generator and SQL behind every number above
+
+### Further Reading
+- [Optimize generative AI applications with pgvector indexing](https://aws.amazon.com/blogs/database/optimize-generative-ai-applications-with-pgvector-indexing-a-deep-dive-into-ivfflat-and-hnsw-techniques/) - a deeper walk through both algorithms
+- [Faster similarity search performance with pgvector indexes](https://cloud.google.com/blog/products/databases/faster-similarity-search-performance-with-pgvector-indexes) - Google's comparison on a different data set
+
+---
+
+~Seb 👊

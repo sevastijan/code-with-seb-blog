@@ -57,7 +57,17 @@ Conduct thorough validation and assess readiness for publication.
 - Is value for reader clear?
 - Was unique angle maintained?
 
-### 6. References & Signature
+### 6. Independent review
+- Run `node scripts/check-post.mjs` on the file and fix every error
+- Run `node scripts/cross-review.mjs` on the file (see `prompts/tools.md`)
+- Check every finding against the primary source before changing the article
+- Save status, model, cost and the decision per finding to `content.crossReview`
+
+### 7. Confidentiality and honesty
+- Go through `prompts/confidentiality.md`
+- Every "I measured" has a lab, every number has a source
+
+### 8. References & Signature
 - Has "## References" section?
 - Has "### Sources" with actual URLs used?
 - Has "### Further Reading" with learning resources?

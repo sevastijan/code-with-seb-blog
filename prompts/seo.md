@@ -29,11 +29,14 @@ Conduct SEO analysis and suggest optimizations.
    - Long-tail variations
    - Questions (how, why, what is)
 
-3. **Search Volume Estimate**
-   - Estimate monthly volume for global market
-   - Realistic: most tech keywords have 1,000-50,000/month
+3. **Search Volume**
+   - Measure it with Treg, see `prompts/tools.md`. Send all keywords in one call
+   - No data for a keyword means `null`. Never fill the gap with an estimate
+   - US volume, monthly. Most specific developer phrases have 0-500, and a
+     low number is not a reason to drop a phrase with clear intent
 
-4. **Difficulty Estimate**
+4. **Difficulty**
+   - From the same Treg call, `null` when missing
    - 0-30: Easy (low competition)
    - 30-60: Medium
    - 60-100: Hard (high competition)
@@ -61,8 +64,11 @@ Return JSON:
     "react 19 server components",
     "how to use server components"
   ],
-  "estimatedVolume": 12000,
-  "estimatedDifficulty": 45,
+  "metricsSource": "treg:seranking.google.keywords.volume",
+  "metrics": [
+    { "keyword": "react server components tutorial", "volume": 390, "difficulty": 41 },
+    { "keyword": "rsc nextjs", "volume": null, "difficulty": null }
+  ],
   "suggestedTitle": "React Server Components - A Practical Guide with Examples",
   "suggestedSlug": "react-server-components-practical-guide"
 }

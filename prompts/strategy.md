@@ -31,7 +31,7 @@ Create content strategy using:
 
 What will we say DIFFERENTLY than competition?
 - Controversial opinion
-- Personal experience/failure
+- A failure you can reproduce and show
 - Contrast with popular view
 - Non-obvious connection of topics
 
@@ -56,7 +56,7 @@ Formulas that work:
 3 strong elements:
 - Contrarian take for intro
 - Surprising fact/statistic
-- Personal story/failure
+- Reproducible failure, or a real experience that passes `prompts/confidentiality.md`
 
 ### 5. Outline (structure)
 
@@ -72,13 +72,13 @@ Return JSON:
 
 ```json
 {
-  "angle": "I show mistakes I made in production, not another tutorial",
+  "angle": "I reproduce the mistakes and show the output, not another tutorial",
   "title": "React Server Components in Production: 5 Mistakes That Cost Me a Week",
   "excerpt": "After 3 months using RSC in a production project, I compiled a list of pitfalls I fell into. Save yourself the debugging and learn them before you start.",
   "hooks": [
     "Controversy: RSC aren't for every project - and that's OK",
-    "Statistic: 73% of Next.js projects don't use RSC correctly (survey data)",
-    "Personal: How I spent 2 days debugging a problem caused by misunderstanding cache"
+    "Fact: one verified number from deepResearch.verifiedClaims or labResults, with its URL",
+    "Failure: a reproducible case from the lab or a public issue"
   ],
   "targetWordCount": 2200,
   "outline": [

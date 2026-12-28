@@ -49,7 +49,9 @@ Reader should NOT need to read another article on this topic.
 
 ### Tone
 - **Language:** English
-- **Person:** First person ("I did", "I used", "I recommend")
+- **Person:** First person for opinions and for things that really happened
+  ("I recommend", "I measured"). Never invent an experience, see
+  `prompts/confidentiality.md`
 - **Style:** Conversational but professional
 - **Level:** For experienced devs, don't explain basics
 
@@ -118,6 +120,8 @@ Always end with:
 ## What NOT to do
 
 ❌ Don't start with "In this article we will discuss..."
+❌ Don't use em dashes
+❌ Don't put a number in the text without a source or a lab behind it
 ❌ Don't write empty introductions
 ❌ Don't copy documentation
 ❌ Don't use "lorem ipsum" in code
@@ -127,11 +131,10 @@ Always end with:
 ## Good Opening Example
 
 ```
-I spent 2 days debugging a problem that takes one sentence in the documentation.
-Server Components in Next.js 14 look simple - until you hit your first edge case 
-in production.
+Ask Postgres for 5,000 nearest neighbours through an HNSW index and it can hand
+back 100 rows. No error, no warning, and the plan says Index Scan.
 
-Here are 5 pitfalls that surprised me and how to avoid them.
+The limit comes from a setting most tutorials mention only as a speed knob.
 ```
 
 ## Bad Opening Example

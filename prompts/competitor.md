@@ -19,6 +19,13 @@ Competitor search results:
 
 Analyze what competitors do well and poorly, find gaps to fill.
 
+## Where the results come from
+
+Take the first page from Treg (`treg.google.serp.organic:free`, see
+`prompts/tools.md`) and fall back to WebSearch. Open the pages before judging
+them, a snippet is not an article. Save `people_also_ask` and `related_searches`:
+they show which questions the article has to answer.
+
 ## What to Look For
 
 ### Gaps (to fill)
@@ -74,6 +81,9 @@ Return JSON:
     "Good step-by-step structure",
     "Clear architecture diagrams"
   ],
+  "serpSource": "treg.google.serp.organic",
+  "peopleAlsoAsk": ["Is HNSW an index?"],
+  "relatedSearches": ["hnsw vs ivfflat"],
   "averageWordCount": 2000,
   "commonStructure": [
     "Introduction/problem",

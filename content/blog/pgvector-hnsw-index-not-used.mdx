@@ -1,0 +1,276 @@
+---
+title: 'pgvector HNSW Index Not Used? 13 Query Shapes, Tested'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['pgvector', 'postgres', 'hnsw', 'vector-search', 'rag']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'pgvector HNSW index not used? One extra expression in ORDER BY turns a 1 ms search into a 75 ms scan. 13 query shapes with real plans, and the fix for each.'
+---
+
+Take a working vector search, add a tie-breaker to the `ORDER BY`, and the same query becomes roughly 60 times slower. The results look right, no error appears, and the index is still there. Postgres has simply stopped using it.
+
+If you are here because your pgvector HNSW index is not used, the cause is almost always the shape of the query, not the index. I ran 13 shapes that people commonly write against the same 100,000-row table and saved the plan for each. Nine of them scan the whole table. One uses the index and quietly returns 100 rows when asked for 5,000.
+
+This is part 1 of a three-part series on vector indexes in Postgres. Part 2 covers [why filtered vector search returns too few rows](/blog/pgvector-filtering-iterative-scan), and part 3 compares [HNSW and IVFFlat on recall, build time and drift](/blog/hnsw-vs-ivfflat-pgvector-benchmark).
+
+## The one rule behind most cases
+
+The [pgvector documentation](https://github.com/pgvector/pgvector#troubleshooting) states it in one sentence: the query needs an `ORDER BY` and a `LIMIT`, and the `ORDER BY` must be the result of a distance operator, not an expression, in ascending order.
+
+The reason is mechanical. An HNSW index is a graph that can do one thing: walk outward from a query vector and hand back rows from nearest to farthest. It has no idea what `1 - distance` is, or what your boost for premium listings means. If the sort key is anything other than the raw distance, Postgres has to compute that key for every row and sort them all.
+
+You can see the rule in the source too. The [cost function in `hnsw.c`](https://github.com/pgvector/pgvector/blob/v1.0.0/src/hnsw.c) returns an infinite cost when the scan has no index-compatible ordering, so the planner never picks it.
+
+## The test setup
+
+The table holds 100,000 unit-length vectors with 384 dimensions, generated as 500 clusters of uneven size, plus a second vector column and a few filter columns. The index is a default one:
+
+```sql
+CREATE INDEX items_hnsw ON items USING hnsw (embedding vector_cosine_ops);
+SET hnsw.ef_search = 100;
+```
+
+Everything ran on Postgres 16.14 with pgvector 0.8.5 in Docker on an Apple M2 Pro, with the data in memory. Treat the milliseconds as relative. A second full run gave the same picture. The plans are the point, and the generator and SQL are in the [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/pgvector-hnsw) so you can repeat them.
+
+pgvector 1.0 came out on December 8, 2026 and changes one of the results below. I read its source and release notes but did not run the lab on it, and I mark where it matters.
+
+## 13 query shapes and what Postgres does with them
+
+| # | Query shape | Index used | Execution time |
+|---|---|---|---|
+| 1 | `ORDER BY embedding <=> q LIMIT 10` | Yes | 1 to 4 ms |
+| 2 | Alias: `embedding <=> q AS d ... ORDER BY d` | Yes | 1 ms |
+| 3 | Query vector from a scalar subquery | Yes | 2 ms |
+| 4 | `ORDER BY 1 - (embedding <=> q) DESC` | No | 74 ms |
+| 5 | `ORDER BY embedding <=> q DESC` | No | 80 ms |
+| 6 | Cosine index, L2 operator `<->` in the query | No | 78 ms |
+| 7 | Business rule first, distance second | No | 71 ms |
+| 8 | Distance first, `id` as a tie-breaker | No | 77 ms |
+| 9 | Boost inside the expression | No | 71 ms |
+| 10 | `LEAST()` of two vector columns | No | 76 ms |
+| 11 | Column cast to `halfvec`, index on `vector` | No | 78 ms |
+| 12 | Query vector from a join | No | 146 ms |
+| 13 | `LIMIT 5000` with `ef_search = 100` | Yes, returns 100 rows | 1 ms |
+
+The times are single runs, so read them as fast or slow and not as a ranking. The slow plans nearly all look alike:
+
+```text
+Limit (actual rows=10 loops=1)
+  ->  Gather Merge (actual rows=10 loops=1)
+        ->  Sort (actual rows=9 loops=3)
+              Sort Key: ((kind = 3)) DESC, ((embedding <=> $1))
+              ->  Parallel Seq Scan on items (actual rows=33333 loops=3)
+```
+
+And this is the plan you want:
+
+```text
+Limit (actual rows=10 loops=1)
+  ->  Index Scan using items_hnsw on items (actual rows=10 loops=1)
+        Order By: (embedding <=> $1)
+```
+
+Look for `Order By:` directly under an index scan. If you see `Sort Key:` with a distance in it, the graph is not doing the work.
+
+## The shapes that catch people, and the fixes
+
+### Similarity instead of distance
+
+Most examples online return a similarity score, so it feels natural to sort by it. Sort by distance and compute the score in the select list:
+
+```sql
+SELECT id, 1 - (embedding <=> $1) AS similarity
+FROM items
+ORDER BY embedding <=> $1
+LIMIT 10;
+```
+
+### DESC in the wrong place
+
+This one has its own [GitHub issue](https://github.com/pgvector/pgvector/issues/835): a million rows, 30 to 70 seconds per query, and a user who had already tried reindexing, vacuuming and planner hints. The query sorted by `<#>` with `DESC`. pgvector's inner product operator returns the negative inner product precisely so that ascending order means most similar. With `DESC` you ask for the least similar rows, and the index cannot serve that.
+
+### Operator and operator class do not match
+
+Every operator class serves one operator. An index built with `vector_cosine_ops` answers `<=>` and nothing else.
+
+| Operator | Meaning | Operator class |
+|---|---|---|
+| `<=>` | Cosine distance | `vector_cosine_ops` |
+| `<->` | Euclidean distance | `vector_l2_ops` |
+| `<#>` | Negative inner product | `vector_ip_ops` |
+| `<+>` | L1 distance | `vector_l1_ops` |
+
+The same applies to types. If the index is on `embedding::halfvec(384)`, the query has to contain exactly that expression.
+
+### A query vector that arrives through a join
+
+A cross join with a table that holds the query vector makes the distance depend on two tables, and the planner fell back to a nested loop over everything. The scalar subquery version of the same query used the index:
+
+```sql
+SELECT id
+FROM items
+ORDER BY embedding <=> (SELECT v FROM queries WHERE qid = 7)
+LIMIT 10;
+```
+
+### The tie-breaker
+
+Adding `id` after the distance gives stable pagination, and on Postgres 16 it also gives a full scan, even with sequential scans discouraged. Postgres 17 [added incremental sort support](https://www.postgresql.org/docs/release/17.0/) for index types that return rows by distance. The release note names GiST and SP-GiST, so check your own plan before you count on it for HNSW. Fetching the nearest rows first and sorting them outside, as below, works on every version.
+
+## Custom ranking: retrieve first, then rank
+
+Real search rarely sorts by distance alone. Suppose a catalogue search should boost products of the right kind. Written as one expression, it reads well and scans everything:
+
+```sql
+SELECT id
+FROM items
+ORDER BY (embedding <=> $1) - CASE WHEN kind = 3 THEN 0.05 ELSE 0 END
+LIMIT 10;
+```
+
+Split it in two. The index finds candidates, then your rule reorders a small set:
+
+```sql
+WITH candidates AS MATERIALIZED (
+  SELECT id, kind, embedding <=> $1 AS distance
+  FROM items
+  ORDER BY embedding <=> $1
+  LIMIT 400
+)
+SELECT id
+FROM candidates
+ORDER BY distance - CASE WHEN kind = 3 THEN 0.05 ELSE 0 END
+LIMIT 10;
+```
+
+Set `hnsw.ef_search` to at least the candidate count, or the inner query cannot return that many rows on pgvector 0.8 with default settings.
+
+The part most guides skip is that **this is a different query**. A row outside the candidate set can never win, however large its boost. So I compared the two-step result with the exact answer for 100 query vectors:
+
+| Ranking rule | Candidates | Matches exact top 10 | p50 |
+|---|---|---|---|
+| Boost of 0.05 | 50 | 75.4% | 0.8 ms |
+| Boost of 0.05 | 100 | 90.0% | 1.3 ms |
+| Boost of 0.05 | 400 | 99.8% | 4.1 ms |
+| Right kind always first | 100 | 48.0% | 1.6 ms |
+| Right kind always first | 400 | 97.9% | 3.8 ms |
+
+Exact ranking took 67 to 77 ms, so 400 candidates still leave you more than 15 times faster. But the last two rows deserve attention. In this data one row in 20 has the right kind. With 100 candidates you expect about five of them, and the rule wants ten.
+
+That gives a practical test:
+
+- **The rule nudges the order.** Use candidates, and size the set by measuring overlap with the exact result.
+- **The rule always wins.** It is a filter written as a sort. Run a query with `WHERE kind = 3` first, and fill any remaining places with a second query. Filters have [their own trap](/blog/pgvector-filtering-iterative-scan), but at least it is the right problem.
+
+### Ranking by the better of two vectors
+
+Some tables store two embeddings per row, for example a description and a summary of reviews. `LEAST(a <=> q, b <=> q)` cannot use either index. Give each column its own index, take candidates from both, and merge:
+
+```sql
+WITH by_description AS MATERIALIZED (
+  SELECT id, embedding <=> $1 AS distance
+  FROM items ORDER BY embedding <=> $1 LIMIT 50
+), by_reviews AS MATERIALIZED (
+  SELECT id, embedding_b <=> $1 AS distance
+  FROM items ORDER BY embedding_b <=> $1 LIMIT 50
+)
+SELECT id, min(distance) AS distance
+FROM (TABLE by_description UNION ALL TABLE by_reviews) AS merged
+GROUP BY id
+ORDER BY distance
+LIMIT 10;
+```
+
+This one loses almost nothing: 99.1% overlap with the exact result at 2 ms instead of 75 ms. If a row is in the exact top 10 by its better vector, only nine rows beat it on that vector, so a list of 50 has plenty of room.
+
+## The index is used and the result is still wrong
+
+Shape 13 is the dangerous one, because every check says it is fine. The plan shows an index scan, the query takes a millisecond, and you get 100 rows instead of 5,000.
+
+On pgvector 0.8 with default settings, one HNSW scan returns at most `hnsw.ef_search` rows. The default is 40. Ask for 50 results on a fresh install and you get 40.
+
+There are two ways out. You can raise `ef_search` to at least your `LIMIT`, up to its maximum of 1,000. Or you can turn on iterative scans, which let the scan continue when it runs out:
+
+```sql
+SET hnsw.iterative_scan = strict_order;
+```
+
+pgvector 1.0 [enables iterative scans for HNSW by default](https://github.com/pgvector/pgvector#upgrade-notes), so the silent cap turns into a much higher one: about 20,000 visited tuples, set by `hnsw.max_scan_tuples`. The same release fixes a related bug where an index scan could be chosen for a query with no `LIMIT` at all, which would also cut the result short.
+
+## When a sequential scan is the right answer
+
+The usual advice says a small table will not use the index. In this lab the planner chose HNSW even for a 200-row table and finished in 0.14 ms, so size alone is not a reliable explanation. Check the shape first.
+
+It is still worth asking whether you need the index. An exact scan over 100,000 vectors took about 75 ms with two parallel workers and has perfect recall. For an internal tool with a few thousand rows, an exact scan is faster than any human notices, costs nothing on insert, and never misses a row. The index starts to pay when the table or the traffic grows.
+
+## A debugging checklist
+
+1. Run `EXPLAIN (ANALYZE, BUFFERS)` with a real query vector. Find `Order By:` under an index scan.
+2. Compare the operator in the query with the operator class in `\d your_table`.
+3. Reduce the query to `ORDER BY embedding <=> q LIMIT 10`. If that uses the index, add clauses back one at a time until it stops.
+4. Set `enable_seqscan = off` for one transaction. If the plan does not change, the query cannot use the index. If it does change, the planner thought the scan was cheaper.
+5. Count the rows you got, not only the time. Fewer rows than the `LIMIT` means a scan limit or a filter.
+
+Step 4 as code:
+
+```sql
+BEGIN;
+SET LOCAL enable_seqscan = off;
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id FROM items ORDER BY embedding <=> $1 LIMIT 10;
+ROLLBACK;
+```
+
+### Keep it from coming back
+
+Someone will add a tie-breaker next spring. A test that reads the plan catches it before your users do. This one assumes a `query` helper from your test setup:
+
+```typescript
+interface PlanNode {
+  'Node Type': string;
+  'Index Name'?: string;
+  Plans?: PlanNode[];
+}
+
+/** Flattens a plan tree, so a node can be found at any depth. */
+const flatten = (node: PlanNode): PlanNode[] => [
+  node,
+  ...(node.Plans ?? []).flatMap(flatten),
+];
+
+test('nearest neighbour search uses the HNSW index', async () => {
+  const [row] = await query('EXPLAIN (FORMAT JSON) ' + SEARCH_SQL, [vector]);
+  const nodes = flatten(row['QUERY PLAN'][0].Plan);
+
+  expect(nodes.some((node) => node['Index Name'] === 'items_hnsw')).toBe(true);
+});
+```
+
+Run it on a table with production-like row counts and fresh statistics. A plan from an empty test database says little about the real one.
+
+## The short version
+
+An HNSW index answers one question: which rows are nearest to this vector. Ask it in that form, with a bare distance operator, ascending, with a `LIMIT`. Do everything else, such as scores, boosts and tie-breakers, on the candidates it returns, and measure how many the shortcut costs you.
+
+Then take your most important vector query and run it through the checklist. If the plan is fine and you still see too few rows, the filter is the next suspect, and that is [part 2](/blog/pgvector-filtering-iterative-scan). For the layer above the database, see [Drizzle vs Prisma](/blog/drizzle-vs-prisma-2026-typescript-orm-decision) if your ORM is what builds these queries, and [AI agent observability](/blog/ai-agent-observability-production-failure-modes) for catching bad retrieval once it reaches a model.
+
+## References
+
+### Sources
+- [pgvector README, troubleshooting](https://github.com/pgvector/pgvector#troubleshooting) - the rule for when a query can use an index
+- [pgvector 1.0 upgrade notes](https://github.com/pgvector/pgvector#upgrade-notes) - iterative scans on by default for HNSW
+- [pgvector changelog](https://github.com/pgvector/pgvector/blob/master/CHANGELOG.md) - release dates and the fix for scans without a limit
+- [pgvector source, hnsw.c](https://github.com/pgvector/pgvector/blob/v1.0.0/src/hnsw.c) - cost estimation for HNSW scans
+- [pgvector issue 835](https://github.com/pgvector/pgvector/issues/835) - the DESC case on a million rows
+- [PostgreSQL 17 release notes](https://www.postgresql.org/docs/release/17.0/) - incremental sort for GiST and SP-GiST
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/pgvector-hnsw) - data generator and SQL behind every number above
+
+### Further Reading
+- [HNSW Indexes with Postgres and pgvector](https://www.crunchydata.com/blog/hnsw-indexes-with-postgres-and-pgvector) - a clear introduction to how the graph is built
+- [PostgreSQL documentation: Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html) - how to read the plans in this article
+
+---
+
+~Seb 👊

@@ -1,0 +1,287 @@
+---
+title: 'pgvector Filtering: Why You Ask for 10 Rows and Get 4'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['pgvector', 'postgres', 'vector-search', 'rag', 'multi-tenancy']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'pgvector filtering runs after the index scan, so a 10% filter left 4 of 10 rows. What iterative scans fix, what they miss, and the 1.0 upgrade trap, measured.'
+---
+
+Ask for the 10 nearest documents that belong to one customer, and an HNSW index can return four. Or zero. The query succeeds, the plan looks healthy, and the language model downstream answers from whatever arrived.
+
+This is how pgvector filtering works by design: the index finds the nearest rows first and the `WHERE` clause throws away the ones that do not match. pgvector 1.0, released on December 8, 2026, changes the default so that most of these queries now return a full page. It does not fix every case, and it makes one kind of query much slower. I measured each of those effects, and this article shows which filter needs which solution.
+
+This is part 2 of a three-part series on vector indexes in Postgres. Part 1 covers [queries that never use the HNSW index](/blog/pgvector-hnsw-index-not-used), and part 3 compares [HNSW and IVFFlat](/blog/hnsw-vs-ivfflat-pgvector-benchmark).
+
+## Why pgvector filtering loses rows
+
+An HNSW scan keeps a list of the best candidates it has found, sized by `hnsw.ef_search`. The default is 40. Without iterative scans, those 40 rows are all the index will ever return, and the filter is applied to them afterwards.
+
+So the arithmetic is simple. If a condition matches 10% of the table and has nothing to do with the vectors, about 4 of 40 candidates survive. The [pgvector 0.8 documentation](https://github.com/pgvector/pgvector/tree/v0.8.7#filtering) gives exactly that example.
+
+Here it is on 100,000 vectors with 384 dimensions, averaged over 100 queries that each ask for 10 rows. Recall is the share of the true top 10 that came back, compared with an exact scan.
+
+| Filter matches | Rows returned | Recall | p50 |
+|---|---|---|---|
+| 50% of rows | 10.0 | 0.961 | 1.1 ms |
+| 10% of rows | 4.0 | 0.394 | 0.6 ms |
+| 1% of rows | 0.4 | 0.038 | 0.5 ms |
+| 0.1% of rows | 0.0 | 0.004 | 0.6 ms |
+
+Every one of these queries is fast. If you only watch latency, the worst result looks like the best one.
+
+The lab ran on Postgres 16.14 with pgvector 0.8.5 on an Apple M2 Pro, with all data in memory. For this table I had no other index on the filter column and pushed the planner towards the vector index, to show what the index does by itself. A second full run changed no recall figure by more than 0.02. The code is in the [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/pgvector-hnsw).
+
+## What iterative scans change
+
+Since version 0.8.0, pgvector can continue the scan when the filter leaves too few rows. It has two modes:
+
+```sql
+SET hnsw.iterative_scan = strict_order;   -- exact order by distance
+SET hnsw.iterative_scan = relaxed_order;  -- order can be slightly off, better recall
+```
+
+In 0.8 the default is `off`. In 1.0 the default for HNSW is `strict_order`. I did not run the lab on 1.0. The strict numbers below come from 0.8.5 with that mode switched on, which is the same setting 1.0 starts with.
+
+| Filter matches | Mode | Rows returned | Recall | p50 |
+|---|---|---|---|---|
+| 10% | off | 4.0 | 0.394 | 0.6 ms |
+| 10% | strict | 10.0 | 0.931 | 1.4 ms |
+| 10% | relaxed | 10.0 | 0.967 | 0.9 ms |
+| 1% | off | 0.4 | 0.038 | 0.5 ms |
+| 1% | strict | 10.0 | 0.894 | 8.5 ms |
+| 1% | relaxed | 10.0 | 0.959 | 5.6 ms |
+| 0.1% | off | 0.0 | 0.004 | 0.6 ms |
+| 0.1% | strict | 10.0 | 0.833 | 31.2 ms |
+| 0.1% | relaxed | 10.0 | 0.865 | 31.6 ms |
+
+That is a large improvement, and the right default. Two details are easy to miss.
+
+**A full page is not a correct page.** At 0.1%, strict mode returned 10 rows for every query, and on average fewer than nine of them belonged there. Row count was a good alarm before. Now it stays quiet.
+
+**Relaxed mode has better recall.** Strict mode has to drop rows that turn up late and out of order. Relaxed mode keeps them. If you need sorted output, sort again outside:
+
+```sql
+WITH relaxed_results AS MATERIALIZED (
+  SELECT id, embedding <=> $1 AS distance
+  FROM items
+  WHERE category_id = 123
+  ORDER BY distance
+  LIMIT 10
+)
+SELECT id, distance
+FROM relaxed_results
+ORDER BY distance + 0;
+```
+
+The `+ 0` looks like a typo and is not. The pgvector documentation notes that Postgres 17 and later need it, because the planner otherwise knows the rows should already be sorted and skips the sort.
+
+### Raising ef_search instead
+
+Before iterative scans, the standard advice was to raise `ef_search`. For a 10% filter it still works well: `ef_search = 400` returned full pages with 0.995 recall at 1.7 ms. For a 1% filter the same setting returned 3.9 rows on average. It moves the cliff, it does not remove it.
+
+## The case that still fails: filters that point away from the query
+
+So far the filter was random, so matching rows were spread evenly around every query. Real filters are often related to the content. A tenant writes about one subject. A language, a product line or a date range has its own region of the vector space.
+
+To test this I filtered by a cluster unrelated to the query, so that the matching rows sit far away. Clusters hold 200 rows on average, about 0.2% of the table.
+
+| Mode | Rows returned | Queries with a short page | Recall | p50 |
+|---|---|---|---|---|
+| off | 0.0 | 100% | 0.000 | 0.6 ms |
+| strict | 6.3 | 58% | 0.313 | 32.0 ms |
+| relaxed | 6.3 | 58% | 0.367 | 34.9 ms |
+| strict, 200,000 tuples, 8x memory | 10.0 | 0% | 0.743 | 91.4 ms |
+
+With iterative scans on, more than half of the queries still came back short. The scan walks outward from the query and gives up at `hnsw.max_scan_tuples`, 20,000 by default, or when it runs out of memory at `work_mem` times `hnsw.scan_mem_multiplier`. Raising both limits filled the pages, at 91 ms for the median and 308 ms at p95, and still missed a quarter of the right rows.
+
+With a B-tree index on that column, the planner could fetch the matching rows directly, and the same queries reached 0.971 recall at a median of 0.32 ms. When matching rows are few and far away, the vector index is the wrong tool.
+
+This is the case to think about in a multi-tenant product. A small tenant sharing an index with large ones gets missing results because of data it cannot see. The pgvector documentation [makes the same point](https://github.com/pgvector/pgvector#multitenancy): in a shared approximate index, vectors of one tenant affect recall and speed for the others.
+
+## Give the planner an exact path
+
+The first fix costs one line:
+
+```sql
+CREATE INDEX items_tenant ON items (tenant_id);
+```
+
+With a B-tree on the filter column, Postgres can fetch all matching rows and sort them by exact distance. No approximation, perfect recall. For a few hundred rows that is also the fastest plan.
+
+| Filter matches | Planner chose | Planner result | Exact path, forced |
+|---|---|---|---|
+| 10% (about 9,900 rows) | HNSW | 0.931 recall, 0.8 ms | 1.000 recall, 18.4 ms |
+| 1% (about 960 rows) | HNSW | 0.894 recall, 5.4 ms | 1.000 recall, 1.6 ms |
+| 0.1% (95 rows) | B-tree, exact | 1.000 recall, 0.15 ms | same plan |
+
+Look at the middle row. The planner picked the HNSW index, and the exact plan was **more than three times faster with perfect recall**. The planner compares cost estimates. It has no notion of recall, so it cannot know that one of the two plans returns a worse answer.
+
+If you know a filter is selective, say so in the query. A materialized CTE forces the filter to run first:
+
+```sql
+WITH tenant_items AS MATERIALIZED (
+  SELECT id, embedding
+  FROM items
+  WHERE tenant_id = $2
+)
+SELECT id
+FROM tenant_items
+ORDER BY embedding <=> $1
+LIMIT 10;
+```
+
+Use this when the matching set is small and has an upper bound. For a tenant with a million rows it copies a million vectors.
+
+## Partial indexes and partitions
+
+When a filter has a few known values, give each its own graph.
+
+**A partial index** contains only matching rows, so there is nothing to throw away:
+
+```sql
+CREATE INDEX items_published ON items
+USING hnsw (embedding vector_cosine_ops)
+WHERE status = 'published';
+```
+
+In the lab, a partial index for the 10% filter reached 0.989 recall at 0.26 ms, better on both counts than the shared index with iterative scans. It took 19 MB, against 195 MB for the full one. The query has to contain a condition that implies the one in the index.
+
+**List partitioning** does the same for many values and gives each partition its own index:
+
+```sql
+CREATE TABLE items (
+  tenant_id int NOT NULL,
+  id bigint NOT NULL,
+  embedding vector(384),
+  PRIMARY KEY (tenant_id, id)
+) PARTITION BY LIST (tenant_id);
+```
+
+This is what the pgvector documentation recommends for tenant isolation, along with separate tables. The price is operational: every tenant needs a partition, and thousands of them are a burden of their own. A common compromise is a partition for each large tenant and one shared partition, with a B-tree on `tenant_id`, for everyone small enough to search exactly.
+
+Partitioning improves recall. It is not access control. If a query can forget the tenant condition, you still need row level security or a data layer that always adds it.
+
+## The pgvector 1.0 upgrade trap: distance thresholds
+
+Many RAG systems cut off weak matches with a distance threshold:
+
+```sql
+SELECT id
+FROM items
+WHERE embedding <=> $1 < 0.05
+ORDER BY embedding <=> $1
+LIMIT 10;
+```
+
+A person sees that once the nearest row is farther than 0.05, every later row is too. The Postgres executor does not. It treats the threshold as an ordinary filter, so an iterative scan keeps looking for rows that cannot exist.
+
+I ran it with a threshold that nothing passes:
+
+| Version of the query | Rows checked | Buffers read | Time |
+|---|---|---|---|
+| Iterative scan off (0.8 default) | 40 | 1,209 | 1.0 ms |
+| Iterative scan strict (1.0 default) | 19,681 | 107,735 | 123.2 ms |
+| Nearest rows in a CTE, threshold after it | 10 | 1,089 | 1.1 ms |
+
+That is about 120 times slower for the same empty answer. It also hits hardest on the queries with no good match, which is exactly when a threshold matters. The [1.0 upgrade notes](https://github.com/pgvector/pgvector#upgrade-notes) warn about it and give the fix: take the nearest rows first, then apply the threshold.
+
+```sql
+WITH nearest_items AS MATERIALIZED (
+  SELECT id, embedding <=> $1 AS distance
+  FROM items
+  ORDER BY distance
+  LIMIT 10
+)
+SELECT id, distance
+FROM nearest_items
+WHERE distance < 0.05
+ORDER BY distance;
+```
+
+Other filters, such as the tenant or status, stay inside the CTE. Only the distance moves out. Search your codebase for a distance operator inside a `WHERE` before you upgrade. If you cannot change the queries yet, restore the old behaviour for the database:
+
+```sql
+ALTER DATABASE app SET hnsw.iterative_scan = off;
+```
+
+## Filters that arrive through a join
+
+Permissions often live in another table. This works with iterative scans too, though the plan looks different. The filter becomes a nested loop, and Postgres pulls rows from the vector index until enough of them pass:
+
+```text
+Limit (actual rows=10 loops=1)
+  ->  Nested Loop (actual rows=10 loops=1)
+        ->  Index Scan using items_hnsw on items i (actual rows=52 loops=1)
+              Order By: (embedding <=> $1)
+        ->  Index Only Scan using allowed_id_idx on allowed (actual rows=0 loops=52)
+```
+
+With iterative scans off, the same query stopped after 40 rows and returned 8. The number of rows on the vector index line is the quickest way to tell: above `ef_search` means the scan continued.
+
+## Which fix for which filter
+
+| Your filter | Start with |
+|---|---|
+| Matches a large share of rows | Iterative scan, relaxed order if you can sort again |
+| Matches up to a few thousand rows | B-tree and exact search |
+| A few fixed values, queried often | Partial index per value |
+| Tenant with a lot of data | Its own partition or table |
+| Small tenants | Shared partition, B-tree, exact search |
+| Distance threshold | Materialized CTE, threshold outside |
+
+The boundary between the first two rows depends on your dimensions and hardware. In this lab, exact search over about 1,000 rows took 1.6 ms and over about 10,000 rows 18 ms. Measure your own before you copy mine.
+
+## How to test filtered recall
+
+Filtered recall has to be measured per filter, because an average over all tenants hides the one that gets nothing. Compare each query with its exact twin:
+
+```sql
+BEGIN;
+SET LOCAL enable_indexscan = off;
+SELECT id FROM items
+WHERE tenant_id = 42
+ORDER BY embedding <=> $1
+LIMIT 10;
+COMMIT;
+```
+
+Turning index scans off leaves sequential and bitmap scans, and both compute exact distances. Then calculate the overlap:
+
+```typescript
+/** Share of the exact result that the approximate query also returned. */
+export const recall = (approximate: number[], exact: number[]): number => {
+  if (exact.length === 0) return 1;
+  const found = new Set(approximate);
+  return exact.filter((id) => found.has(id)).length / exact.length;
+};
+```
+
+Run it for your smallest tenant, your largest tenant and the rarest filter value, with 50 or more real query vectors each. In production, log the number of rows returned next to the number requested. It will not catch every bad page, but a short page is always worth a look.
+
+## The short version
+
+A vector index answers "what is nearest", and your filter asks "nearest among these". Iterative scans close most of that gap, and 1.0 turns them on for you. They do not help when the matching rows are rare and far from the query, and they make distance thresholds expensive.
+
+Start with the filter your product depends on most. Check how many rows it matches, add the B-tree, and compare the result with an exact search. If you are choosing the index type itself, continue with [part 3](/blog/hnsw-vs-ivfflat-pgvector-benchmark). If the rows go to a model, remember that retrieved text is untrusted input, which is the subject of the [prompt injection guide](/blog/prompt-injection-attacks-llm-security-guide).
+
+## References
+
+### Sources
+- [pgvector README: filtering, multitenancy and query options](https://github.com/pgvector/pgvector#filtering) - defaults and recommendations for version 1.0
+- [pgvector 0.8.7 README: iterative index scans](https://github.com/pgvector/pgvector/tree/v0.8.7#iterative-index-scans) - strict and relaxed order, and the extra sort for Postgres 17
+- [pgvector 1.0 upgrade notes](https://github.com/pgvector/pgvector#upgrade-notes) - the regression with distance filters
+- [pgvector changelog](https://github.com/pgvector/pgvector/blob/master/CHANGELOG.md) - release dates
+- [pgvector issue 776](https://github.com/pgvector/pgvector/issues/776) - how iterative scans behave with subqueries and joins
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/pgvector-hnsw) - data generator and SQL behind every number above
+
+### Further Reading
+- [Supercharging vector search with pgvector 0.8.0 on Aurora](https://aws.amazon.com/blogs/database/supercharging-vector-search-performance-and-relevance-with-pgvector-0-8-0-on-amazon-aurora-postgresql/) - AWS tests of iterative scans at a larger scale
+- [Hybrid Search Patterns with Postgres and pgvector](https://www.crunchydata.com/blog/hybrid-vector-search) - combining filters, full-text search and vectors
+- [PostgreSQL documentation: table partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html) - limits and maintenance of partitions
+
+---
+
+~Seb 👊
