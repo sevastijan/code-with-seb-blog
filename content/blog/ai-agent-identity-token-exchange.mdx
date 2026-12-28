@@ -1,0 +1,181 @@
+---
+title: 'AI Agent Identity: Why a Shared API Key Is Not Enough'
+date: '2026-12-28'
+category: 'AI'
+tags: ['ai-agents', 'security', 'oauth', 'identity', 'typescript']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'AI agent identity decides whose rights a tool call uses. A shared key, a forwarded user token and OAuth token exchange, compared with code you can run.'
+---
+
+An AI agent needs an identity of its own, and each call should also say which user it works for. With only a shared key, the API can't tell users apart. With only the user's token, it can't tell the user from the agent. You want both names in one token, and only the rights that both of them have.
+
+I built one small orders API and called it in three ways. With a shared key, the model read another customer's order by writing a different name in the request. With the user's own token, the agent could issue a refund that nobody had asked for. With an exchanged token, both attempts failed, and the log named the user and the agent.
+
+This is part 2 of a two-part series. Part 1 covers [permissions of a single tool](/blog/least-privilege-ai-agent-tools).
+
+## Three ways to call an API
+
+| How the agent calls | Who the API sees | What goes wrong |
+|---|---|---|
+| Shared key or service account | The agent, never the user | The request says whose data to return, and the model writes the request |
+| Forwarded user token | The user, never the agent | The agent can do everything the user can |
+| Exchanged token | The user and the agent | More setup, and you need a login service that supports it |
+
+Here is what the lab printed. The user, Anna, has the rights to read orders and to issue refunds. The support agent may only read.
+
+| Call | Shared key | User token | Exchanged token |
+|---|---|---|---|
+| Read Anna's order | works | works | works |
+| Read Ben's order | **works** | refused | refused |
+| Issue a refund | not tested | **works** | refused |
+| Name in the log | the key | Anna | Anna and the support agent |
+
+## The shared key and the confused deputy
+
+This is how many first versions look. The server holds one key, and the tool has a `customer` argument:
+
+```js
+export async function trustingApi(key, { id, customer }) {
+  if (key !== 'shared-key') throw new Error('unauthorized');
+  const order = orders.find((row) => row.id === id && row.customer === customer);
+  if (!order) throw new Error('not_found');
+  return { order, log: `caller=shared-key order=${id}` };
+}
+```
+
+The key is valid, so the call goes through. The problem has an old name: the **confused deputy**. A program with many rights does something for a person who doesn't have them, because it never checks who is asking.
+
+An agent makes the problem worse. The argument is written by a model, and the model reads text from strangers. A sentence in a support ticket can become `customer: 'ben'`.
+
+If you're stuck with a shared key, there's a cheap repair. Take the customer from the session in your own server code and remove the argument from the tool. The API still can't check it, but the model can no longer choose it.
+
+## The forwarded user token
+
+The next idea is to pass the user's token along. The API now knows it's Anna, and Ben's order stays hidden. Two problems remain.
+
+**Too many rights.** Anna can issue refunds, so the agent can too, even if its job is to answer questions. One bad instruction is enough.
+
+**No trace of the agent.** The log says that Anna issued the refund. The standard for token exchange, [RFC 8693](https://datatracker.ietf.org/doc/html/rfc8693), calls this impersonation: the agent is "indistinguishable" from the user. When you look into an incident, that's the question you can't answer.
+
+For MCP servers, passing on a token that was issued for someone else is also against the rules. The MCP security guide calls it [token passthrough](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices) and forbids it.
+
+## The exchanged token
+
+With token exchange, the agent swaps the user's token for a new one. RFC 8693 calls this delegation: the agent keeps its own identity and acts for the user. The request to the login service looks like this:
+
+```http
+POST /token HTTP/1.1
+Host: auth.example.com
+Authorization: Basic c3VwcG9ydC1hZ2VudDpzZWNyZXQ=
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+&subject_token=USER_TOKEN
+&subject_token_type=urn:ietf:params:oauth:token-type:access_token
+&resource=https://orders.example.com
+&scope=orders:read
+```
+
+The agent logs in as itself, shows the token of the user and asks for one right at one API. The token that comes back holds both names:
+
+```json
+{
+  "iss": "https://auth.example.com",
+  "sub": "anna",
+  "act": { "sub": "support-agent" },
+  "aud": "https://orders.example.com",
+  "scope": "orders:read",
+  "exp": 1798480860
+}
+```
+
+The field `sub` is the user, and `act` is the one who acts for them. `aud` says which API may accept the token.
+
+### The rule that matters
+
+The new token gets a right only if the user has it **and** the agent may have it:
+
+```js
+const allowed = scope.every(
+  (name) => agent.scope.includes(name) && user.scope.split(' ').includes(name),
+);
+if (!allowed) throw new Error('invalid_scope');
+```
+
+Neither side can lend the other more than it has. A support agent can't issue refunds for a manager, and a powerful billing agent can't issue them for a junior. The RFC leaves this decision to the login service, so don't assume that yours works this way. Test it with two users.
+
+### What the lab refused
+
+| Attempt | Result |
+|---|---|
+| Read the order of another customer | not found |
+| Ask for a right the agent doesn't have | refused at the exchange |
+| Ask for a right the user doesn't have | refused at the exchange |
+| Ask for a token for another API | refused at the exchange |
+| Use a token meant for another agent | refused at the exchange |
+| Send the token for the agent straight to the API | refused by the API, wrong audience |
+| Use an expired token | refused by the API |
+
+The last two are ordinary token checks. I tested them in detail, with nine tokens, in [the post on MCP and OAuth](/blog/mcp-oauth-server-authentication).
+
+My login service is a stand-in of a few lines, made to show the rules. In production, use a product and check two things in its documentation: support for RFC 8693, and whether it writes the `act` field.
+
+## One identity per agent
+
+Give each agent its own entry in the login service. Don't let all of them share one called "ai". Then you can:
+
+- **Give different rights.** The support agent reads, the billing agent also refunds.
+- **Switch one off.** In the lab I disabled the support agent. Its next exchange failed, and the billing agent kept working.
+- **Read the log.** `user=anna agent=support-agent action=read order=1` answers most questions on its own.
+
+There is one catch, and the lab shows it. After I disabled the agent, a token it already had still worked. The API checks the signature and the time, and doesn't ask the login service on each call. So keep these tokens short. Mine live for 60 seconds, which is then the longest time a disabled agent can keep going.
+
+Write down who owns each agent, too. An identity without an owner is one that nobody will switch off.
+
+## Agents that work without a user
+
+A nightly job has no Anna. Then the agent uses only its own identity, through the client credentials flow, and the rights come from its own entry. Two rules keep that safe:
+
+1. Use a separate identity for the job. Don't reuse the one that works for users.
+2. Don't let the job take a user's name from a text it reads. If it has to act for a user, it needs proof from that user.
+
+The secret for that login is the weak spot. If your platform can give a workload its own short-lived credential, use that. Otherwise store the secret outside the prompt, the repository and the tool results, because [an error message can carry it to the model](/blog/build-mcp-server-typescript).
+
+## What about standards for agents?
+
+Token exchange is from 2020 and wasn't written with models in mind, but it fits. There are newer proposals made for agents. One of them, [OAuth on behalf of a user for AI agents](https://datatracker.ietf.org/doc/draft-oauth-ai-agents-on-behalf-of-user/), adds a step where the user agrees to a specific agent. It's a draft by individual authors and not a standard, so I wouldn't build on it yet.
+
+What you can use today is enough: a separate client for each agent, token exchange, narrow rights and short lifetimes.
+
+## Where to start
+
+1. List every key your agents use, and write next to each one what it can do.
+2. Find tools with an argument such as `customer`, `user_id` or `email`. Take that value from the session.
+3. Create one identity per agent. Even without token exchange, your logs improve.
+4. Put both names, the user and the agent, in the log of each tool call.
+5. Add token exchange for the API where a mistake would cost the most.
+
+Identity limits who, and permissions limit what. Neither helps when a check breaks and the code carries on, which is the subject of [fail open or fail closed](/blog/fail-open-vs-fail-closed-ai-guardrails).
+
+The code and its ten tests are in the [least-privilege lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/least-privilege).
+
+---
+
+## References
+
+### Sources
+
+- [RFC 8693: OAuth 2.0 Token Exchange](https://datatracker.ietf.org/doc/html/rfc8693)
+- [Model Context Protocol: Security Best Practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)
+- [IETF draft: On-Behalf-Of User Authorization for AI Agents](https://datatracker.ietf.org/doc/draft-oauth-ai-agents-on-behalf-of-user/)
+
+### Further Reading
+
+- [RFC 8707: Resource Indicators for OAuth 2.0](https://datatracker.ietf.org/doc/html/rfc8707)
+- [OWASP: LLM06:2025 Excessive Agency](https://genai.owasp.org/llmrisk/llm062025-excessive-agency/)
+
+---
+
+~Seb 👊
