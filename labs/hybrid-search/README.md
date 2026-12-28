@@ -11,6 +11,7 @@ python3 -m venv .venv && .venv/bin/pip install -r labs/hybrid-search/requirement
 PYTHON=.venv/bin/python bash labs/hybrid-search/run.sh
 ```
 
+- `fusion.py`, `00_fusion_checks.py` the functions from the article and their tests
 - `01_keyword.py` Postgres ranking functions against BM25
 - `02_fusion.py` rank fusion and weighted scores, with intervals for the difference
 - `03_codes.py`, `05_spelling.py` 2,000 invented error codes, typed in three ways
