@@ -1,0 +1,152 @@
+---
+title: 'From AI Agent to Workflow: Let the Agent Show the Path'
+date: '2026-12-28'
+category: 'AI'
+tags: ['ai-agents', 'ai-workflows', 'architecture', 'javascript', 'llm']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'An LLM workflow for the path an agent keeps repeating. Fixed steps took 30 of 40 tickets without a mistake, the agent took the rest, on less than half the tokens.'
+---
+
+To turn an AI agent into a workflow, read what the agent did, find the paths that repeat, and write those paths as code. Keep the agent for the tickets that don't fit. You get a system that is cheap and predictable for most of the work, and still flexible at the edges.
+
+I tested the result with 40 support tickets. The fixed path handled 30 of them without a mistake. The agent took the other 10. Together they got 38 right, where the agent alone got 36 and then 33, and they used less than half of its tokens.
+
+This is part 2 of a two-part series. Part 1 [compares an agent and a workflow](/blog/ai-agent-vs-workflow) on the same 40 support tickets and has the details of the test. In short: the shop is invented, the model is a small one (Qwen3.5-4B) on my own processor, and 10 of the 40 tickets are unusual.
+
+## Start with an agent, on purpose
+
+It sounds like a detour. If you want a workflow, why not write it at once?
+
+Because you don't know the paths yet. My workflow in part 1 was made for one order per message. One customer wrote about two, and the agent handled that without being told. For a new process, an agent in a test environment is a cheap way to find out what the work looks like.
+
+It has to be a test environment, or an agent that only proposes. The goal of this phase is a list of paths, not finished tickets.
+
+## Step 1: read the paths
+
+Record the name of every tool call. One line per run is enough:
+
+```javascript
+return { status, reply, actions: shop.actions, path: steps.map(({ name }) => name) };
+```
+
+Then count equal lines. These are the 40 tickets:
+
+| Path of the agent | Tickets |
+|---|---|
+| read the order | 15 |
+| read the order, refund | 7 |
+| list orders, read the order, refund | 5 |
+| read the order, hand over | 4 |
+| list orders, read the order | 2 |
+| seven other paths | 7 |
+
+The first, second and fourth row are the same path with a different end: read the order, then decide. Together they cover 26 of 40 tickets. This is the path that my workflow follows.
+
+The five tickets in the third row have no order number. They could be the next path to write.
+
+If your counts are flat, with a hundred paths of one ticket each, stop here. Then the work really is different each time, and an agent is the right tool.
+
+## Step 2: move decisions out of the prompt
+
+For each step of the path, ask who has to do it.
+
+| Step | In the agent | In the workflow |
+|---|---|---|
+| Find the order number | Model | Code, with a pattern |
+| Understand the problem | Model | Model, one of four labels |
+| Load the order | Model asks for a tool | Code |
+| Apply the 30 days and the limit of 100 | Model, from rules in the prompt | Code |
+| Refund or hand over | Model asks for a tool | Code |
+| Write the reply | Model | Model, from given facts |
+
+Two of six steps keep the model. Both are about language, which is what it is good at. Dates and amounts go to code. In part 1 the agent refunded a clock that had been delivered 84 days earlier, and a comparison of two dates can't do that.
+
+I got the first row wrong at first. My first version asked the model for the order number too, as a field in JSON. On four ordinary tickets it returned an empty list, although the number was in the text. Then I replaced that with one line:
+
+```javascript
+const orders = [...new Set(text.match(/\bA\d{3}\b/g))];
+```
+
+All 30 ordinary tickets were then handled correctly, instead of 26. The model now returns one word, which is also harder to get wrong than JSON. Whenever a pattern can find something, don't ask the model.
+
+## Step 3: decide when to leave the path
+
+A workflow needs an exit for everything it wasn't made for. Mine leaves when:
+
+- the model gives a label that isn't on the list,
+- the text has no order number, or more than one,
+- the order doesn't belong to this customer.
+
+All three checks run before anything is changed. This is important, because the next one in line starts from zero. If the workflow had made a refund and then given up, the agent could make it again. When you can't avoid this, [make the action safe to repeat](/blog/idempotent-tools-ai-agents).
+
+## Step 4: send the rest to the agent
+
+```javascript
+export async function handleHybrid(ticket) {
+  const first = await handleWithWorkflow(ticket);
+  if (first.status === 'done') return { ...first, by: 'workflow' };
+  const second = await handleWithAgent(ticket);
+  return { ...second, by: 'agent' };
+}
+```
+
+Nobody has to guess in advance which tickets are difficult. The workflow finds out by trying, and it costs one short call.
+
+I put the recorded runs together to see what this mix gives. The agent ran twice, so there are two results:
+
+| | Right, of 40 | Tokens |
+|---|---|---|
+| Agent alone, first run | 36 | 85,000 |
+| Agent alone, second run | 33 | 96,000 |
+| Workflow alone | 30, and 10 passed on | 8,000 |
+| Workflow, then the agent, first run | 38 | 39,000 |
+| Workflow, then the agent, second run | 38 | 38,000 |
+
+The mistakes that remain are all on unusual tickets, because the ordinary ones no longer meet the agent. That also makes them easier to look after: instead of checking 40 tickets, check 10.
+
+One of them was wrong in both runs, a refund for a clock that was too old. The rule about 30 days is code already, so the agent's refund tool should use the same function. A step that leaves the path should still meet the same rules.
+
+You can also send the rest to a person first. If there are ten such tickets a day, that may be cheaper than testing an agent. Add the agent when the queue grows, and let [a person approve its refunds](/blog/human-in-the-loop-ai-agents) in the beginning.
+
+## Step 5: keep watching the exit
+
+The share of tickets that leave the path is the most useful number of this system. Log the reason with each one.
+
+- **It is stable and small:** leave everything as it is.
+- **One reason grows:** look at the paths of the agent for those tickets. If they are all alike, write the next path. For me that would be "no order number, but the customer has only one order".
+- **It jumps:** something outside has changed. A new form, a new kind of order number, a new product.
+
+Look at the finished ones as well. A workflow can be wrong for months in the same way, because it does exactly what you wrote. A few tickets a week, picked at random, are enough to notice.
+
+## When not to do this
+
+- **The rules change every week.** A prompt is faster to change than code, though it is also harder to test.
+- **There are few tickets.** Below a few hundred a month, the work on the workflow may cost more than it saves.
+- **The paths don't repeat.** Then you would write code for cases that never come back.
+
+## What to remember
+
+- Let an agent explore the work, and read its paths before you write code.
+- Count the paths. A few of them usually cover most of the tickets.
+- Give code what code can check: patterns, dates, amounts.
+- Leave the path before the first change, never after it.
+- The tickets that leave the path tell you what to build next.
+
+---
+
+## References
+
+### Sources
+
+- [Building effective agents (Anthropic)](https://www.anthropic.com/engineering/building-effective-agents) - routing, and adding complexity only when it is needed
+
+### Further Reading
+
+- [Code of the test](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/agent-or-workflow) - both workflows, the hybrid and the recorded runs
+- [Tool call errors](/blog/llm-tool-call-errors) - what to tell the model when a tool fails
+
+---
+
+~Seb 👊

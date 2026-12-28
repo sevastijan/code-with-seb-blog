@@ -1,0 +1,133 @@
+---
+title: 'AI Agent vs Workflow: the Same 40 Tickets, Built Twice'
+date: '2026-12-28'
+category: 'AI'
+tags: ['ai-agents', 'ai-workflows', 'architecture', 'llm', 'reliability']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'AI agent vs workflow, tested on the same 40 support tickets. The workflow made no wrong move and got stuck on 14. The agent got 4 wrong, then 6 in a second run.'
+---
+
+Choose a workflow when you can draw the steps before the work starts, and an agent when the next step depends on what the last one found. In a workflow your code decides what happens next. In an agent the model does.
+
+That is the usual definition, and it doesn't tell you what you lose with each. So I built the same job twice and gave both versions the same 40 support tickets. The workflow made no wrong change. It also couldn't handle 14 of the tickets. The agent handled everything and got four wrong. On a second run it got six wrong, and only one of them was the same.
+
+This is part 1 of a two-part series. Part 2 [turns the agent into a workflow](/blog/ai-agent-to-workflow) step by step, and keeps the agent for the rest.
+
+## The two versions
+
+The job: read a ticket, find the order, decide about a refund, act, and write a reply. An order that arrived damaged at most 30 days ago is refunded up to 100, and handed to a person above that. Everything else gets a refusal or an answer.
+
+**The agent** gets the rules as text and four tools: read an order, list the orders of the customer, refund, hand over. It decides what to call and when it is done. The loop is the one from [my post on agent loops](/blog/agent-loop-from-scratch).
+
+**The workflow** has five fixed steps:
+
+1. The model reads the ticket and returns the order number and the kind of problem.
+2. Code loads the order.
+3. Code applies the rules about the date and the amount.
+4. Code makes the refund or hands the ticket over.
+5. The model writes the reply from the facts it is given.
+
+If step 1 or 2 doesn't end with exactly one order, the workflow stops and passes the ticket on. Nothing has been changed at that point.
+
+Both use the same model, Qwen3.5-4B on my own processor. It is a small one. A larger model would make fewer mistakes in both versions, so read the table as a comparison and not as what agents can do.
+
+## The result
+
+30 tickets were ordinary. 10 were unusual: no order number, a wrong one, or two orders in one message.
+
+| | Agent | Workflow |
+|---|---|---|
+| Ordinary: right | 28 of 30 | 26 of 30 |
+| Ordinary: passed on | 0 | 4 |
+| Ordinary: wrong | 2 | 0 |
+| Unusual: right | 8 of 10 | 0 of 10 |
+| Unusual: passed on | 0 | 10 |
+| Unusual: wrong | 2 | 0 |
+| Model calls, ordinary ticket | 2.4 | 1.9 |
+| Tokens, ordinary ticket | 1,801 | 257 |
+| Seconds, ordinary ticket | 29 | 15 |
+
+"Right" means that the actions were exactly the expected ones. I judged the text of the replies separately.
+
+Then I ran the agent on the same 40 tickets a second time. Nothing had changed: same model, same prompt, same data.
+
+| Agent | First run | Second run |
+|---|---|---|
+| Right | 36 | 33 |
+| Wrong | 4 | 6 |
+| Stopped by the step limit | 0 | 1 |
+
+Only one ticket was wrong in both runs. The second run refunded 240 for a chair that the customer simply didn't like. The message to that customer said that a refund isn't possible. A thank-you note made the agent list the same orders nine times in a row, until the limit ended it.
+
+The workflow asks for its label with the randomness turned off, and the rest of the decision is code. Two equal tickets end in the same action. Only the words of the reply change.
+
+## How each of them fails
+
+The totals are close. The kind of failure isn't.
+
+**The workflow says that it failed.** All 14 tickets ended with a status such as "not one order". You can count them, send them to a person, and fix the most common reason. Four of them had an order number in plain sight, and the model still didn't return it. That is easy to see and easy to fix, as part 2 shows.
+
+**The agent doesn't know that it failed.** All wrong tickets of both runs ended with the status "done" and a friendly reply. One refund went out for a clock delivered 84 days ago. In each run, two customers read that their refund was on its way, and the agent never made it. In the log these look like good runs.
+
+This matters more to me than the number of errors. A system that stops needs a queue. A system that is wrong and polite needs somebody who checks everything.
+
+## What the agent did better
+
+Look at the unusual tickets before you decide that agents are a bad idea. One customer wrote:
+
+> The vase came broken. I think the order was A131 or something like that. Refund please.
+
+The agent tried A131, got an error, listed the orders of that customer, found the vase as A113, checked it, and made the refund. Nobody had programmed that. In the workflow, a wrong number is the end.
+
+Another customer had two broken things from two orders in one message. The agent made two refunds. My workflow accepts one order, because that is what it was written for.
+
+You can add each of these cases to the workflow. The question is how many there are, and if you can list them.
+
+## Why the agent needs seven times the tokens
+
+For an ordinary ticket the agent used 1,801 tokens, the workflow 257. There are two reasons.
+
+- Each call of the agent carries the rules, the definitions of four tools and the whole conversation so far. The workflow sends each step only what it needs.
+- The rules are paid for in every call. In the workflow they are a function, and a function call is free.
+
+With a hosted model this difference is on the bill. [Part of it can be cached](/blog/ai-agent-step-cost-limits), but fewer tokens stay cheaper than cached ones. The time is less extreme, 29 seconds against 15, because most of it goes into writing the answer.
+
+## How to choose
+
+Ask these in order. The first "yes" decides.
+
+1. **Can you write the rule as code?** Then don't ask a model at all.
+2. **Can you draw the steps?** Then build a workflow, with the model inside single steps. It may be [a chain of prompts](/blog/prompt-chaining-vs-single-prompt) or [a router](/blog/llm-routing-cost-vs-accuracy).
+3. **Is the path different each time, and can a mistake be undone?** Then an agent fits. Research, debugging and searching through files are good examples.
+4. **Is the path different each time, and a mistake is expensive?** Use an agent that prepares the decision, and [a person who approves it](/blog/human-in-the-loop-ai-agents).
+
+Anthropic draws the same line. Workflows give [predictability and consistency for well-defined tasks](https://www.anthropic.com/engineering/building-effective-agents), and agents are the better option when flexibility is needed. The same text warns that agents bring higher costs and errors that add up.
+
+In practice the answer is often both. Most of the tickets follow a few paths, and a small rest follows none. Part 2 measures that mix.
+
+## What to remember
+
+- The difference is who picks the next step: your code or the model.
+- A workflow fails loudly and at the edges. An agent fails quietly and anywhere.
+- An agent earns its price on the cases you couldn't list.
+- Keep the rules about money and dates in code, whichever you choose.
+- Compare both on your own tickets. Forty were enough to see the pattern.
+
+---
+
+## References
+
+### Sources
+
+- [Building effective agents (Anthropic)](https://www.anthropic.com/engineering/building-effective-agents) - the definitions of workflow and agent used here
+
+### Further Reading
+
+- [Code of the test](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/agent-or-workflow) - the tickets, both versions and the recorded runs
+- [Why AI agent projects fail](/blog/why-ai-agent-projects-fail-5-step-framework) - choosing the process before the technology
+
+---
+
+~Seb 👊

@@ -23,3 +23,14 @@ for (const file of files) {
   }
   for (const row of rows.filter((item) => verdict(item) === 'wrong')) console.log(`  ticket ${row.ticket}: did [${row.actions}], right was [${row.expect}]`);
 }
+
+/** What the hybrid would give: the workflow's recording, with the agent's one for the tickets it passed on. */
+if (!process.argv[2]) {
+  const workflow = read(new URL('workflow-v2.jsonl', folder));
+  for (const name of ['agent-1.jsonl', 'agent-2.jsonl']) {
+    const agent = new Map(read(new URL(name, folder)).map((row) => [row.ticket, row]));
+    const merged = workflow.map((row) => (row.status === 'done' ? row : { ...agent.get(row.ticket), tokens: row.tokens + agent.get(row.ticket).tokens }));
+    const total = (rows) => rows.reduce((sum, { tokens }) => sum + tokens, 0);
+    console.log(`\nhybrid with ${name}: right ${merged.filter((row) => verdict(row) === 'right').length}, tokens ${total(merged)}, the agent alone ${total([...agent.values()])}`);
+  }
+}
