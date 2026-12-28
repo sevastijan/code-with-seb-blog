@@ -1,0 +1,160 @@
+---
+title: 'LLM Alternatives: 92% Accuracy Without a Language Model'
+date: '2026-12-28'
+category: 'AI'
+tags: ['machine-learning', 'nlp', 'python', 'llm', 'cost']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'LLM alternatives for sorting text: a classifier with TF-IDF reached 91.6% on 77 topics, in one millisecond per question. Test, code and when it is enough.'
+---
+
+For many tasks there is a cheaper alternative to a language model: a rule, a search, or a small classifier. In my test, a classic text classifier sorted bank questions into 77 topics with 91.6% accuracy. It ran on a normal processor, needed about one millisecond for a question and cost nothing for each call.
+
+This article goes through the alternatives from simple to complex, and measures the one that is most often forgotten.
+
+This is part 2 of a two-part series. Part 1 lists [eight signs against AI](/blog/when-not-to-use-ai).
+
+## The ladder
+
+Start at the top and go down only when a step is not enough:
+
+| Step | Good for | Fails when |
+|---|---|---|
+| 1. Change the process | Data is typed twice, nobody reads the result | The step is really needed |
+| 2. A form with fixed fields | People send free text because there is no form | You cannot influence the sender |
+| 3. Rules in code | Clear conditions, known formats | There are many exceptions |
+| 4. Full-text search | "Where is the information?" | Users use other words than the text |
+| 5. A small classifier | Sorting text into known groups | There are no examples |
+| 6. Embeddings | Similar meaning, duplicates | You need an explanation or a decision |
+| 7. A language model | Free text in, free text out | See part 1 |
+
+Step 2 is underrated. If customers write "I need a change" by email and a model must find the contract number in it, a form with a field for the contract number solves the problem completely.
+
+## The test: sorting customer questions
+
+Sorting messages is one of the most common ideas for a first AI project. I used [Banking77](https://github.com/PolyAI-LDN/task-specific-datasets), a public collection of real-looking questions to a bank. It has 10,003 examples for training, 3,080 for the test and 77 topics. Many of them are close to each other, such as "card arrival" and "card delivery estimate".
+
+The classifier counts words and groups of letters (TF-IDF) and puts a linear model on top. This technique is decades old. The main part is short:
+
+```python
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline, make_union
+
+model = make_pipeline(
+    make_union(
+        TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True),
+        TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 5), sublinear_tf=True),
+    ),
+    LogisticRegression(alpha=0.05, max_iter=1000),
+)
+model.fit(texts, topics)
+```
+
+The groups of letters help with spelling mistakes and word endings. The parameter `alpha` needs scikit-learn 1.10. In older versions, write `C=20`. I chose the settings once and did not tune them on the test questions.
+
+| Method | Correct |
+|---|---|
+| Rule: compare with the words in the topic name | 32.6% |
+| Classifier, 5 examples for each topic | 64.0% |
+| Classifier, 10 examples | 74.0% |
+| Classifier, 20 examples | 82.3% |
+| Classifier, 50 examples | 88.2% |
+| Classifier, all 10,003 examples | **91.6%** |
+
+Training took 24 seconds, and one answer 1.3 milliseconds. For comparison: a fine-tuned BERT, a much larger neural network, reaches [93.66% on the same data](https://arxiv.org/abs/2311.06102). The old method is two points behind.
+
+I did not run a language model here, so I make no claim about its result. The point is another one: if somebody proposes a model for this task, 91.6% is the number it has to beat.
+
+### Let the unsure cases go
+
+77 topics with 8% errors may not be good enough. But the classifier also says how sure it is. If you only trust the sure answers and give the rest to a person, or to a larger model, you get this:
+
+| Handled automatically | Correct among them |
+|---|---|
+| 50% | 99.4% |
+| 70% | 98.9% |
+| **80%** | **98.1%** |
+| 90% | 95.9% |
+| 100% | 91.6% |
+
+With 80% handled automatically, two of 100 answers are wrong. The other 20% are exactly the hard cases, and there the time of a person is well spent.
+
+This is also the best way to use a language model. Let it look only at the 20%, and you pay for a fifth of the calls. Set the limit on examples of your own that you did not use for training. In my table, the limit was read from the test questions, so expect slightly weaker values in practice.
+
+## What it costs
+
+| | Small classifier | Language model |
+|---|---|---|
+| Price for each call | 0 | Tokens, every time |
+| Time for an answer | About 1 ms | Often a second or more |
+| Data leaves your server | No | Yes, with an API |
+| Same input, same answer | Yes | Not guaranteed |
+| Model is switched off by a vendor | No | [Yes, after a year or two](/blog/llm-model-deprecation-migration) |
+| Works without examples | **No** | **Yes** |
+| Copes with new kinds of text | Badly | Well |
+| New topic | Collect examples, train again | Change the prompt |
+
+The last three rows are the real advantages of a language model. It is the better choice at the start, when you have no examples, and when the topics change every week.
+
+## Use the large model to get rid of it
+
+The two methods work well one after the other:
+
+1. Start with a language model and a good prompt. It works on the first day.
+2. Save each text with its topic. Let people correct a part of them.
+3. After a few thousand corrected examples, train the small classifier.
+4. Compare both on the same test questions.
+5. If the small one is close enough, let it do the sure cases and keep the large one for the rest.
+
+Check the terms of your provider first. Some do not allow using the output to train a competing model. Sorting your own support messages is usually something else, but read it.
+
+Many teams stop after step 1, since it works. That is fine for 100 messages a day. At 100,000 a day, steps 3 to 5 pay for themselves quickly.
+
+## Other tasks, same idea
+
+| Task | Try this first |
+|---|---|
+| Find an invoice number, a date, an IBAN | A regular expression, plus the check digit |
+| "Which customers are the same?" | Compare normalised names and addresses, then embeddings |
+| Search in help pages | Full-text search with synonyms, then [hybrid search](/blog/hybrid-search-postgres-pgvector) |
+| Predict sales for next month | The value of last year, then a statistical model |
+| Read a fixed form | A template with positions |
+| Detect strange values | A limit, for example three times the usual |
+
+The first try is also your baseline. If the model is only a little better than a regular expression, the regular expression wins, because somebody can still understand it in three years.
+
+Do not go too far with rules, though. When a list has more than about 50 of them, and a new one breaks two old ones, it has become a bad classifier made by hand. Then go one step down the ladder.
+
+## How to decide in half a day
+
+1. Take 200 real cases with the right answer.
+2. Measure the simplest method on them.
+3. Measure the language model on the same cases.
+4. Write down for both: correct answers, cost for 1,000 cases, time, and who looks after it.
+5. Choose the simplest one that is good enough. Not the best one.
+
+"Good enough" must be fixed before you measure. Otherwise the best number always wins, no matter what it costs.
+
+## The short version
+
+A language model is the most flexible tool and rarely the cheapest. For sorting text with examples, a small classifier gets surprisingly far, and its unsure cases show you where a larger model or a person is worth the money.
+
+Measure the simple way first. Even if you do not use it, you will know what the expensive way is worth.
+
+## References
+
+### Sources
+- [Banking77 dataset](https://github.com/PolyAI-LDN/task-specific-datasets) - the questions, CC BY 4.0
+- [Casanueva and others: Efficient Intent Detection with Dual Sentence Encoders](https://arxiv.org/abs/2003.04807) - the paper behind the dataset
+- [Making LLMs Worth Every Penny: classification in banking](https://arxiv.org/abs/2311.06102) - results of larger models on the same data
+- [scikit-learn: text feature extraction](https://scikit-learn.org/stable/modules/feature_extraction.html#text-feature-extraction) - how TF-IDF works
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/without-llm) - the full script
+
+### Further Reading
+- [Google: rules of machine learning](https://developers.google.com/machine-learning/guides/rules-of-ml) - start simple, then measure
+
+---
+
+~Seb 👊
