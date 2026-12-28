@@ -1,0 +1,208 @@
+---
+title: 'Webhook Idempotency: The Redis Check That Loses Events'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['webhooks', 'idempotency', 'redis', 'postgresql', 'event-driven']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Webhook idempotency needs two things: duplicates must do nothing, and late events must not win. I tested nine ways, and the popular Redis check lost 335 events.'
+---
+
+Webhook idempotency means that an event can arrive twice, or late, and your data still ends up right. Save the event id **in the same database transaction as the change it causes**, and answer `200` after that. This was the only version in my test that neither lost an event nor applied one twice.
+
+The popular shortcut is one Redis command, `SET key NX`. Placed before the work, it lost 335 of 6,914 events when I killed the consumer 100 times. Placed after the work, it applied 408 of 7,340 events twice.
+
+Duplicates are the half that everybody knows. The other half is order: **about half of my test records ended with an old status**.
+
+This is part 2 of a three-part series. Part 1 covers [idempotency keys for your own API](/blog/idempotency-key-postgres), and part 3 is about [idempotent tools for AI agents](/blog/idempotent-tools-ai-agents).
+
+## Why events come twice
+
+A sender delivers an event and waits for your `200`. If the answer does not arrive, it sends the event again, because it cannot know whether you handled it. That is called at-least-once delivery. Almost every webhook sender and message queue works this way.
+
+[Stripe](https://docs.stripe.com/webhooks), for example, retries for up to three days, and says plainly that an endpoint can receive the same event more than once and that the order is not guaranteed.
+
+The same rules apply to a queue consumer. I say "webhook" here, but everything below also holds for [Redis Streams](/blog/redis-streams-practical-guide-vs-kafka) or Kafka.
+
+## Test 1: duplicates and crashes
+
+Each event adds one row to a table, which stands for "add 10 credits" or "ship one box". The sender repeats an event until it gets a `200`, and then repeats 10% of the accepted ones anyway. I killed the consumer 100 times.
+
+| Consumer | Accepted events | Accepted, never applied | Applied twice |
+|---|---|---|---|
+| No check | 5,705 | 0 | **902** |
+| Redis mark before the work | 6,914 | **335** | 0 |
+| Redis mark after the work | 7,340 | 0 | **408** |
+| Row in the same transaction | 5,093 | 0 | 0 |
+
+### Why the mark before the work loses events
+
+```javascript
+if (await redis.set(`event:${event.id}`, '1', { NX: true, EX: 86400 })) {
+  await addCredits(event);
+}
+return ok();
+```
+
+The process sets the mark and dies. The sender got no answer, so it sends the event again. Now the mark is there, the consumer thinks that the work is done, and it answers `200`. The sender is happy and the event is gone.
+
+This is the worst of the four, because **nothing shows an error**. A customer who paid and got no credits has to tell you.
+
+### Why the mark after the work repeats them
+
+The process does the work and dies before it sets the mark. The next delivery does the work again. The window is small, and at 100 kills it was hit 408 times by ten parallel senders.
+
+You cannot fix this by moving the line. Redis and your database are two systems, and a crash can always happen between them. It is the same problem as writing to a database and a broker, which I covered in [the transactional outbox](/blog/transactional-outbox-postgres).
+
+### The version that works
+
+```javascript
+/** Applies an event once, no matter how often it arrives. */
+export async function handleEvent(pool, event) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rowCount } = await client.query(
+      'INSERT INTO processed_events (source, event_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+      [event.source, event.id]);
+    if (rowCount === 1) await applyEvent(client, event);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+```
+
+```sql
+CREATE TABLE processed_events (
+  source       text NOT NULL,
+  event_id     text NOT NULL,
+  processed_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (source, event_id)
+);
+```
+
+If the process dies, both the mark and the change disappear, and the next delivery starts from zero. If two copies arrive together, the second one waits at the `INSERT` until the first commits, and then does nothing.
+
+Pass `client` to `applyEvent`, not `pool`. With `pool`, the work runs on another connection and outside of the transaction. The code looks right and has the bug of the third row.
+
+## When the work is an email or an API call
+
+A transaction covers your database only. An email that was sent stays sent. Split it into two steps:
+
+1. In the transaction, save the event id and a row that says "send this email".
+2. A worker reads those rows and sends them, with a key that belongs to the row.
+
+The second step can still repeat after a crash, so the receiver has to recognise the key. [Part 1](/blog/idempotency-key-postgres) shows how that key has to work, and the [saga article](/blog/saga-pattern-compensating-transactions) covers work with several such steps.
+
+Redis is still useful when a rare mistake is acceptable, such as a counter for a dashboard. Choose the mistake that you prefer: before the work loses events, and after the work repeats them.
+
+## Test 2: events in the wrong order
+
+A subscription goes from `trialing` to `active` to `canceled`. Three events leave in this order. One hits a timeout, and comes back a minute later with old news.
+
+I changed 1,000 subscriptions five times each. Events were delayed by up to 30 ms, one in ten came back later after a failure, and 5% came twice. Then I counted the subscriptions that did not have the newest status:
+
+| What the consumer does | Old status at the end |
+|---|---|
+| Saves what the event says | **505 of 1,000** |
+| Ignores events with an older `created` time | **479 of 1,000** |
+| Fetches the current state from the API | 2 of 1,000 |
+| Fetches it while holding a row lock | 0 |
+| Compares a version number from the sender | 0 |
+
+My events come faster than in most systems, so your share will be lower. The direction stays the same.
+
+### Timestamps do not order events
+
+The second row surprised me until I looked at the data. `created` has a precision of one second, and the five changes were almost always within the same second. When times are equal, the last arrival wins, and that is the bug again. Stripe's documentation warns about exactly this: do not use `created` to decide the order.
+
+### Fetching the current state
+
+Treat the event as a hint that something changed, and ask the API what is true now:
+
+```javascript
+await client.query('SELECT 1 FROM subscriptions WHERE id = $1 FOR UPDATE', [id]);
+const current = await provider.subscriptions.get(id);
+await client.query('UPDATE subscriptions SET status = $2 WHERE id = $1', [id, current.status]);
+```
+
+The order of events no longer matters, and a duplicate only costs one more request. The lock is for the two cases without it: two consumers fetch at nearly the same moment, and the one with the older answer saves last.
+
+There is a price. This transaction stays open during a call to another service, and [part 1](/blog/idempotency-key-postgres) shows what that does to a small connection pool. So do it in a background worker with its own pool and a short timeout, not in the web request.
+
+### A version number is better
+
+If the sender includes a number that grows with each change, one line is enough:
+
+```sql
+UPDATE subscriptions SET status = $2, version = $3
+WHERE id = $1 AND version < $3;
+```
+
+It needs no lock, no request and no list of processed ids. If **you** are the sender, put such a version into every event. It costs you one column, and it saves all of your receivers from this section.
+
+The version only works for events that carry a full state. An event like "add 10 credits" is a change and not a state, so it needs the table with event ids. Know which kind you have:
+
+| Event says | Protect it with |
+|---|---|
+| "The status is now active" | A version, or a fetch of the current state |
+| "10 credits were bought" | The event id in the same transaction |
+
+## Answer fast, work later
+
+Senders wait only a few seconds. If your work takes longer, the sender counts it as failed and sends it again, while the first copy is still running. This is how slow handlers create their own duplicates.
+
+The usual setup has two parts:
+
+1. The endpoint checks the signature, saves the raw event in a table with a unique event id, and answers `200`.
+2. A worker takes events from the table and applies them.
+
+After the first step the event is yours and cannot be lost. The unique id removes duplicates before they cost anything. A worker with `SKIP LOCKED` is enough for the second step, and I measured how such a worker behaves in [the SKIP LOCKED article](/blog/postgres-skip-locked-outbox-relay).
+
+Do not answer `200` before the event is saved. That is the lost-event bug again, only without Redis.
+
+## Three more traps
+
+- **Two events with different ids can mean the same thing.** Stripe mentions this case, and suggests comparing the object id together with the event type.
+- **Ids are only unique per sender.** That is why `source` is a part of the primary key.
+- **Cleaning up too early.** A sender can retry for days, and a person can press "resend" later. Stripe allows that for up to 30 days, so keep ids for longer than that.
+
+## How to test it
+
+1. Send the same event twice at the same moment.
+2. Kill the process after the change and before the answer, then send the event again.
+3. Send "canceled" first and "active" second.
+
+Check the table after each one. The third test needs no crash and no luck, so start with it. Code that only handles duplicates fails it every time.
+
+## The short version
+
+- Save the event id and the change in one transaction.
+- A Redis mark loses events or repeats them, depending on where you put it.
+- Do not trust the order, and do not trust timestamps.
+- Compare versions, or fetch the current state under a lock.
+- Save first, answer `200` second, do slow work third.
+
+Look for `NX` in your webhook code. If the work comes after it, events can disappear today.
+
+The last part is about a client that repeats requests by its own decision: [AI agents](/blog/idempotent-tools-ai-agents).
+
+## References
+
+### Sources
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/idempotency) - `03-webhooks.mjs` and `04-order.mjs`
+- [Stripe: webhooks](https://docs.stripe.com/webhooks) - retries, order, duplicate events and `created`
+- [Redis: SET](https://redis.io/docs/latest/commands/set/) - the `NX` and `EX` options
+
+### Further Reading
+- [Standard Webhooks](https://www.standardwebhooks.com/) - a shared format with an id, a timestamp and a signature
+- [microservices.io: idempotent consumer](https://microservices.io/patterns/communication-style/idempotent-consumer.html) - the pattern in short
+
+---
+
+~Seb 👊

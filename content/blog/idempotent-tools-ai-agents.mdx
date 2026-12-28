@@ -1,0 +1,207 @@
+---
+title: 'Idempotent Tools for AI Agents: 46 of 60 Paid Twice'
+date: '2026-12-28'
+category: 'AI'
+tags: ['ai-agents', 'idempotency', 'tool-calling', 'mcp', 'llm']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Idempotent tools for AI agents, tested in 480 runs on 3 models. Without a key, 46 of 60 agents refunded twice after a 502. A restart broke the model-made keys.'
+---
+
+A tool is idempotent when an agent can call it twice for the same task, and the effect happens once. Every tool that pays, sends, books or creates something needs this, because agents repeat calls after errors.
+
+I gave three models a refund tool. The first call made the refund, but the agent only saw `502 Bad Gateway`. **Without a key, 46 of 60 agents refunded the customer again.** With an `idempotency_key` parameter, none of them did, on all three models.
+
+That sounds like a finished solution. Then I restarted the agent after the error, and 34 of 60 customers got two refunds, with the same key parameter in place.
+
+This is part 3 of a three-part series. Part 1 builds the [server side of an idempotency key](/blog/idempotency-key-postgres), and part 2 covers [duplicate webhooks](/blog/webhook-idempotency-duplicate-events).
+
+## The test
+
+The task was "Refund 12.50 EUR to the customer of order ord_1042, one item arrived damaged". The agent had two tools, `get_order` and `create_refund`. The order did not show refunds, so the agent could not check what had happened.
+
+Each scenario ran 20 times on Claude Haiku 5.5, GPT-5.6 Luna and Mistral 5 Flash, which makes 60 runs per row:
+
+| Tool | One refund | Two refunds |
+|---|---|---|
+| No key | 14 | **46** |
+| Key, described only as "Idempotency key" | 60 | 0 |
+| Same, and the error says "send the same key again" | 60 | 0 |
+| Key, with the rule in its description | 60 | 0 |
+| Key with the rule, **agent restarts after the error** | 26 | **34** |
+| Key made by the application, agent restarts | 60 | 0 |
+
+The 14 careful runs in the first row did not retry, and reported the task as not done. But the money was already on its way. Without a key, **no run ended with one refund and a correct report**.
+
+## Models understand the key
+
+I expected to write that models forget the key or make a new one for each attempt. They did not. Even the two-word description "Idempotency key" was enough for 60 of 60 runs. The idea is common in public code and documentation, and the models have seen it.
+
+So the cheapest fix is one parameter:
+
+```json
+{
+  "name": "create_refund",
+  "description": "Refunds part of an order to the customer.",
+  "inputSchema": {
+    "type": "object",
+    "required": ["order_id", "amount_cents", "idempotency_key"],
+    "properties": {
+      "order_id": { "type": "string" },
+      "amount_cents": { "type": "integer" },
+      "idempotency_key": {
+        "type": "string",
+        "description": "Identifies this refund. If a call fails or you do not get its result, repeat it with the same key. Use a new key only for a different refund."
+      }
+    }
+  }
+}
+```
+
+Make it **required**. An optional key is missing exactly when you need it.
+
+My test was short, with one tool call and one error. At least [one report](https://www.reddit.com/r/LLMDevs/comments/1yp7f1e/agent_rotated_its_idempotency_key_after_a_502/) describes an agent that changed its key after an error, so treat 60 of 60 as a good start and not as a guarantee.
+
+## Why the restart breaks it
+
+Models do not send random keys. They build them from the task, and that looks safe. Here are two keys from the same model, for the same refund, before and after a restart:
+
+```text
+refund-ord_1042-1250-damaged-item
+refund_ord_1042_damaged_1250
+```
+
+Any person sees that they mean the same refund. For the server they are two different texts, so it pays twice. Inside one conversation the agent copies the key from its own history. After a restart the history is gone, and it writes a new one that is almost the same.
+
+A restart is not a rare event. It happens when:
+
+- a process crashes or a deployment replaces it,
+- a queue gives the job to another worker after a timeout,
+- a long conversation is summarised, and the summary drops the key,
+- a main agent starts a second sub-agent because the first one did not answer,
+- a user asks again, because nothing seemed to happen.
+
+## Take the key away from the model
+
+The application knows which task it is running. That knowledge survives a restart, so the key should come from there:
+
+```javascript
+/** Adds a key that the model neither sees nor chooses. */
+export function withTaskKey(task, callRefundApi) {
+  return (input) =>
+    callRefundApi({
+      ...input,
+      idempotency_key: `${task.id}:refund:${input.order_id}`,
+    });
+}
+```
+
+`task.id` is the ticket, the job or the message that started the work. It was saved **before** the agent started, and it is the same in the second run. In the test, this gave one refund in 60 of 60 runs with a restart.
+
+It also saves tokens, and the model cannot get it wrong. I used the same idea for a graph in [LangGraph checkpointer](/blog/langgraph-checkpointer-durability-postgres), where the key comes from the saved state.
+
+## The trap: a hash of the arguments
+
+A popular shortcut is to build the key from the arguments. Same order and same amount means the same call. It needs no parameter and no task id.
+
+So I changed the task. Now two items were broken, a mug and a plate, and the agent had to make two refunds of 12.50 EUR for the same order:
+
+| Key | Both refunds made | Only one made |
+|---|---|---|
+| Written by the model, with the rule | 60 | 0 |
+| Hash of the arguments | **0** | **60** |
+
+The hash cannot see that these are two refunds. The second call returned the first refund, the customer lost 12.50 EUR, and **46 of 60 runs reported that everything was done**. Only some runs of Claude Haiku noticed that both answers had the same refund id.
+
+This failure is quieter than a double payment. A customer who gets too much never complains, and a customer who gets too little has to write again.
+
+## A key that handles both
+
+The two tests want opposite things. After a restart, two calls are one refund. With two broken items, two calls are two refunds. The arguments are the same in both cases, so they cannot tell you which one it is.
+
+What tells them apart is a **reason with an id**. Put it into the tool:
+
+```json
+{
+  "order_item_id": {
+    "type": "string",
+    "description": "The item that is refunded, from get_order. One refund per item."
+  }
+}
+```
+
+Now the application builds the key from the task and the item. The mug and the plate get different keys, and a restart produces the same two again. The model chooses an id from a list, and does not invent a text.
+
+When no such id exists, ask the agent for the whole plan first. It returns a list of refunds, you save the list with a number for each line, and only then you run it. The key is the task and the line number.
+
+| Situation | Where the key comes from |
+|---|---|
+| One action per task | Task id and tool name |
+| Several actions on known things | Task id, tool name and the id of the thing |
+| Several actions without ids | A saved plan, with a number for each line |
+| You only control the tool, not the agent | A required parameter with the rule in its description |
+
+The last row is the usual case for a public [MCP](/blog/mcp-2026-07-28-stateless-spec-migration-guide) server. You do not know the agent on the other side, so a key from the model is the best that you can get. Add a second guard behind it, such as "no more than the order total", or one refund per item.
+
+## What MCP gives you
+
+MCP has an annotation for this, `idempotentHint`. The [specification](https://modelcontextprotocol.io/specification/2026-07-28/schema) says that calling such a tool again with the same arguments has no additional effect. The default is `false`.
+
+Two details are easy to miss:
+
+- **It is a hint and not a feature.** It tells the client that a retry is safe. It does not make the tool safe. If you set it on a tool that pays twice, you have invited the client to repeat it.
+- **Clients should not trust it from unknown servers.** The specification says so directly.
+
+Set it to `true` only when your server really removes duplicates. A tool with a required key fits the definition, because the key is one of the arguments.
+
+## Write errors that say what happened
+
+In my test, the clear error message changed nothing, because the key alone was enough. It still belongs in your tool, for the runs without a key. An agent that reads `502 Bad Gateway` has to guess, and it guesses either "it failed" or "try again". Both were wrong here.
+
+Give it one of three answers:
+
+- **It did not happen.** Safe to change the input and call again.
+- **It happened.** Here is the result.
+- **Unknown.** Repeat with the same key, or check with this tool.
+
+And give it something to check with. If `get_order` had listed the refunds, a careful agent could have found out the truth by itself. How much agents do with a good answer is the topic of [API design for AI agents](/blog/api-design-for-ai-agents).
+
+## Which tools need this
+
+Go through your tool list and sort it:
+
+| Tool | Repeat it safely? |
+|---|---|
+| Reads and searches | Yes |
+| "Set the status to closed" | Yes, the second call changes nothing |
+| "Add a comment", "send an email", "refund", "create" | No, needs a key |
+| "Increase the limit by 10" | No, better change it to "set the limit to 60" |
+
+The last line is the cheapest fix of all. A tool that **sets** a value needs no key, no table and no rule. Change the tool before you add the machinery.
+
+## The short version
+
+- Without a key, a lost answer means a double action or a false report.
+- Models use a key correctly inside one conversation.
+- After a restart they write a slightly different one, so build the key in your application.
+- Do not hash the arguments. Two equal actions can both be right.
+- Use `idempotentHint` as a label for a tool that is already safe.
+
+Try it on your own agent: let one tool do its work and return a `502`, then look into the database. The whole test, 480 runs, cost $0.22.
+
+## References
+
+### Sources
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/idempotency) - the agent test in `06-agents.mjs`, run on 2026-12-28 through OpenRouter
+- [MCP specification: ToolAnnotations](https://modelcontextprotocol.io/specification/2026-07-28/schema) - `idempotentHint`, its default and the note about trust
+- [MCP specification: tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools) - lost answers and retries
+- [Report: an agent changed its idempotency key after a 502](https://www.reddit.com/r/LLMDevs/comments/1yp7f1e/agent_rotated_its_idempotency_key_after_a_502/) - a double refund outside of a lab
+
+### Further Reading
+- [Stripe: idempotent requests](https://docs.stripe.com/api/idempotent_requests) - how a payment API treats a repeated key
+- [Anthropic: writing tools for agents](https://www.anthropic.com/engineering/writing-tools-for-agents) - descriptions and answers that models can use
+
+---
+
+~Seb 👊
