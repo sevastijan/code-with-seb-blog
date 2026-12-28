@@ -1,0 +1,148 @@
+---
+title: 'LLM as a Judge: How Often Does It Agree With People?'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'evaluation', 'ai-engineering', 'testing', 'data']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'GPT-4 agreed with people on 66% of 3,355 votes. Two people agreed with each other on 65%. What LLM as a judge can measure, and how to calibrate your own.'
+---
+
+You change a prompt. Is the assistant better now? Nobody wants to read 500 answers, so you ask another model to grade them. This is called LLM as a judge.
+
+But who checks the judge? If it says that 87% of the answers are good, what does that number mean?
+
+I looked at a public data set in which people and GPT-4 judged the same pairs of answers. GPT-4 agreed with a person in **66%** of the cases. That sounds bad, until you see how often **two people** agreed with each other: **65%**.
+
+This is part 1 of a two-part series. Part 2 shows [how easily a judge is misled](/blog/llm-judge-bias-position-length).
+
+## The data
+
+The data set comes from MT-Bench. It has 80 questions, answers from six models, and always two answers next to each other. People chose the better one, or a tie. GPT-4 did the same.
+
+I compared 3,355 human votes on 1,814 pairs with the vote of GPT-4. The models are from 2023, so do not use the numbers to judge the models of today. What is interesting is the method, and the behaviour of people, which has not changed.
+
+| Comparison | Same decision | Without ties |
+|---|---|---|
+| Person and person | 65.5% | 82.7% |
+| Person and GPT-4 | 66.2% | 85.6% |
+
+People are not a perfect measure. They disagree about style, about length, and about what "better" means. If two people agree in 83% of the clear cases, a judge cannot reach 100%, and it should not.
+
+So **always measure people against people first**. This is the ceiling for your judge. A judge with 80% is excellent if people reach 82%, and weak if they reach 97%.
+
+## Why the simple percentage can mislead you
+
+Imagine that 95% of your answers are good. A judge that always says "good" is right in 95% of the cases, and it is useless.
+
+Cohen's kappa corrects this. It asks how much better the agreement is than by accident. 0 means "like guessing", and 1 is perfect. In this data, it is 0.47 for two people, and 0.48 for a person and GPT-4.
+
+```python
+def kappa(x, y):
+    n = len(x)
+    same = sum(a == b for a, b in zip(x, y)) / n
+    chance = sum((x.count(c) / n) * (y.count(c) / n) for c in set(x) | set(y))
+    return (same - chance) / (1 - chance) if chance < 1 else 1.0
+```
+
+For a judge that looks for errors, two other numbers are even more useful: **how many of the bad answers did it find, and how many of its alarms were right?** They tell you directly what the judge misses.
+
+## The judge is not equally good everywhere
+
+I split the clear votes by the type of question:
+
+| Type | GPT-4 agrees with people |
+|---|---|
+| Math | 95% |
+| Reasoning | 93% |
+| Information extraction | 92% |
+| Science | 87% |
+| Humanities | 86% |
+| Programming | 86% |
+| Roleplay | 80% |
+| Writing | **74%** |
+
+Where there is a right answer, the judge is good. Where taste decides, it is weaker, and people are probably less united too.
+
+This tells you how to build your own judge. Do not ask "is this answer good?" Ask something that has a right answer: "Is each number in the answer also in the source?"
+
+## Averages hide errors, and can move
+
+Often you do not need the single decisions. You want to know which version is better on average. I compared how often each model won:
+
+| Model | Wins, people | Wins, GPT-4 as judge |
+|---|---|---|
+| GPT-4 | 73% | **85%** |
+| Claude v1 | 65% | 71% |
+| GPT-3.5 Turbo | 65% | 62% |
+| Vicuna 13B | 48% | 46% |
+| Alpaca 13B | 29% | 24% |
+| LLaMA 13B | 15% | 12% |
+
+A tie counts as half a win.
+
+The general picture is the same. But the judge makes the differences bigger. The biggest gap, 12 points, is at the model that is judging **itself**.
+
+This does not prove that GPT-4 prefers its own style. Votes of people contain more accidents, and that moves everything towards the middle. But it is a warning: do not let a model grade its own answers if you can avoid it. If you must, check that case by hand.
+
+## Calibrate your own judge in one afternoon
+
+**1. Collect 100 real examples.** Do not take only easy ones. Add answers that users complained about.
+
+**2. Write down the question for the judge.** One property per judge, with two or three possible results and one example for each. "Correct, partly correct, wrong" is easier to check than a number from 1 to 10, because nobody can explain the difference between a 6 and a 7.
+
+**3. Two people grade them,** without seeing the result of the other or of the judge. Then talk about the differences. Usually, you find out that your question was not clear, and you improve it. This is the most valuable hour of the whole project.
+
+**4. Run the judge and compare.** Look at every case where it disagrees with the people.
+
+**5. Change the prompt of the judge, and test it on new examples.** If you test on the same 100 for which you improved the prompt, the number is too good. Keep 50 aside that you never look at before.
+
+### How many examples do you need?
+
+I took random samples from the data and calculated the agreement again and again. The true value was 67%:
+
+| Graded examples | Result in 95% of the samples |
+|---|---|
+| 20 | 45% to 85% |
+| 50 | 54% to 80% |
+| 100 | 58% to 76% |
+| 200 | 60% to 74% |
+| 400 | 62% to 72% |
+
+With 20 examples, you know almost nothing. With 100, you can see a big problem. To notice a change of five points, you need several hundred.
+
+## Then use it in the right place
+
+A judge with a known error is a useful tool:
+
+- **For comparing two versions,** on the same questions, with the same judge. Its errors are similar on both sides, so the difference says more than the single number.
+- **For finding cases to read.** Let it sort 5,000 answers, and read the 50 worst. Here, a mistake costs only a minute.
+- **For watching production.** Grade a random sample each week. A sudden change is a signal, even if the number itself is not exact.
+
+I would not use it alone for a decision about one person or one payment, and not as the only gate before a release.
+
+Check again when something changes: the judge model, its prompt, or the type of questions. Write the version of the judge next to each result. Otherwise you compare a grade from March with one from June and do not notice that the teacher has changed.
+
+And before you use a judge at all: many checks do not need a model. Is the JSON valid? Is the quoted document in the search results? Is the answer shorter than 500 characters? Normal code does that for free, and it is always right.
+
+## The short version
+
+First measure how often two people agree, because that is the best you can expect. Give the judge a narrow question with a few clear results. Compare it with at least 100 examples that people have graded, look at the errors and not only at the percentage, and repeat this when the judge changes.
+
+Agreement is only half of the story. Next: [a judge that chose the second answer 99% of the time](/blog/llm-judge-bias-position-length).
+
+## References
+
+### Sources
+- [Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena](https://arxiv.org/abs/2306.05685) - the paper behind the data
+- [MT-Bench human judgments](https://huggingface.co/datasets/lmsys/mt_bench_human_judgments) - the data set, licence CC-BY 4.0
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/llm-judge) - all calculations
+
+### Further Reading
+- [How many questions a RAG test needs](/blog/rag-evaluation-dataset-size) - the same uncertainty for search
+- [Langfuse, LangSmith and Braintrust](/blog/langfuse-vs-langsmith-vs-braintrust-agent-observability) - tools that can run a judge for you
+
+---
+
+~Seb 👊
