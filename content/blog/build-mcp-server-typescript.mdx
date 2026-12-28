@@ -1,0 +1,234 @@
+---
+title: 'How to Build an MCP Server in TypeScript: Six Traps Tested'
+date: '2026-12-28'
+category: 'AI'
+tags: ['mcp', 'typescript', 'ai-agents', 'nodejs', 'tutorial']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'How to build an MCP server in TypeScript with SDK v2: three tools, one file, no build step. Then six common mistakes, each one run to see what it breaks.'
+---
+
+To build an MCP server in TypeScript you need one package, one function that registers your tools, and one line that starts it. The server below has three tools and works with both old and new clients.
+
+That part takes an afternoon. The harder part is what the tutorials leave out. A tool that works in a demo can still print a password to the model, mix up two users, or ignore a misspelled argument. I made six such mistakes on purpose and wrote down what happened.
+
+This is part 1 of a three-part series on MCP servers. Part 2 adds [OAuth](/blog/mcp-oauth-server-authentication), and part 3 shows [how to test the server](/blog/test-mcp-server).
+
+## What an MCP server is
+
+An MCP server is a program that offers tools to an AI application. The application lists the tools, the model picks one and fills in the arguments, and your code runs. MCP is the format they use to talk to each other.
+
+A server can offer three things:
+
+| Part | Who decides to use it | Example |
+|---|---|---|
+| Tool | The model | Search orders, send a refund |
+| Resource | The application or the user | A file or a report to attach |
+| Prompt | The user | A saved command such as "summarize this week" |
+
+Start with tools. Most servers never need more.
+
+There are also two ways to run it. With **stdio**, the application starts your server as a process on the same machine. With **HTTP**, the server runs somewhere else and many people connect to it. The tools are the same in both cases.
+
+## Set up the project
+
+You need Node.js 22.18 or newer. It runs TypeScript files directly, so there is no build step.
+
+```bash
+mkdir orders-server && cd orders-server
+npm init -y && npm pkg set type=module
+npm install @modelcontextprotocol/server zod
+```
+
+Use `@modelcontextprotocol/server`. Many tutorials still install `@modelcontextprotocol/sdk`, which is version 1. The new package is version 2 and follows the protocol from July 2026. If you have an older server, I described [what that version changes](/blog/mcp-2026-07-28-stateless-spec-migration-guide).
+
+## Write the first tool
+
+The example is a shop. A customer can look up their orders and ask for a refund. The tools live in one function, `buildServer`, which gets the name of the customer. The file `orders.ts` holds a list of made-up orders.
+
+```typescript
+import { McpServer } from '@modelcontextprotocol/server';
+import * as z from 'zod/v4';
+import { orders, type Order } from './orders.ts';
+
+/** The fields a model may see. Everything else stays inside. */
+const orderView = z.object({
+  id: z.string(),
+  status: z.enum(['open', 'shipped', 'refunded']),
+  total: z.number().describe('Total in EUR'),
+  createdAt: z.string().describe('ISO 8601 date'),
+});
+const view = ({ id, status, total, createdAt }: Order) => ({ id, status, total, createdAt });
+
+const ok = <T extends Record<string, unknown>>(data: T) => ({
+  content: [{ type: 'text' as const, text: JSON.stringify(data) }],
+  structuredContent: data,
+});
+const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
+
+export function buildServer(customer: string): McpServer {
+  const server = new McpServer({ name: 'orders', version: '1.0.0' });
+  const mine = () => orders.filter((order) => order.customer === customer);
+
+  server.registerTool(
+    'get_order',
+    {
+      title: 'Get one order',
+      description: 'Returns one order of the current customer by its id, for example ORD-1001.',
+      inputSchema: z.strictObject({ id: z.string().regex(/^ORD-\d+$/) }),
+      outputSchema: orderView,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ id }) => {
+      const order = mine().find((entry) => entry.id === id);
+      return order ? ok(view(order)) : fail(`No order ${id} for this customer. Use search_orders to find ids.`);
+    },
+  );
+
+  return server;
+}
+```
+
+Four decisions in this code matter more than the rest:
+
+- **The customer isn't an argument.** If the model could choose the customer, a trick in the chat could choose another one. The name comes from the environment or from the login.
+- **The description is for the model.** It says what the tool returns and shows how an id looks.
+- **An error says what to do next.** The model reads "Use search_orders to find ids" and can continue.
+- **The answer has two forms.** `structuredContent` is for programs, and the text is for clients that only read text.
+
+The other two tools, `search_orders` and `refund_order`, follow the same pattern. They are in the [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/mcp-server).
+
+## Start it and call it
+
+The start file for a local server is short:
+
+```typescript
+import { serveStdio } from '@modelcontextprotocol/server/stdio';
+import { buildServer } from './server.ts';
+
+const customer = process.env.SHOP_CUSTOMER;
+if (!customer) throw new Error('Set SHOP_CUSTOMER');
+
+serveStdio(() => buildServer(customer));
+console.error('orders server is ready');
+```
+
+You don't need an AI application to try it. The MCP Inspector calls one tool from the command line:
+
+```bash
+npx @modelcontextprotocol/inspector --cli -e SHOP_CUSTOMER=anna node src/stdio.ts \
+  --protocol-era modern --method tools/call --tool-name get_order --tool-arg id=ORD-1001
+```
+
+**Note the `-e`.** I first set the variable in front of the command, as usual, and the server stopped with "Set SHOP_CUSTOMER". The Inspector doesn't pass your shell variables on to the server. If your server works in the terminal and fails in a client, check this first.
+
+Run the same command with `--protocol-era legacy` too. That is how clients from before July 2026 connect, and `serveStdio` answers both.
+
+To use it in Claude Code:
+
+```bash
+claude mcp add orders -e SHOP_CUSTOMER=anna -- node /path/to/src/stdio.ts
+```
+
+## Six mistakes, tested
+
+I built each mistake into a small server and called it with a real client from the SDK.
+
+| Mistake | What happened |
+|---|---|
+| Unfinished text on stdout | The call hangs until the timeout |
+| Library error not caught | The model gets the database password |
+| Misspelled argument accepted | The filter is ignored, and all 600 orders are counted |
+| User in a shared variable | Two users ask who they are, and both are "ben" |
+| Whole table returned | 30,139 characters instead of 916 |
+| No check of the Host header | A foreign website address gets HTTP 200 |
+
+### 1. Printing to stdout
+
+With stdio, the protocol runs over stdout. The specification says that a server must not write anything else there.
+
+Tutorials warn that one `console.log` breaks the server. I tried it, and the result is more interesting. **A complete log line did no harm:** the TypeScript client and the Python client both skipped it and got their answer. **A piece of text without a line break** was different. It was glued to the front of the next message, that message became unreadable, and the call ran into the timeout. No error pointed to the cause.
+
+So the mistake can hide for months and appear when a library prints a progress bar. Use `console.error` for everything.
+
+### 2. Errors that say too much
+
+When a tool throws an error, the SDK sends its message to the model as the result. I threw a typical connection error:
+
+```json
+{
+  "content": [
+    { "type": "text", "text": "connect ECONNREFUSED postgres://admin:hunter2@10.0.3.7:5432/orders" }
+  ],
+  "isError": true
+}
+```
+
+The user name, the password and the internal address are now in the conversation. This isn't a bug in the SDK. The documentation describes it, because for a message like "no such note" it is what you want.
+
+**Catch errors from libraries inside the tool.** Log the original, and return a sentence that you wrote.
+
+### 3. Misspelled arguments
+
+Models sometimes invent an argument name. I called a tool that has the filter `status` with `state: "shipped"`.
+
+With `z.object`, the unknown name was dropped without a word. The tool counted all 600 orders, and the model would report that number as shipped orders. With `z.strictObject`, the answer was an error: `Unrecognized key: "state"`. The model can read that and fix the call.
+
+**Use `z.strictObject` for tool inputs.** A wrong answer that looks right is worse than an error.
+
+### 4. State outside the function
+
+I kept the current user in a variable at the top of the file, and let two users call `whoami` at the same moment. Anna and Ben both got "ben".
+
+The SDK calls your function for every HTTP request, so everything created inside belongs to one caller. Everything outside is shared by all. Connection pools belong outside. Users, permissions and carts don't.
+
+### 5. Answers that are too big
+
+One customer has 200 orders. All of them with every field are 30,139 characters. The first page of `search_orders`, with ten orders and four fields each, is 916.
+
+The model pays for those characters in every following step, because the answer stays in the conversation. The raw version also contained an internal note about the margin. **Return a page, a total and a cursor**, and pick the fields by hand.
+
+The tools cost something as well. The three definitions are 2,791 characters, and the model sees them before the user has written a word. That is a good reason for few tools with clear names.
+
+### 6. No check of the Host header
+
+A server on your own machine can be reached by websites in your browser. With a trick called DNS rebinding, a page makes its own address point to 127.0.0.1. Your server then sees a request with a foreign Host header.
+
+The HTTP handler of the SDK doesn't check that header, and the documentation says so. I sent `Host: evil.example` and got HTTP 200. With `localhostHostValidation` from `@modelcontextprotocol/node` in front of it, the same request got 403. The adapters for Express, Hono and Fastify switch this check on for local addresses.
+
+## How to design the tools
+
+The code is the small part. These rules come from the tests above and from the protocol itself:
+
+1. **Build tools for tasks, not for endpoints.** `refund_order` is a task. `PATCH /orders/:id` is an endpoint, and the model has to guess the body.
+2. **Mark what a tool does.** `readOnlyHint` and `destructiveHint` help the application decide when to ask the user. They are hints. A client can ignore them, so they protect nothing.
+3. **Make repeated calls safe.** Models try again after a timeout. A second refund of the same order must do nothing.
+4. **Set limits in the schema.** `limit` has a maximum of 20, so nobody can ask for 10,000.
+5. **Don't trust the caller.** The arguments come from a model that may have read a hostile web page. The [OWASP Agentic Top 10](/blog/owasp-agentic-top-10-policy-gate) shows what that looks like.
+
+## What comes next
+
+A local server trusts the person who started it. The moment you put it on the internet, it needs to know who is calling. That is the subject of [part 2 on MCP OAuth](/blog/mcp-oauth-server-authentication).
+
+If you plan to run servers written by others, read the [hardening guide for MCP](/blog/nsa-mcp-hardening-ai-agent-security-guide) first. A local server is a normal process with your rights.
+
+---
+
+## References
+
+### Sources
+
+- [MCP TypeScript SDK: documentation of version 2](https://ts.sdk.modelcontextprotocol.io/v2/): tools, errors and HTTP
+- [Build an MCP server](https://modelcontextprotocol.io/docs/2026-07-28/develop/build-server): the official tutorial
+- [MCP specification: stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio): the rule about stdout
+- [MCP Inspector on the command line](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/cli): all options
+
+### Further Reading
+
+- [MCP OAuth: Protect Your Server and Test It With Nine Tokens](/blog/mcp-oauth-server-authentication): part 2 of this series
+- [How to Test an MCP Server](/blog/test-mcp-server): part 3 of this series
+
+---
+
+~Seb 👊

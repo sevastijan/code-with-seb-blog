@@ -1,0 +1,190 @@
+---
+title: 'How to Test an MCP Server: Which Tests Catch Which Mistakes'
+date: '2026-12-28'
+category: 'AI'
+tags: ['mcp', 'testing', 'typescript', 'ai-agents', 'ci-cd']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'How to test an MCP server without a model: four small test files, twelve mistakes put in on purpose, and a table that shows which test noticed each one.'
+---
+
+To test an MCP server you need four kinds of tests: the tool definitions, the behaviour of each tool, the access rights, and one start of the real process. None of them needs a model, a network or an open port. My 20 tests run in under a second.
+
+But do they find anything? I put twelve mistakes into the server, one at a time, and ran all four files against each. No single file caught more than six. Together they caught all twelve.
+
+This is part 3 of a three-part series. Part 1 [builds the server](/blog/build-mcp-server-typescript), and part 2 adds [OAuth](/blog/mcp-oauth-server-authentication).
+
+## Twelve mistakes, four test files
+
+| Mistake | Contract | Behaviour | Auth | Process |
+|---|---|---|---|---|
+| Tool renamed | caught | caught | - | - |
+| New required argument | caught | caught | - | - |
+| Description rewritten | caught | - | - | - |
+| Dangerous tool marked as harmless | caught | - | - | - |
+| Orders of all customers visible | - | caught | caught | - |
+| Internal note in the answer | - | caught | - | - |
+| Page skips one order | - | caught | - | - |
+| Open orders can be refunded | - | caught | - | - |
+| Refund without the write right | - | - | caught | - |
+| Token audience not compared | - | - | caught | - |
+| Issuer not checked | - | - | caught | - |
+| Text on stdout at start | - | - | - | caught |
+
+**Nine of twelve mistakes were caught by only one file.** So the files don't repeat each other. If you leave one out, you lose exactly its rows.
+
+**Two mistakes have no error at all.** A rewritten description and a wrong "read only" mark change nothing in your code. They change what the model does, and when the application asks the user. Only the contract test sees them.
+
+## Call the server like a real client
+
+The SDK lets you connect a real client to your server inside one process. The client believes it speaks HTTP. In truth, every request goes straight to your handler:
+
+```typescript
+export async function connect(factory: (caller?: AuthInfo) => McpServer, authInfo?: AuthInfo) {
+  const handler = createMcpHandler((context) => factory(context.authInfo));
+  const client = new Client({ name: 'check', version: '1.0.0' }, { versionNegotiation: { mode: 'auto' } });
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL('http://test.local/mcp'), {
+      fetch: (url, init) => handler.fetch(new Request(url, init), { authInfo }),
+    }),
+  );
+  return {
+    client,
+    call: (name: string, args = {}) => client.callTool({ name, arguments: args }),
+    close: async () => {
+      await client.close();
+      await handler.close();
+    },
+  };
+}
+```
+
+This is better than calling your tool functions directly. The arguments pass the schema, the result is checked against the output schema, and errors arrive in the form the model would see.
+
+You will also find examples with `InMemoryTransport`. It still works, but the documentation says that it connects only clients of the older protocol. Use the version above for a new server.
+
+## File 1: the contract
+
+Your tool definitions are an interface, and the model is the user. This test compares them with a saved copy:
+
+```typescript
+test('the tool definitions are the reviewed ones', async () => {
+  const { client, close } = await connect(() => buildServer('anna'));
+  const { tools } = await client.listTools();
+  await close();
+  assert.equal(`${JSON.stringify(tools, null, 2)}\n`, readFileSync(FILE, 'utf8'));
+});
+```
+
+The copy, `tools.snapshot.json`, is part of the repository. When someone changes a description, the difference shows up in the pull request, and a person reads it.
+
+Snapshot tests have a bad name, because people update them without looking. This one is small and changes rarely. And every line in it goes to the model, so every line is worth a look.
+
+It has a second use. If you connect to servers of others, save their definitions in the same way. A description that changes overnight is a known attack, and I used the same idea in the [gate for the OWASP Agentic Top 10](/blog/owasp-agentic-top-10-policy-gate).
+
+## File 2: the behaviour
+
+Five tests cover the three tools. I don't test that a tool returns something. I test the promises that would hurt if they broke:
+
+- **Pages contain every order once.** Follow the cursor to the end and count. This finds the classic mistake at the border between two pages.
+- **An order of another customer looks like a missing one.** Same text, same form.
+- **Internal fields never leave the server.** Search the whole answer for words that must not be there.
+- **A wrong call says what to do next.** The error names the wrong argument or the tool that helps.
+- **A refund works once.** The second call returns the same result and changes nothing.
+
+The third test is the cheapest and one of the best:
+
+```typescript
+test('internal fields never leave the server', async () => {
+  const answers = [await shop.call('search_orders', {}), await shop.call('get_order', { id: 'ORD-1001' })];
+  assert.doesNotMatch(JSON.stringify(answers), /margin|supplier|"customer"/);
+});
+```
+
+It checks the text and the structured part together. When I put the internal note into the answer, this was the only test in the whole set that noticed.
+
+One more habit: **a tool error isn't an exception.** The call succeeds and the result has `isError: true`. A test that only waits for an exception passes on every failure.
+
+## File 3: the access rights
+
+This file sends the nine tokens from part 2 and expects 200, 401 or 403. Then it checks three more things: a request without a token gets the address of the login document, a refund needs the write scope, and the customer comes from the token.
+
+The tokens come from a fake login service with its own keys, created when the tests start. No account is needed, and nothing expires on a Sunday.
+
+**Check that the wrong ones are refused.** With the audience check removed, every test that used a good token still passed. A test set that contains only good tokens proves that people can log in. It says nothing about who else can.
+
+## File 4: the real process
+
+A test inside one process can't see problems with stdin and stdout. So one test starts the real program, once as an old client and once as a new one:
+
+```typescript
+await client.connect(new StdioClientTransport({ command: 'node', args: ['src/stdio.ts'], env, stderr: 'ignore' }));
+const result = await client.callTool({ name: 'get_order', arguments: { id: 'ORD-1001' } }, { timeout: 3000 });
+```
+
+It found the text on stdout, which the other three can't find. It also finds a missing file, a wrong path and a forgotten environment variable. Set a short timeout, because these mistakes show up as silence.
+
+## One check in CI without test code
+
+The MCP Inspector runs on the command line, so it can check a server that you didn't write:
+
+```bash
+npx @modelcontextprotocol/inspector --cli -e SHOP_CUSTOMER=anna node src/stdio.ts \
+  --protocol-era modern --method tools/list --strict
+```
+
+`--strict` checks if your schemas work in different clients, and ends with exit code 6 if there is a serious problem. Run it twice, with `modern` and `legacy`. My server passed both.
+
+## Which changes break old clients
+
+A client keeps your tool list for a while. If you change a tool in the meantime, the model calls the old version. I changed a tool in four ways and made the old call each time:
+
+| Change | What the old call gets |
+|---|---|
+| Optional argument added | It works |
+| Required argument added | Tool error: `format` expected a string |
+| Argument renamed | Tool error that names both the new and the old argument |
+| Tool renamed | Protocol error: `Tool export not found` |
+
+**The first three are safe or can repair themselves.** A tool error goes to the model, and the message says what is missing. The model can call again.
+
+**A renamed tool is different.** The client gets a protocol error, and it depends on the application if the model ever sees a reason.
+
+So the rules are simple. Add optional arguments freely. For everything else, add a new tool next to the old one, and let the old one answer for some time. If it can't do the work any more, let it return an error that names the new tool.
+
+The version of the protocol is a separate thing. My server got a request with a version from the future and answered with HTTP 400, code -32022 and a list of versions it knows. The SDK does this for you. If you wrote your own server, test it, because [the 2026 version changed a lot](/blog/mcp-2026-07-28-stateless-spec-migration-guide).
+
+## Test your tests
+
+The table at the top came from a script of about 40 lines. It copies the project, makes one replacement in the source, runs the four files and writes down who complained. Twelve mistakes took less than 40 seconds.
+
+I recommend this to anyone who lets an AI assistant write tests. Generated tests look complete, and nearly all of them pass. The question is if they can fail. **Break the code in a way that would really hurt, and see if anyone notices.**
+
+## What these tests don't cover
+
+They don't tell you if a model picks the right tool. For that you need a real model, a list of tasks, and many runs, because the answers differ. That costs money on every run, so I would do it when a description changes, not on every commit.
+
+They also don't test the services behind your server. The orders here are generated in memory. If your tools call a database, add the failures: slow, down and empty. The post on [fail open and fail closed](/blog/fail-open-vs-fail-closed-ai-guardrails) shows how much can go wrong there.
+
+The server, all tests and the script are in the [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/mcp-server). Run `npm install` and `npm test`.
+
+---
+
+## References
+
+### Sources
+
+- [MCP TypeScript SDK: testing](https://ts.sdk.modelcontextprotocol.io/v2/testing): a client and a server in one process
+- [MCP TypeScript SDK: protocol versions](https://ts.sdk.modelcontextprotocol.io/v2/protocol-versions): old and new clients
+- [MCP Inspector on the command line](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/cli): methods and exit codes
+- [MCP versioning](https://modelcontextprotocol.io/docs/2026-07-28/learn/versioning): how versions are negotiated
+
+### Further Reading
+
+- [How to Build an MCP Server in TypeScript](/blog/build-mcp-server-typescript): part 1 of this series
+- [MCP OAuth](/blog/mcp-oauth-server-authentication): part 2 of this series
+
+---
+
+~Seb 👊

@@ -1,0 +1,223 @@
+---
+title: 'MCP OAuth: Protect Your Server and Test It With Nine Tokens'
+date: '2026-12-28'
+category: 'AI'
+tags: ['mcp', 'oauth', 'security', 'typescript', 'ai-agents']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'MCP OAuth in plain words, with working code. A server that checks only the signature let in four of eight bad tokens. See which checks stop each one.'
+---
+
+MCP OAuth means that your MCP server accepts a request only with a token from a login service you trust. Your server doesn't log anyone in and doesn't issue tokens. It checks them, and that is the part where mistakes happen.
+
+I sent nine tokens to two servers: one good token and eight bad ones. The first server checked the signature, as many first versions do. It let in four of the eight bad tokens, including one that was meant for a calendar service.
+
+This is part 2 of a three-part series. It uses the server from part 1, [how to build an MCP server in TypeScript](/blog/build-mcp-server-typescript). Part 3 covers [testing](/blog/test-mcp-server).
+
+## Do you need OAuth?
+
+| Your server | What to use |
+|---|---|
+| Runs on the user's machine with stdio | No OAuth. Take keys from the environment |
+| Runs on the internet, for people | OAuth, with a login in the browser |
+| Runs on the internet, for one job or service | OAuth without a user (client credentials) |
+| Public data, no accounts | Nothing, but limit the number of requests |
+
+The first row isn't my opinion. The specification says that stdio servers should not use this flow. Authorization is also optional for HTTP servers. If you do it, there are rules.
+
+## Who does what
+
+Three parties take part, and the names are the confusing part:
+
+- **MCP client:** the AI application. It gets a token and sends it with every request.
+- **Authorization server:** the login service, such as Auth0, Keycloak or your company login. It knows the users and issues tokens.
+- **MCP server:** your code. OAuth calls it a *resource server*. It checks tokens and serves data.
+
+**Don't build the login service yourself.** The older version of the TypeScript SDK had helpers for it. In version 2 they are frozen in a separate package for old projects, and the documentation tells you to use a dedicated identity provider.
+
+## How the client finds the login
+
+The user enters one address, the one of your server. Everything else is discovered. I let the SDK client connect with a fake login service and printed each request:
+
+```text
+401 POST orders.test/mcp                                          no token
+200 GET  orders.test/.well-known/oauth-protected-resource/mcp     who issues tokens?
+200 GET  login.test/.well-known/oauth-authorization-server        where do I get one?
+200 POST login.test/token   resource=https://orders.test/mcp scope=orders:read
+200 POST orders.test/mcp                                          connected
+200 POST orders.test/mcp                                          tool call
+```
+
+The first answer is the important one. Your server says no, and says where to continue:
+
+```http
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer error="invalid_token", scope="orders:read",
+  resource_metadata="https://orders.test/.well-known/oauth-protected-resource/mcp"
+```
+
+Behind that address is a small public document:
+
+```json
+{
+  "resource": "https://orders.test/mcp",
+  "authorization_servers": ["https://login.test"],
+  "scopes_supported": ["orders:read"]
+}
+```
+
+This run was a job without a user. With a person, the client opens the browser between the third and the fourth step. Your server sees no difference.
+
+**Look at `resource` in the token request.** The client tells the login service which server the token is for. The login service writes it into the token as the audience. That one field decides most of what follows.
+
+## The code
+
+The SDK brings the gate. You bring one function that checks a token:
+
+```typescript
+export function createVerifier({ resource, oauthMetadata, keys }: AuthSettings) {
+  return async function verifyAccessToken(token: string): Promise<AuthInfo> {
+    try {
+      const { payload } = await jwtVerify(token, keys, {
+        issuer: oauthMetadata.issuer,
+        algorithms: ['ES256'],
+        requiredClaims: ['sub', 'exp', 'aud'],
+      });
+      const meant = [payload.aud ?? []].flat().includes(resource.href);
+      return {
+        token,
+        clientId: payload.sub!,
+        scopes: String(payload.scope ?? '').split(' ').filter(Boolean),
+        expiresAt: payload.exp,
+        resource: meant ? resource : undefined,
+      };
+    } catch {
+      throw new OAuthError(OAuthErrorCode.InvalidToken, 'Token rejected');
+    }
+  };
+}
+```
+
+`jwtVerify` comes from the `jose` package. The gate uses this function and compares the result with your settings:
+
+```typescript
+const gate = requireBearerAuth({
+  verifier: { verifyAccessToken: createVerifier(settings) },
+  requiredScopes: ['orders:read'],
+  expectedResource: resource,
+  resourceMetadataUrl: metadataUrl,
+});
+const handler = createMcpHandler(({ authInfo }) => {
+  if (!authInfo) throw new Error('The gate has to run first');
+  return buildServer(authInfo.clientId);
+});
+
+return async function fetch(request: Request): Promise<Response> {
+  const metadata = oauthMetadataResponse(request, { oauthMetadata, resourceServerUrl: resource });
+  if (metadata) return metadata;
+  const auth = await gate(request);
+  return auth instanceof Response ? auth : handler.fetch(request, { authInfo: auth });
+};
+```
+
+The order is the whole point. The public document comes first, then the gate, then the MCP server. The MCP handler itself never looks at a token. If you forget the gate, it serves everybody.
+
+`buildServer` gets the customer from the token. The model never chooses whose data it reads.
+
+## Nine tokens against two servers
+
+The first server verifies the signature with the keys of the login service, and nothing else. The second is the code above. A bad token should get 401, or 403 if it is valid but not allowed to do this.
+
+| Token | Signature only | Full check |
+|---|---|---|
+| Good token | 200 | 200 |
+| Expired yesterday | 401 | 401 |
+| Signed by somebody else | 401 | 401 |
+| Not signed at all | 401 | 401 |
+| Without an expiry date | 401 | 401 |
+| From another issuer with the same keys | **200** | 401 |
+| Issued for another service | **200** | 401 |
+| Issued for no service | **200** | 401 |
+| Without the `orders:read` scope | **200** | 403 |
+
+The four that got through all have a valid signature. That is why this mistake is easy to miss: every test with a forged token passes.
+
+**Issued for another service.** Your company has one login and twenty services. An employee gets a token for the calendar. If your server accepts it, so does every other service with the same mistake, and one leaked calendar token opens the orders. The specification is strict here: a server must accept only tokens that were issued for it.
+
+**From another issuer with the same keys.** Some login services sign for several customers or realms with the same keys. Then a signature proves only that somebody at that service issued the token. Compare the issuer with the one you expect.
+
+**The SDK helps, if you let it.** It rejected the token without an expiry date by itself. It compares the audience only when you set `expectedResource`, and without that option nothing is compared. If you use the Express package, the documentation warns that version 2.0.1 doesn't pass the option on, so upgrade both packages together.
+
+## A different right for dangerous tools
+
+Reading orders and refunding them shouldn't need the same right. The gate asks for `orders:read`. The refund tool asks for more:
+
+```typescript
+server.registerTool('refund_order', {
+  description: 'Refunds a shipped order in full. This cannot be undone.',
+  inputSchema: z.strictObject({ id: z.string().regex(/^ORD-\d+$/) }),
+  scopeChallenge: requireScopes('orders:write'),
+}, refund);
+```
+
+With a read token, the call ends before your code runs:
+
+```http
+HTTP/1.1 403 Forbidden
+WWW-Authenticate: Bearer error="insufficient_scope", scope="orders:write", ...
+```
+
+The client can now ask the user for that one extra right. So **ask for little at the start.** A user who only wants to see orders never has to approve refunds.
+
+Two details. The tool stays visible in the list, even for users who may not call it. And over stdio there is no token, so nothing is checked there: the refund worked in my test without any scope.
+
+## A valid token isn't permission for everything
+
+Scopes say what kind of action is allowed. They don't say on which data. Anna has a good token with the right scope and asks for order 1002, which belongs to Ben.
+
+The gate lets her in, and it should. The tool has to say no. My server answers "No order ORD-1002 for this customer", the same text as for an order that doesn't exist. A different message would tell her that the order is real.
+
+**Every tool filters by the person in the token.** I do it in one place, at the start of `buildServer`, so a new tool can't forget it.
+
+## Don't pass the token on
+
+Your server often calls another API behind it. It is tempting to forward the token you received. The specification forbids it, and the security guide calls it token passthrough.
+
+The reason is the audience again. The token was issued for your server. If the next API accepts it, that API has the mistake from the table above. Get a separate token for the second service, with only the rights your server needs there.
+
+## Checklist
+
+1. Signature, with a fixed list of algorithms.
+2. Issuer equals the one login service you trust.
+3. Audience equals the address of this server, with `expectedResource` set.
+4. An expiry date is present and in the future.
+5. A small scope for the server, a separate one for each dangerous tool.
+6. Every tool filters by the user in the token.
+7. The Host header is checked. Part 1 shows [what happens without it](/blog/build-mcp-server-typescript).
+8. Tokens don't appear in logs or in web addresses.
+
+The first five are in the table, so you can test them in a minute with fake tokens. The script is in the [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/mcp-server) and needs no network and no account.
+
+For the wider picture, see the [NSA guide to MCP hardening](/blog/nsa-mcp-hardening-ai-agent-security-guide), and [what the 2026 protocol changed](/blog/mcp-2026-07-28-stateless-spec-migration-guide) on the client side.
+
+---
+
+## References
+
+### Sources
+
+- [MCP specification: authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization): the rules for clients and servers
+- [MCP security best practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices): token passthrough and other attacks
+- [MCP TypeScript SDK: authorization](https://ts.sdk.modelcontextprotocol.io/v2/serving/authorization): the gate, scopes and metadata
+- [RFC 9728](https://datatracker.ietf.org/doc/html/rfc9728): protected resource metadata
+- [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707.html): the resource parameter
+
+### Further Reading
+
+- [How to Build an MCP Server in TypeScript](/blog/build-mcp-server-typescript): part 1 of this series
+- [How to Test an MCP Server](/blog/test-mcp-server): part 3 of this series
+
+---
+
+~Seb 👊
