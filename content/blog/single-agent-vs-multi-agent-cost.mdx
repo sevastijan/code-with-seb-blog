@@ -1,0 +1,181 @@
+---
+title: 'Single Agent vs Multi-Agent: When Does a Split Pay Off?'
+date: '2026-12-28'
+category: 'AI'
+tags: ['multi-agent-systems', 'ai-agents', 'llm-cost', 'prompt-caching', 'orchestration']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Single agent vs multi-agent as a cost calculation: with a prompt cache, three specialists beat one agent only after 18 steps, and there is a cheaper option.'
+---
+
+For the same work, one agent is cheaper for short tasks and three specialists are cheaper for long ones. In my calculation the break-even is at about 6 tool calls without a prompt cache and at about 18 with one. But a third option, one agent that drops old tool results, costs about the same as the split or less when a cache is on.
+
+This is part 2 of a 2-part series. Part 1 measures [what gets lost when one agent hands a task to another](/blog/multi-agent-handover-what-gets-lost).
+
+## Where the tokens of an agent go
+
+A model has no memory between calls. Every call of an agent sends the instructions, the tool descriptions and the whole history again. With 12 tool calls, the first tool result is sent 12 times.
+
+So the cost of one long run grows faster than the number of steps:
+
+| Tool calls | Tokens read by one agent |
+| --- | --- |
+| 12 | 91,000 |
+| 36 | 640,840 |
+
+Three times more steps, seven times more tokens.
+
+A split changes this. Three specialists with 12 steps each, instead of one agent with 36, have three short histories instead of one long one. In exchange you pay for things that a single agent does not need:
+
+- a supervisor, which has its own instructions and its own calls,
+- a handover text for each specialist, written at the output price,
+- a report from each specialist,
+- the shared context, sent to each specialist again.
+
+## What I calculated
+
+This is a calculation, not a test with a model. I assume that both designs make the same tool calls and get the same results, because I want to see only the price of the structure.
+
+| Part | Tokens |
+| --- | --- |
+| Instructions of an agent | 400 |
+| One tool description | 120, 12 tools in total |
+| A tool call written by the model | 60 |
+| A tool result | 800 |
+| Instructions of the supervisor | 600 |
+| Handover to a specialist | 150 |
+| Report of a specialist, final answer | 200 |
+
+Each of the three specialists gets a third of the tools and a third of the steps. The supervisor calls them one after another.
+
+An output token costs 5 times as much as an input token. With a cache, a new token costs 1.25 of the input price and a repeated one 0.10. These are the ratios from [Anthropic's prompt caching documentation](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) for the five-minute cache. Your provider may have others.
+
+The core is one function:
+
+```python
+def run(base, rounds, seen=0):
+    """One loop. `rounds` lists (written, added result) per call."""
+    history, plain, cached = base, 0, 0
+    for out, result in rounds:
+        plain += history + out * 5
+        cached += seen * 0.10 + (history - seen) * 1.25 + out * 5
+        seen, history = history, history + out + result
+    return plain, cached
+```
+
+## Without a cache, a split pays off early
+
+The numbers are the cost of three specialists divided by the cost of one agent. Below 1.00 the split is cheaper.
+
+| Tool calls | Without cache | With cache |
+| --- | --- | --- |
+| 3 | 1.42 | 2.05 |
+| 6 | 0.88 | 1.55 |
+| 9 | 0.68 | 1.30 |
+| 12 | 0.58 | 1.15 |
+| 18 | 0.49 | 0.96 |
+| 24 | 0.44 | 0.86 |
+| 36 | 0.40 | 0.73 |
+| 60 | 0.37 | 0.60 |
+
+Without a cache, three agents already cost less at 6 tool calls. At 12 they cost 42% less.
+
+With a cache the result for 12 calls is the opposite: three agents cost 15% more. The cache removes most of the price of a long history, and the long history was the thing that the split was saving. What stays is the overhead: every new specialist starts with an empty cache and pays the higher write price.
+
+So an old calculation from a time without a cache can lead you to the wrong design. I wrote separately about [when prompt caching pays](/blog/prompt-caching-when-it-pays).
+
+## Shared context moves the break-even
+
+Often all specialists need the same thing: a policy, a customer record, a long document. Then each of them pays for it again.
+
+| Shared context | Break-even without cache | Break-even with cache |
+| --- | --- | --- |
+| 0 tokens | 6 calls | 18 calls |
+| 3,000 tokens | 9 calls | 24 calls |
+| 10,000 tokens | 12 calls | 36 calls |
+
+The size of tool results works in the other direction. With results of 3,000 tokens and no shared context, the split pays off from 12 calls even with a cache. With results of 200 tokens it needs 30.
+
+A good candidate for a specialist is therefore a part of the work that reads a lot and needs little from the others. Searching through logs fits. Answering a customer after reading the whole case does not.
+
+## The cheaper option: one agent that forgets
+
+The saving comes from short histories. You can have them without more agents.
+
+In the third variant there is one agent with all 12 tools. After each third of the work it writes a report of 200 tokens, and the program removes the tool results of that part. There is no supervisor and no handover, and the instructions stay in the cache.
+
+| Tool calls | 3 agents / one agent, with cache | One agent that forgets / one agent, with cache |
+| --- | --- | --- |
+| 6 | 1.55 | 1.16 |
+| 12 | 1.15 | 0.97 |
+| 18 | 0.96 | 0.87 |
+| 24 | 0.86 | 0.80 |
+| 36 | 0.73 | 0.71 |
+| 60 | 0.60 | 0.60 |
+
+With a cache, the agent that forgets is cheaper than three specialists up to 36 calls and equal at 60. With 10,000 tokens of shared context the difference is larger: at 24 calls it costs 0.89 of the plain agent, and three specialists cost 1.16.
+
+Without a cache, three specialists are a little cheaper from 6 calls on, for example 0.58 against 0.66 at 12 calls, because each of them carries fewer tool descriptions.
+
+There is a price here too. A report can lose a fact in the same way as a handover. But the program still has the removed results, so the agent can read one of them again. More about this in [what to remove from a full context window](/blog/llm-context-window-full-what-to-remove).
+
+## How many specialists?
+
+More agents mean shorter histories and more overhead. For no shared context:
+
+| Specialists | 12 calls, with cache | 36 calls, with cache |
+| --- | --- | --- |
+| 2 | 1.09 | 0.79 |
+| 3 | 1.15 | 0.73 |
+| 4 | 1.23 | 0.71 |
+| 6 | 1.43 | 0.72 |
+| 12 | 2.11 | 0.85 |
+
+At 36 calls the best number is four, but two to six are close. One agent for each tool is the worst choice in both columns.
+
+## What a split gives you besides cost
+
+Cost is only one reason, and often not the best one.
+
+- **Time.** With 12 tool calls one agent makes 13 model calls one after another. Three specialists that run at the same time need 7 in a row: one call of the supervisor, five of a specialist and the final answer. Only parallel work gives you this. In sequence, the split makes 19 calls.
+- **Permissions.** A specialist that reads e-mails does not need the tool that sends money. See [how to give an agent the least privilege it needs](/blog/least-privilege-ai-agent-tools).
+- **A cheaper model for simple parts.** My calculation uses one price for all agents. If the specialists can run on a model at a fifth of the price, the result changes much more than by any number in these tables.
+
+## Why published numbers are higher
+
+Anthropic writes that multi-agent systems [typically use 3 to 10 times more tokens](https://claude.com/resources/articles/building-multi-agent-systems-when-and-how-to-use-them) than one agent for equivalent tasks. In my calculation three specialists cost at most 2.4 times as much, for 3 tool calls with 10,000 tokens of shared context and a cache.
+
+Both can be right. I compare the same tool calls. Real specialists do more work than one agent: they read the same file twice, check what another one has checked, and explain more in their reports. My numbers are the cost of the structure alone, so treat them as the lower limit. Measure the rest on your own tasks. [Multi-agent systems in production](/blog/multi-agent-systems-production-three-patterns-guide) describes which tasks gained from a split in published tests, and [agent design patterns](/blog/ai-agent-design-patterns-cost) measures a planner and a reviewer.
+
+## Limits of this calculation
+
+- The sizes are my assumptions. Put your own into the script, because the break-even depends on them.
+- It says nothing about the quality of answers. A specialist with 4 tools may choose better than an agent with 12, and I did not test that here.
+- The cache is ideal: every repeated token is a hit. Real caches have a minimum length and expire.
+- I do not model specialists that share one cached prefix. If the shared document comes first and is identical, the second specialist can read it at the low price, and the break-even moves down.
+
+The script with all tables is in [labs/multi-agent](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/multi-agent).
+
+## The short version
+
+- Without a cache, three specialists are cheaper than one agent from about 6 tool calls. With a cache, from about 18.
+- Each 1,000 tokens that all agents need move this point further.
+- With a cache, one agent that drops old results is as cheap as a split or cheaper, and it needs no supervisor.
+- Split for parallel work, permissions or a cheaper model. Do not split only to save tokens.
+
+## References
+
+### Sources
+
+- [Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) - Anthropic documentation, write and read prices of the cache
+- [When to use multi-agent systems](https://claude.com/resources/articles/building-multi-agent-systems-when-and-how-to-use-them) - Anthropic, the 3 to 10 times figure
+
+### Further Reading
+
+- [How we built our multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system) - Anthropic
+- [Towards a Science of Scaling Agent Systems](https://arxiv.org/abs/2512.08296) - a controlled comparison of single and multi-agent systems
+
+---
+
+~Seb 👊

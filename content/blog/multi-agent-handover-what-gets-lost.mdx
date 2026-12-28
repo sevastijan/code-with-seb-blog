@@ -1,0 +1,199 @@
+---
+title: 'Multi-Agent Handover: Which Facts Survive?'
+date: '2026-12-28'
+category: 'AI'
+tags: ['multi-agent-systems', 'ai-agents', 'context-engineering', 'orchestration', 'testing']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'I measured a multi-agent handover on 40 support chats: which facts survive when a model writes the task for the next agent, and how a fixed record keeps them.'
+---
+
+In my test of a multi-agent handover, a model wrote the task for the next agent as free text and kept 36% to 54% of the facts. With a list of fields to fill in, it kept 93% to 99%. After two more handovers part of that was lost again. The safest version is a record that a model fills once and code passes on.
+
+This is part 1 of a 2-part series. Part 2 calculates [when several agents cost less than one](/blog/single-agent-vs-multi-agent-cost).
+
+## Why the handover is the weak point
+
+When an agent gives work to a specialist, the specialist usually starts with an empty history. It sees its own instructions and the text that the first agent wrote for it. It cannot see the conversation.
+
+So this text decides what the specialist knows. If the first agent leaves out the deadline, nobody after it can find out that there was one. No error appears. The specialist does a good job with incomplete information.
+
+This is a known type of failure. The authors of [Why Do Multi-Agent LLM Systems Fail?](https://arxiv.org/abs/2503.13657) studied more than 1,600 traces from 7 frameworks and found 14 types of failure in 3 groups. One of the groups is misalignment between agents.
+
+I wanted to see how many facts are lost, and which ones.
+
+## The test
+
+I generated 40 support chats. Each one is about 176 tokens long and contains six facts that the specialist needs:
+
+| Fact | What the customer says |
+| --- | --- |
+| Order number | a number with five digits |
+| Right amount | the first amount was wrong, the customer corrects it |
+| Deadline | the customer travels on a given day |
+| No voucher | "No voucher, please. I want my money back." |
+| Do not call | "Please do not call me. Write me an email." |
+| Photos were sent | two photos, yesterday |
+
+A model writes a handover for the next agent. That agent cannot solve the case and passes it on, so it writes a new handover from the text it got. This happens three times. Then code checks which facts are still in the text.
+
+I used two small open models on my own CPU: Qwen2.5 1.5B and Qwen2.5 3B, always with the most probable answer. I expect large models to lose less. The small ones make the pattern easy to see, and anyone can repeat the test without a key.
+
+I compared two instructions for the first handover:
+
+- **Free text:** "Write a short task for the specialist who solves the case. The specialist cannot see the chat."
+- **Fixed fields:** the same information, plus a list of lines to fill in: order number, amount, what the customer refuses, deadline, contact, what was already done.
+
+## The first handover
+
+Cases out of 40 in which the fact is still there, after one handover:
+
+| Fact | 1.5B, free text | 1.5B, fixed fields | 3B, free text | 3B, fixed fields |
+| --- | --- | --- | --- | --- |
+| Order number | 9 | 40 | 11 | 40 |
+| Right amount | 23 | 39 | 14 | 40 |
+| Deadline | 11 | 40 | 36 | 40 |
+| No voucher | 14 | 27 | 1 | 40 |
+| Do not call | 20 | 40 | 28 | 40 |
+| Photos were sent | 10 | 38 | 39 | 37 |
+| **All facts, of 240** | **87** | **224** | **129** | **237** |
+| Cases with all six facts | 0 | 25 | 1 | 37 |
+
+The instruction said that the specialist cannot see the chat. It did not help much. In free text, the larger model left out the order number in 29 of 40 cases. It wrote "review the customer's order details" instead, as if the next agent could open them.
+
+The refusal of a voucher had the worst result with the larger model: it is in 1 of 40 texts. The model wrote "process the refund", which is correct, but it did not say that the customer had already said no to the alternative.
+
+The smaller model sometimes turned the refusal around. One of its texts says: "Could you please provide me with a voucher as promised?"
+
+A list of fields nearly solves the first handover. It costs nothing extra: the texts were shorter, 100 tokens against 138 for the smaller model, and 101 against 113 for the larger one.
+
+## The second and third handover
+
+Facts that are still in the text, out of 240 (40 chats with 6 facts):
+
+| Model and way | After 1 | After 2 | After 3 | Complete cases after 3 |
+| --- | --- | --- | --- | --- |
+| 1.5B, free text | 87 | 34 | 35 | 0 |
+| 1.5B, fixed fields | 224 | 159 | 72 | 0 |
+| 3B, free text | 129 | 117 | 114 | 0 |
+| 3B, fixed fields | 237 | 222 | 206 | 14 |
+
+With fixed fields, the second and third agent got a clear order: "Keep the same lines with all their values." The smaller model often did not follow it and wrote a letter or a list of steps. After three handovers it had kept 30% of the facts. The larger model kept 86%, but only 14 of 40 cases were still complete, down from 37.
+
+Most of its losses were in one field. "Photos were sent" went from 37 to 19. So a later agent asks the customer for photos that they have already sent.
+
+A lost fact is not the worst result. In one case the first agent wrote correctly that the customer wants 138 EUR back and refuses a voucher. The next one wrote: "They have received a refund of 138 EUR but do not accept a voucher." A request became something that has already happened. My check counts the amount as kept, because the number is there. The next agent may close the case.
+
+## Is a summary at least cheaper?
+
+Less than I expected. The whole chat has 176 tokens. The handovers of the 1.5B model had 138 tokens as free text and 100 with fields.
+
+A written token usually costs about five times as much as a read one, and the handover must be written first. The specialist then reads it in every call. Without a cache, for a specialist that makes `n` calls:
+
+- forwarding the chat costs `chat × n`,
+- a handover costs `handover × 5 + handover × n`.
+
+With a handover of 100 tokens and five calls, both cost the same when the chat has 200 tokens. For a shorter chat, forward all of it: it costs less and loses nothing.
+
+| Calls of the specialist | Chat length where a 100-token handover starts to pay |
+| --- | --- |
+| 1 | 600 tokens |
+| 2 | 350 tokens |
+| 5 | 200 tokens |
+| 10 | 150 tokens |
+
+A long chat with large tool results is different, and there a handover makes sense. But then keep the original somewhere and give the specialist a tool to read it.
+
+## Let the model write the facts once
+
+The result with fixed fields shows two separate things. The fields help the model to notice the facts. But each time another model writes the text again, more facts disappear, even if you ask it to keep all lines.
+
+So the second writing should not happen. The first agent fills a record, the program checks it and passes it on, and a later agent can only add a note.
+
+```python
+@dataclass(frozen=True)
+class Case:
+    """Facts of one case. The first agent fills it, the program passes it on unchanged."""
+
+    order_number: str
+    amount_eur: str
+    deadline: str
+    refuses: str
+    contact: str
+    already_done: str
+    notes: tuple[str, ...] = ()
+
+
+def problems(case, chat):
+    """Returns empty fields and values that do not occur in the chat."""
+    empty = [f"{f.name} is empty" for f in fields(case)
+             if f.name != "notes" and not getattr(case, f.name).strip()]
+    exact = ("order_number", "amount_eur", "deadline")
+    invented = [f"{name} is not in the chat" for name in exact
+                if getattr(case, name)
+                and not re.search(rf"(?<!\w){re.escape(getattr(case, name))}(?!\w)", chat)]
+    return empty + invented
+
+
+def add_note(case, agent, text):
+    """The only change that a later agent can make."""
+    return replace(case, notes=case.notes + (f"{agent}: {text}",))
+```
+
+I tried the check on five records:
+
+| Record | Result |
+| --- | --- |
+| Correct | no problems |
+| Two digits of the order number swapped | "order_number is not in the chat" |
+| Empty deadline and empty refusals | both reported |
+| The amount from before the correction | no problems, the check misses it |
+| After three handovers with notes | the facts are the same as at the start |
+
+The fourth row is the limit of a simple check. The old amount is in the chat, so it looks correct. For money, let the specialist read the original message or ask the customer to confirm.
+
+An empty field is useful here. In free text you cannot see that something is missing. In a record you can stop the case and ask. If a customer gave no deadline, let the model write "none given", so that an empty field always means a mistake. To get the record from a model in a reliable form, use [structured output](/blog/llm-structured-output).
+
+## Rules I would take from this test
+
+1. If the chat is short, forward the chat.
+2. If it is long, fill a record once and pass it on with code.
+3. Give the specialist a way to read the original.
+4. Do not let agents retell the case to each other. If a case needs three handovers, let each agent report back to one place that holds the record.
+5. Put refusals and corrections in their own fields. In free text they were often missing.
+6. Test the handover alone. You need 40 chats and a few patterns, not a full run of the system.
+
+Which work is worth splitting at all is described in [three patterns for multi-agent systems in production](/blog/multi-agent-systems-production-three-patterns-guide).
+
+## Limits of this test
+
+- Two small models and one kind of chat, in English. Do not take my percentages for a large model. Run the script with your own.
+- All chats have the same structure and differ in the numbers, products and dates, so 40 chats are not 40 different situations.
+- Patterns in code decide if a fact is there. They accept several wordings. I looked at a sample of the misses of the smaller model and found no overlooked fact, but the patterns can miss an unusual wording, and they do not see a wrong meaning around a correct number.
+- The second and third agent got an instruction without a reason to keep each detail. A better prompt would keep more. The record does not depend on it.
+
+All scripts are in [labs/multi-agent](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/multi-agent).
+
+## The short version
+
+- A handover in free text lost about half of the facts or more at the first step, with both small models.
+- A list of fields kept 93% to 99% at the first step, and used fewer tokens.
+- Each new retelling lost more. After three, no case was complete with the smaller model, and 14 of 40 with the larger one.
+- Forward a short chat as it is. For a long one, let a model fill a record once, check it with code, and let code pass it on.
+
+## References
+
+### Sources
+
+- [Why Do Multi-Agent LLM Systems Fail?](https://arxiv.org/abs/2503.13657) - 14 types of failure from more than 1,600 traces
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/multi-agent) - the handover test, the record and the cost calculation
+- [Qwen2.5 3B Instruct](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct) - the larger of the two models
+
+### Further Reading
+
+- [How we built our multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system) - Anthropic, about writing good tasks for subagents
+
+---
+
+~Seb 👊
