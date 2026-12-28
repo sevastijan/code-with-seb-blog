@@ -31,7 +31,7 @@ def chat(model, messages, repeat=0, **options):
     """Send one chat request.
 
     Returns a dict with text, message, finish, prompt_tokens, completion_tokens,
-    cost and seconds. `repeat` separates several samples of the same request.
+    cached_tokens, cache_write_tokens, cost and seconds. `repeat` separates several samples of the same request.
     """
     global spent
     body = {"model": model, "messages": messages, "usage": {"include": True}, **options}
@@ -67,6 +67,8 @@ def chat(model, messages, repeat=0, **options):
         "provider": data.get("provider"),
         "prompt_tokens": usage.get("prompt_tokens", 0),
         "completion_tokens": usage.get("completion_tokens", 0),
+        "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0,
+        "cache_write_tokens": (usage.get("prompt_tokens_details") or {}).get("cache_write_tokens") or 0,
         "cost": usage.get("cost") or 0.0,
         "seconds": seconds,
     }

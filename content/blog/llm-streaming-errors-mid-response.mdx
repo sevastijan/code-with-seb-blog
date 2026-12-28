@@ -1,0 +1,185 @@
+---
+title: 'LLM Streaming Errors: 200 OK, Then Half an Answer'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'streaming', 'error-handling', 'typescript', 'ai-sdk']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'LLM streaming errors arrive after the status 200, so a broken answer can look finished. I broke streams in five ways and tested what four common clients notice.'
+---
+
+A streamed answer is complete only when the model says why it stopped. Check the stop reason at the end of every stream, and treat everything else as an incomplete answer. The status code cannot help you, because the server sent 200 before the first word.
+
+I built a small server that breaks streams in five ways and read them with four common clients. The plain loop from many tutorials reported a finished answer in **three of five** cases. The sentence "You can return the bag within 30 days but only if the label is still on it" became "You can return the bag within 30 days but".
+
+This is part 2 of a two-part series. Part 1 measures [when prompt caching pays off](/blog/prompt-caching-when-it-pays).
+
+## Why the status code is useless here
+
+A normal request fails before the answer. You get 429 or 500, and your code reacts. A stream starts with 200, and the model writes for ten or thirty seconds. Many things can go wrong in that time, and the header is already gone.
+
+Both big APIs therefore send errors inside the stream. Claude's documentation gives the example of an [overloaded error](https://platform.claude.com/docs/en/build-with-claude/streaming), which would be a 529 without streaming. OpenRouter describes the same: [status 200, and the error as an event](https://openrouter.ai/docs/api_reference/errors-and-debugging).
+
+## Five endings, four clients
+
+The server sends nine words and then does one of these things:
+
+- **Limit:** the output limit is reached. The stream ends properly, and the reason is `length` or `max_tokens`.
+- **Error event:** the provider reports a problem and closes.
+- **Quiet end:** the connection closes in an orderly way, without a final event. A proxy between you and the provider can do this.
+- **Reset:** the connection breaks.
+- **Silence:** the connection stays open, and nothing arrives any more.
+
+This is what the application sees:
+
+| Ending | Plain `fetch` loop | OpenAI SDK | Claude SDK | AI SDK, `textStream` |
+|---|---|---|---|---|
+| Limit | **looks finished** | finished, reason `length` | finished, reason `max_tokens` | finished, reason `length` |
+| Error event | **looks finished** | throws | throws | finished, reason `error` |
+| Quiet end | **looks finished** | **looks finished**, reason empty | throws | finished, reason `error` |
+| Reset | throws | throws | throws | throws |
+| Silence | waits | waits | waits | waits |
+
+I waited three seconds in the last row. The clients have limits of their own, but they are meant for whole requests and are often minutes long.
+
+Three things surprised me:
+
+- **The OpenAI SDK does not complain about a quiet end.** The loop is over, no error, and the finish reason was never set.
+- **The Vercel AI SDK does not throw for an error event when you read `textStream`.** The error goes to `onError`, and the loop ends as if all was well. The [documentation](https://ai-sdk.dev/docs/ai-sdk-core/error-handling) shows a second stream with `error` parts for this reason.
+- **Nobody throws at the output limit.** That is correct, since it is not an error of the connection. But the text is cut in the same way.
+
+So a `try` and `catch` around the loop is not enough in any of the four.
+
+## A reader that knows the end
+
+The rule fits into one function. It accepts an answer only after a normal stop, limits the silence between two events, and saves the text it has:
+
+```typescript
+export class IncompleteAnswer extends Error {
+  constructor(readonly reason: string, readonly text: string, cause?: unknown) {
+    super(`Incomplete answer: ${reason}`, { cause });
+    this.name = 'IncompleteAnswer';
+  }
+}
+
+type Chunk = { choices: { delta?: { content?: string | null }; finish_reason?: string | null }[] };
+
+/** Passes the events on and fails when the next one takes longer than idleMs. */
+async function* withIdleLimit<T>(events: AsyncIterable<T>, idleMs: number): AsyncGenerator<T> {
+  const iterator = events[Symbol.asyncIterator]();
+  for (;;) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const silence = new Promise<never>((_, reject) => {
+      timer = setTimeout(reject, idleMs, new Error(`no event for ${idleMs} ms`));
+    });
+    const step = await Promise.race([iterator.next(), silence]).finally(() => clearTimeout(timer));
+    if (step.done) return;
+    yield step.value;
+  }
+}
+
+/** Reads an OpenAI-style stream and returns the text only after a normal stop. */
+export async function readToTheEnd(events: AsyncIterable<Chunk>, onText: (text: string) => void, idleMs = 20_000): Promise<string> {
+  let text = '';
+  let reason: string | null = null;
+  try {
+    for await (const chunk of withIdleLimit(events, idleMs)) {
+      const choice = chunk.choices[0];
+      const part = choice?.delta?.content ?? '';
+      text += part;
+      if (part) onText(part);
+      reason = choice?.finish_reason ?? reason;
+    }
+  } catch (error) {
+    throw new IncompleteAnswer(error instanceof Error ? error.message : String(error), text, error);
+  }
+  if (reason !== 'stop') throw new IncompleteAnswer(reason ?? 'no final event', text);
+  return text;
+}
+```
+
+The same server again, now with this reader: the complete answer passes, and all five broken ones throw with the reason and the nine words. After an error, also abort the request, because a silent connection stays open otherwise. If your model calls tools, accept `tool_calls` as a normal end as well.
+
+Choose the idle limit for the gap between two events, not for the whole answer. The wait for the first event is a different number and can be much longer, because the model reads or thinks first. A [circuit breaker](/blog/circuit-breaker-llm-api) should watch that one.
+
+## Do not act on half a JSON
+
+Live interfaces repair unfinished JSON to show fields early. That is fine for a screen and dangerous for an action. I took a small refund object, cut it after every character, and repaired it with the AI SDK:
+
+| Out of 119 places to cut | Count |
+|---|---|
+| `JSON.parse` accepts the text | 0 |
+| The repair returns an object | 119 |
+| The object has a wrong amount | 4 |
+| The object has a wrong order number | 6 |
+| All fields are present, and a text is cut | 33 |
+
+On the way to 12500 cents, the amount was 1, 12, 125 and 1250. All four are valid numbers. In 33 places the object would pass a schema check, although a sentence ended in the middle.
+
+**A repaired object is a picture, not data.** Execute, save or send only after the normal end of the stream. If the stream breaks, throw the object away. The same is true for the arguments of a [tool call](/blog/llm-tool-calling-descriptions).
+
+## Continue or start again?
+
+Long text costs time and money, so continuing sounds better than starting again. Claude's documentation describes how: send a user message with the partial text and [ask the model to continue from there](https://platform.claude.com/docs/en/build-with-claude/streaming). I cut 24 short explanations per model, half of them inside a word, and looked at the joint. Three small models, 72 cuts for each row:
+
+| What I sent | Clean joint | Typical problem |
+|---|---|---|
+| The text and "Continue from where you left off" | 23 of 72 | A missing space, repeated words, "...", a new start |
+| The same, plus "Write only the missing part, it is placed directly after the last character" | 45 of 72 | A missing space |
+| The strict instruction, with the text cut back to its last full sentence | 62 of 72 | A leading comma, a remark such as "I'll add the closing point now" |
+
+The last row is the best, and the reason is simple. After a full sentence your code knows that exactly one space belongs there. In the middle of a text nobody knows whether "pro" is a word or the start of "provides".
+
+The recipe:
+
+1. Cut the saved text back to the last full sentence.
+2. Send it with the strict instruction.
+3. Join with one space, and reject an answer that starts with a comma or a small letter.
+4. If it was rejected, start again from zero.
+
+The models differ a lot. Claude Haiku 5.5 had 16 clean joints of 24 in the last row, GPT-6 Luna and Mistral 5 Nano had 23 each. Test your own model before you build on this. For JSON, never continue. Start again.
+
+## What to show the user
+
+| Situation | Show | Do |
+|---|---|---|
+| Broken early, a few words | Nothing special | Start again silently, once |
+| Broken late, long text | Keep the text, mark it as unfinished | Offer "Continue" and "Try again" |
+| Output limit | The text and a note that it was shortened | Offer "Continue" |
+| Advice with conditions, such as law, money or health | Do not leave half an answer as if it were whole | Replace it or mark it clearly |
+
+The first example shows why the mark matters. "Within 30 days but" is odd enough to notice. If the stream had stopped one word earlier, "You can return the bag within 30 days" would be a perfect sentence and a wrong answer.
+
+Save the state too. A message in the database needs a field such as `complete`, with the reason. Without it, the broken answer becomes part of the history, and the model reads it as its own finished words in the next request.
+
+## Is it the network of the user?
+
+Half an answer on the screen can also come from the last part of the way, between your server and the browser. Then the model has finished, and only the user has not seen it. Generating again costs money for nothing. For this case, store the events and let the browser [pick up where it stopped](/blog/resumable-llm-stream-redis-sse).
+
+## Test it before it happens
+
+Providers rarely break a stream when you are watching, so do it yourself. The fake server has about 60 lines and imitates both formats. Point the base URL of your client at it and check three things for each ending: is the message marked as incomplete, was any action executed, and does the log contain the reason?
+
+## Limits of this test
+
+I used the `openai` package 7.82, `@anthropic-ai/sdk` 1.25 and `ai` 7.1 on 28 December 2026. Other versions and settings may behave differently, and the AI SDK has more ways to read a stream than the one I tested. The [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/stream-errors) runs without a key, so repeat it with your versions.
+
+## The short version
+
+200 means that the answer has started. Only the stop reason says that it has ended. Check it, limit the silence, mark what is incomplete, and never act on a part.
+
+## References
+
+### Sources
+- [Streaming messages, Claude documentation](https://platform.claude.com/docs/en/build-with-claude/streaming) - error events and recovery
+- [Errors and debugging, OpenRouter documentation](https://openrouter.ai/docs/api_reference/errors-and-debugging) - errors after the status 200
+- [Error handling, AI SDK documentation](https://ai-sdk.dev/docs/ai-sdk-core/error-handling) - `error` parts and `onError`
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/stream-errors) - the fake server, the clients and the guarded reader
+
+### Further Reading
+- [Server-sent events, MDN](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events) - the format behind most model streams
+
+---
+
+~Seb 👊

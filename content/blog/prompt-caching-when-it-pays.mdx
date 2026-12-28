@@ -1,0 +1,173 @@
+---
+title: 'Prompt Caching: When Does It Pay Off?'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'prompt-caching', 'cost', 'claude', 'openai']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Prompt caching saved 75% in my test, and one timestamp in the wrong place turned it into a 25% surcharge. Break-even table by requests per hour, with the code.'
+---
+
+Prompt caching pays off when the same long beginning is sent again before the cache expires. With a 5-minute cache that costs 1.25x to write and 0.1x to read, the second request already makes it cheaper. For random traffic, you need about **three requests per hour** with the same beginning.
+
+In my test, a working cache cut the bill for ten requests by 75%. A single timestamp at the start of the prompt broke the cache, and the bill was about **25% higher than without caching**.
+
+This is part 1 of a two-part series. Part 2 covers [errors in the middle of a streamed answer](/blog/llm-streaming-errors-mid-response).
+
+## What you pay for
+
+The provider keeps the work it did on the start of your prompt. The next request with exactly the same start skips that work. Three prices matter:
+
+| | Normal input | Write to cache | Read from cache |
+|---|---|---|---|
+| Claude, 5 minutes | 1.00 | 1.25 | 0.10 or less |
+| Claude, 1 hour | 1.00 | 2.00 | 0.10 or less |
+| OpenAI since GPT-5.6, 30 minutes | 1.00 | 1.25 | 0.10 |
+
+The numbers are multiples of the normal input price, from the [Claude](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) and [OpenAI](https://developers.openai.com/api/docs/guides/prompt-caching) documentation. Some newer Claude models read for even less: 0.05 for Sonnet 5.6 and Opus 5.6. The output price does not change at all.
+
+There is a minimum length. The newest Claude models cache from 512 tokens, some older ones from 1,024 or 4,096. OpenAI starts at 1,024. If your prompt is shorter, nothing is cached, and **you get no error**.
+
+## What breaks the cache
+
+I sent ten different questions about the same shop handbook, one after another, and moved one small thing each time. The handbook has about 5,700 tokens for Claude Haiku 5.5 and 4,200 for GPT-6 Luna.
+
+| Prompt | Hits | Haiku 5.5, USD | GPT-6 Luna, USD |
+|---|---|---|---|
+| No caching | 0 of 10 | 0.0058 | 0.0043 |
+| Same start every time | 9 of 10 | **0.0015** | **0.0010** |
+| Current time next to the question | 9 of 10 | 0.0015 | 0.0010 |
+| Current time in the first line | 0 of 10 | 0.0072 | 0.0053 |
+| Customer name after the first sentence | 0 of 10 | 0.0073 | 0.0053 |
+| Same rules in random order | 0 of 10 | 0.0072 | 0.0053 |
+
+The cache compares from the first character. One different character ends the match, and everything after it is new. The model gets the same information in all six rows, but the last three pay for writing a cache that nobody reads.
+
+The random order is the sneaky one. It happens when rules come from a database without `ORDER BY`, when a `Set` is turned into text, or when tools are registered in a changing order.
+
+## The order of a prompt that can be cached
+
+Sort the parts by how often they change:
+
+1. Tool definitions
+2. Fixed instructions
+3. Long documents
+4. Conversation so far
+5. Facts about this request: time, customer name, language
+6. The question
+
+Tools stand first for a reason: Claude processes tools, then the system prompt, then messages. If you change one tool, the whole cache is gone.
+
+```typescript
+import Anthropic from '@anthropic-ai/sdk';
+
+const client = new Anthropic();
+
+/** Asks one question about a handbook that stays the same between requests. */
+export async function askHandbook(handbook: string, customer: string, question: string) {
+  const reply = await client.messages.create({
+    model: 'claude-haiku-5-5',
+    max_tokens: 500,
+    system: [
+      // Everything up to this mark must be identical in each request.
+      { type: 'text', text: handbook, cache_control: { type: 'ephemeral' } },
+    ],
+    messages: [
+      { role: 'user', content: `Time: ${new Date().toISOString()}\nCustomer: ${customer}\n\n${question}` },
+    ],
+  });
+  const { input_tokens, cache_creation_input_tokens, cache_read_input_tokens } = reply.usage;
+  console.log({ input_tokens, cache_creation_input_tokens, cache_read_input_tokens });
+  return reply;
+}
+```
+
+For one hour instead of five minutes, use `cache_control: { type: 'ephemeral', ttl: '1h' }`. OpenAI writes the cache automatically, so there the order of the prompt is most of the work.
+
+## Break-even by number of requests
+
+If all requests arrive before the cache expires, the calculation is short. The first request pays the write price, and all others pay 0.10:
+
+| Requests | No cache | Write at 1.25 | Write at 2.00 |
+|---|---|---|---|
+| 1 | 1.00 | 1.25 | 2.00 |
+| 2 | 2.00 | **1.35** | 2.10 |
+| 3 | 3.00 | 1.45 | **2.20** |
+| 10 | 10.00 | 2.15 | 2.90 |
+
+So the 5-minute cache pays from the second request and the 1-hour cache from the third.
+
+## Break-even by traffic
+
+Real requests do not arrive in a neat row. I calculated the average price of the shared part for requests that arrive at random. 1.00 means the price without caching:
+
+| Requests per hour | Claude, 5 minutes | OpenAI, 30 minutes | Claude, 1 hour |
+|---|---|---|---|
+| 0.5 | 1.20 | 1.00 | 1.25 |
+| 1 | 1.16 | 0.80 | 0.80 |
+| 2 | 1.07 | 0.52 | 0.36 |
+| 3 | 1.00 | 0.36 | 0.19 |
+| 5 | 0.86 | 0.19 | 0.11 |
+| 10 | 0.60 | 0.11 | 0.10 |
+| 60 | 0.11 | 0.10 | 0.10 |
+
+Two things follow:
+
+- **An internal tool with one question per hour loses money with the 5-minute cache.** It pays 16% more for the shared part.
+- **The 1-hour cache is often the better default for quiet traffic.** Each read renews the time for free, so three requests per hour are enough to keep it alive most of the time.
+
+Count only requests with the *same* beginning. A thousand customers with a thousand different documents are a thousand separate rows in this table. The calculation also uses a read price of 0.10, so models with cheaper reads look a little better.
+
+## Chats are different
+
+In a chat, the beginning grows. Each turn reads the old part and writes the new one. While the user is active, five minutes are usually enough, and the write is cheap because it covers only the last turn.
+
+With the 1-hour cache, every new turn is written at 2.00. Choose it when users often pause for more than five minutes, and the history is long. How fast a history grows is a topic of its own, and the [cost estimation guide](/blog/llm-cost-estimation) has the formula.
+
+One conflict is easy to miss: if you remove old messages to save tokens, you change the beginning, and the cache is lost. Remove a lot at once and rarely, not a little on each turn.
+
+## How to see that it works
+
+Both APIs report cached tokens with every answer. Log these fields from the first day:
+
+| | Written | Read |
+|---|---|---|
+| Claude | `cache_creation_input_tokens` | `cache_read_input_tokens` |
+| OpenRouter | `prompt_tokens_details.cache_write_tokens` | `prompt_tokens_details.cached_tokens` |
+
+Then watch one number: read tokens divided by all input tokens. An alarm on a sudden drop finds the timestamp that somebody added on Friday. A test is even better: build the prompt twice for two customers and check that both texts are equal up to the mark.
+
+If the read count stays at zero, check in this order: is the prompt long enough, is the start identical, did the second request come in time, and did it start after the first answer had begun? Requests that start in parallel cannot read a cache that is not written yet.
+
+## When to leave it off
+
+- **One-off prompts.** You pay for the write and never read. OpenAI writes automatically from 1,024 tokens, and its guide describes an explicit mode that prevents it.
+- **Short prompts.** Below the minimum, nothing happens.
+- **A different document each time.** Only the instructions are shared, and they are often too short.
+- **Cost that comes from the output.** Caching does not touch it.
+
+There is one bonus beyond the price. For most Claude models, tokens read from the cache do not count toward the input limit per minute. If you fight with [429 errors](/blog/llm-rate-limiting-tokens-per-minute), caching can help even when the savings are small.
+
+## Limits of this test
+
+Ten requests per row, one after another, through OpenRouter on 28 December 2026. I measured cost and hits, not speed. The traffic table is a calculation, not a measurement, and it assumes that requests are independent. Prices and minimum lengths change, so check the documentation. The [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/prompt-caching) contains both scripts.
+
+## The short version
+
+Put everything that changes at the end. Count requests per hour with the same beginning: from about three, the 5-minute cache pays, and from about one, the 1-hour cache does. Log the read tokens, because a broken cache is silent and costs more than none.
+
+## References
+
+### Sources
+- [Prompt caching, Claude documentation](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) - prices, minimum lengths, order and lifetimes
+- [Prompt caching, OpenAI documentation](https://developers.openai.com/api/docs/guides/prompt-caching) - automatic writes, lifetimes and explicit mode
+- [Prompt caching, OpenRouter documentation](https://openrouter.ai/docs/guides/best-practices/prompt-caching) - usage fields and provider routing
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/prompt-caching) - the handbook test and the traffic calculation
+
+### Further Reading
+- [Rate limits, Claude documentation](https://platform.claude.com/docs/en/api/rate-limits) - which tokens count toward the limits
+
+---
+
+~Seb 👊
