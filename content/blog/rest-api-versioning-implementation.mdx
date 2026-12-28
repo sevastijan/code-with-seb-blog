@@ -1,0 +1,231 @@
+---
+title: 'REST API Versioning: Old Clients, One Codebase, No /v2 Copy'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['rest-api', 'api-versioning', 'nodejs', 'http-caching', 'typescript']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'REST API versioning without a copy of your code: small transforms per version, what 100 of them cost, the cache bug that serves the wrong version, and shutdown.'
+---
+
+The expensive way to do REST API versioning is to copy the controllers into a `v2` folder. Six months later a bug has to be fixed in both, and somebody forgets one.
+
+The cheaper way keeps one version of the application. It always works with the newest format. When an older client asks, a small function turns the new response into the old one. **One hundred of those functions in a row added 1.6 ms to a response with 100 orders** in my test, so the number of versions is not a performance problem.
+
+This article builds that layer in TypeScript, shows a caching bug that hands clients the wrong version, and ends with how to switch an old version off.
+
+This is part 3 of a four-part series. Part 1 measures [which changes break clients](/blog/api-versioning-breaking-changes), part 2 [catches them in CI](/blog/openapi-diff-breaking-changes-ci), and part 4 is about [APIs that AI agents call](/blog/api-design-for-ai-agents).
+
+## The idea: one step per breaking change
+
+Every breaking change gets a date and two functions. One takes a request up to the new format, and the other takes a response down to the old one.
+
+```typescript
+interface VersionChange {
+  date: string;
+  note: string;
+  upgradeRequest: (body: any) => any;
+  downgradeResponse: (order: any) => any;
+}
+
+/** Oldest first. The application itself only knows the newest format. */
+export const changes: VersionChange[] = [
+  {
+    date: '2026-03-01',
+    note: 'total became an object with a currency',
+    upgradeRequest: (body) =>
+      'total' in body ? { ...body, total: { amount: body.total, currency: 'EUR' } } : body,
+    downgradeResponse: ({ total, ...order }) => ({ ...order, total: total.amount }),
+  },
+  {
+    date: '2026-09-01',
+    note: 'the status "refunded" was added',
+    upgradeRequest: (body) => body,
+    downgradeResponse: (order) =>
+      order.status === 'refunded' ? { ...order, status: 'paid' } : order,
+  },
+];
+```
+
+A client that uses version `2026-01-01` is behind on both changes, so both steps run:
+
+```typescript
+/** Requests go up, oldest change first. */
+export const fromClient = (version: string, body: unknown) =>
+  changes
+    .filter((change) => change.date > version)
+    .reduce((current, change) => change.upgradeRequest(current), body);
+
+/** Responses go down, newest change first. */
+export const toClient = (version: string, body: unknown) =>
+  changes
+    .filter((change) => change.date > version)
+    .reduceRight((current, change) => change.downgradeResponse(current), body);
+```
+
+**The direction matters.** Responses are taken apart from the newest change to the oldest. If you use the same order for both, each step works in tests with one change, and breaks when a client is two changes behind.
+
+ISO dates compare correctly as text, so no date library is needed. Stripe described this design [in 2017](https://stripe.com/blog/api-versioning), and it still works with dated versions today.
+
+I use `any` here on purpose, because each step receives a format that no longer exists in your code. In a real project, keep a type for each old format next to its step.
+
+## Choosing the version for a request
+
+```typescript
+const FIRST = '2026-01-01';
+const known = new Set([FIRST, ...changes.map((change) => change.date)]);
+
+/** The header wins, then the version saved with the API key. */
+export function resolveVersion(header: string | undefined, keyVersion: string): string {
+  const version = header ?? keyVersion;
+  if (!known.has(version)) {
+    throw new HttpError(400, `Unknown API-Version "${version}". Known: ${[...known].join(', ')}`);
+  }
+  return version;
+}
+```
+
+Three decisions are hidden in this function:
+
+- **A client that sends no version gets the one it started with**, saved with its API key at the first call. If "no version" means "the newest", every release breaks everybody who did not read the documentation.
+- **An unknown version is an error.** Do not guess the nearest one. A typing mistake should fail on the first call.
+- **The header can override the saved version** for one request. That is how a client tests an upgrade before switching.
+
+Return the version you used in a response header as well. It saves time in every support conversation.
+
+The same rule applies to **webhooks**. You start those calls, so there is no header to read. Save a version with each webhook endpoint, and run the payload through `toClient`.
+
+## What it costs
+
+I ran a list of 100 orders through chains of different length, where each step renames a field and copies the object:
+
+| Versions behind | Median | 99th percentile |
+|---|---|---|
+| 0 | 0.04 ms | 0.11 ms |
+| 10 | 0.17 ms | 0.37 ms |
+| 50 | 0.75 ms | 1.4 ms |
+| 100 | 1.6 ms | 4.2 ms |
+
+That is the time to transform and serialise the list in Node 22. A single database query usually costs more.
+
+The real price is in your head. Each step stays in the code until the version is switched off, and it needs a test. Two rules keep it small:
+
+1. **Steps only change the format.** No database calls and no business rules. If an old version needs data that you no longer load, keep loading it, or do not make that change.
+2. **One test per step, and one for the whole chain.** Take a saved response from each old version, and check that the newest response still turns into it.
+
+## When the old format cannot tell the truth
+
+Look at the second change again. An old client does not know `refunded`, so it receives `paid`. That is a lie, and it was a choice.
+
+There is no general answer, so ask what the old client will **do** with the value:
+
+- If it shows a label, `paid` is probably fine.
+- If it ships goods for paid orders, `paid` is dangerous. Another known status, such as `cancelled`, leads to the right action.
+- If no known value is safe, the change cannot be hidden. Then tell those clients directly, and give them a date.
+
+Write this decision in the `note`. Someone will ask in a year.
+
+## The cache that serves the wrong version
+
+With the version in the path, every version has its own URL. With a header, two clients ask for the same URL and need different answers. A cache in between does not know that, unless you tell it.
+
+I put an nginx cache in front of a small API and sent three requests:
+
+| Client asks for | Without `Vary` | With `Vary: API-Version` |
+|---|---|---|
+| `2026-01-01` | `2026-01-01`, from the API | `2026-01-01`, from the API |
+| `2026-12-01` | **`2026-01-01`, from the cache** | `2026-12-01`, from the API |
+| `2026-01-01` | `2026-01-01`, from the cache | `2026-01-01`, from the cache |
+
+The second client received a valid response in a format that it cannot read, and only when another client came first. That is hard to reproduce on a laptop, where there is no cache.
+
+Send `Vary: API-Version` on every cacheable response. Then check what your CDN does with it. Cloudflare, for example, [does not consider most `Vary` values by default](https://developers.cloudflare.com/cache/concepts/vary/), and needs a cache rule to respect them.
+
+There is a second version of this bug. If the version comes from the API key and not from a header, `Vary: API-Version` changes nothing, because the header is missing in both requests. Use `Cache-Control: private` for those responses.
+
+## Switching a version off
+
+Versions that never end are the reason why people are afraid of versioning. Plan the end on the day when you publish.
+
+### 1. Know who uses it
+
+Log the resolved version with the API key on every request. Without this, the rest is guessing.
+
+```sql
+SELECT api_version, count(DISTINCT api_key_id) AS clients, count(*) AS requests, max(created_at) AS last_seen
+FROM api_requests
+WHERE created_at > now() - interval '30 days'
+GROUP BY api_version
+ORDER BY api_version;
+```
+
+### 2. Say it in the response
+
+Two standard headers exist for this:
+
+```http
+Deprecation: @1799971200
+Sunset: Sat, 15 Jan 2028 00:00:00 GMT
+Link: <https://api.example.com/docs/versions/2026-01-01>; rel="deprecation"; type="text/html"
+```
+
+`Deprecation` comes from [RFC 9745](https://www.rfc-editor.org/rfc/rfc9745.html) and says since when the version is not recommended. `Sunset` comes from [RFC 8594](https://www.rfc-editor.org/rfc/rfc8594.html) and says when it may stop working. **They use different date formats**: the first is a Unix timestamp with `@`, the second is an HTTP date. The end cannot be earlier than the deprecation.
+
+### 3. Write to people
+
+Almost nobody reads headers. Send an email to the owner of each key, with the endpoints they really call and what to change.
+
+### 4. Rehearse the end
+
+Switch the version off for ten minutes during office hours, a few weeks before the date. The clients who missed your emails will write to you while you can still turn it back on.
+
+### 5. Return a useful error
+
+After the date, answer `410 Gone` with the replacement in the body, and keep that answer for a long time. Then delete the transform step and its test.
+
+How long should a version live? GitHub [supports the previous version for at least 24 months](https://docs.github.com/en/rest/about-the-rest-api/breaking-changes) after a new one. For a smaller API, 12 months is a promise that you can keep. Mobile apps set their own limit: look at how old the oldest active app version is.
+
+## When a second copy is the better choice
+
+Transforms fit changes in **format**. They do not fit changes in **behaviour**. If the new version calculates prices in another way or splits one resource into three, a chain of small functions turns into a second application written in the hardest possible style.
+
+Then `/v2` with its own handlers is honest. Share the services and the database below it, copy only the layer that talks HTTP, and set an end date for the old one. The path also works well for an API with few clients and one large change.
+
+| Situation | Choice |
+|---|---|
+| Many small format changes over years | Dated versions with transforms |
+| One big redesign | `/v2` next to `/v1`, with an end date |
+| Only your own web client | No versions: add, move, remove |
+
+If your web client needs a different shape from everybody else, that is not a version either. A [backend for frontend](/blog/bff-the-frontends-best-friend-in-the-microservices-world) is a better place for it.
+
+## The short version
+
+- Keep the application on the newest format, and convert at the edge.
+- Requests go up from the oldest change, responses go down from the newest.
+- Save a version with each API key, and refuse unknown ones.
+- Send `Vary`, and check that your CDN respects it.
+- Log versions from the first day, or you will never be able to remove one.
+
+Start with the log, even if you have one version today. The question "can we delete this?" always comes later, and only old data can answer it.
+
+One group of clients does not read emails, headers or changelogs: AI agents. How they handle a changed API is [part 4](/blog/api-design-for-ai-agents).
+
+## References
+
+### Sources
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/api-versioning) - transforms, timing and the nginx cache test
+- [Stripe: APIs as infrastructure](https://stripe.com/blog/api-versioning) - the original description of version change modules
+- [RFC 9745: the Deprecation header](https://www.rfc-editor.org/rfc/rfc9745.html) - syntax and relation to `Sunset`
+- [RFC 8594: the Sunset header](https://www.rfc-editor.org/rfc/rfc8594.html) - when a resource stops responding
+- [Cloudflare: Vary](https://developers.cloudflare.com/cache/concepts/vary/) - default handling of `Vary`
+- [GitHub: API versions](https://docs.github.com/en/rest/about-the-rest-api/breaking-changes) - support period
+
+### Further Reading
+- [Stripe: how API versioning works](https://docs.stripe.com/api-versions) - versions for keys, SDKs and webhooks
+- [MDN: Vary](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Vary) - how caches use it
+
+---
+
+~Seb 👊
