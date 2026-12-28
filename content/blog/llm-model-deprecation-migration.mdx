@@ -1,0 +1,137 @@
+---
+title: 'LLM Model Deprecation: You May Have 60 Days to Move'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'model-deprecation', 'migration', 'openai', 'claude']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'LLM model deprecation in numbers: 31 retirements at OpenAI and Anthropic, notice from 60 to 367 days, and recommended replacements that were retired as well.'
+---
+
+When a provider retires a model, requests to it start to fail on a fixed date. You usually get between two and six months of notice. I read the public deprecation pages of OpenAI and Anthropic and computed the days for 31 text models. The shortest notice was **60 days**, and the median was 62 at Anthropic and 183 at OpenAI.
+
+Plan for 60. Keep the model name in one place, let CI check the shutdown dates, and save answers of the old model while it still works.
+
+This is part 3 of a three-part series. Part 1 is about [choosing a model on your own test](/blog/choose-llm-own-test) and part 2 about [falling back to another provider](/blog/llm-fallback-between-providers).
+
+## How much time you get
+
+These are text models whose retirement was announced since June 2025. I left out previews, audio, images and special variants, because they have other rules:
+
+| Provider | Models | Shortest notice | Median | Longest |
+|---|---|---|---|---|
+| Anthropic | 8 | 60 days | 62 days | 114 days |
+| OpenAI | 23 | 92 days | 183 days | 367 days |
+
+Anthropic promises [at least 60 days](https://platform.claude.com/docs/en/about-claude/model-deprecations) for public models and mostly gives just that. OpenAI's page promises at least six months for generally available models. Yet the same page lists `gpt-4o`, `gpt-4o-mini`, `gpt-4.1` and `gpt-4.1-mini` with a notice on 14 October 2026 and a shutdown on 14 January 2027. That is 92 days. The page allows a faster timeline for safety or compliance, but the table does not give a reason.
+
+So a policy is a plan, not a guarantee. **If you still use one of these four models, you have until 14 January.**
+
+A model does not live long either. The eight Claude models were switched off, or will be, between 365 and 774 days after the date in their name. For most of them it was little more than a year. If your product lives for five years, expect several migrations and make them cheap.
+
+## The recommended replacement can retire too
+
+Both pages name a replacement for every model. For OpenAI, I followed 45 of them. **22 of the 45 replacements were later announced for shutdown themselves.** The page once sent people from `gpt-4-32k` to `gpt-4o`, and `gpt-4o` ends in January.
+
+That is not a trick. Replacements were current when the notice was written, and years have passed for the oldest rows. But it shows two things:
+
+- Move to a model that has just come out, not to the one that is only one step ahead of yours.
+- Check the date of the new model before you start. Anthropic lists a "not sooner than" date for active models. For Claude Haiku 5.5 it is 7 October 2027.
+
+## Let CI tell you
+
+E-mails about a shutdown go to the owner of the account, who may have left the company. Dates are also available to a script. OpenAI [recommends](https://developers.openai.com/api/docs/deprecations) checking the field `shutdown_date` of its models API in CI. OpenRouter has a similar field, `expiration_date`:
+
+```python
+"""Fails the build when a model in use ends within 90 days or has already disappeared."""
+from datetime import date, timedelta
+
+import httpx
+
+IN_USE = ["anthropic/claude-haiku-5.5", "mistralai/mistral-5-nano"]
+
+
+def problems(models, listed, today):
+    """Returns one line per model that needs work."""
+    result = []
+    for model in models:
+        if model not in listed:
+            result.append(f"{model}: not in the list any more")
+            continue
+        end = listed[model].get("expiration_date")
+        if end and date.fromisoformat(end[:10]) <= today + timedelta(days=90):
+            result.append(f"{model}: ends on {end[:10]}")
+    return result
+
+
+if __name__ == "__main__":
+    data = httpx.get("https://openrouter.ai/api/v1/models", timeout=30).json()["data"]
+    found = problems(IN_USE, {model["id"]: model for model in data}, date.today())
+    if found:
+        raise SystemExit("\n".join(found))
+```
+
+Run it once a day, not only when somebody pushes code. A quiet project is the one that misses the date. An empty field means that no end is announced, not that the model stays forever.
+
+The list `IN_USE` must be complete, and this is harder than it looks. Search for model names in code, in environment variables, in prompts stored elsewhere, in notebooks and in the tools of other teams. Anthropic lets you [export the usage](https://platform.claude.com/docs/en/about-claude/model-deprecations) by key and model, which finds the ones that you forgot.
+
+## Save answers while the model still works
+
+After the shutdown you cannot ask the old model anything. If you have no saved answers, you cannot say whether the new one is worse. OpenAI gives the same advice: use saved outputs, times and usage as your baseline.
+
+Save this now, before any notice:
+
+| What | Why |
+|---|---|
+| 40 to 100 real inputs | They become your test |
+| The full request, with prompt, tools and schema | The answer depends on all of it |
+| Answers of the current model, twice | The second run shows [how much it differs from itself](/blog/llm-temperature-0-not-deterministic) |
+| Tokens, cost and time | A new model may write much more |
+
+## The migration, step by step
+
+1. **Find every place** that uses the old model.
+2. **Read the migration guide** of the provider for removed parameters. In my tests, five of nine current models no longer took a temperature, and two refused an answer started by the caller. The [table is in part 2](/blog/llm-fallback-between-providers).
+3. **Run the saved inputs** on the new model without changing the prompt. Compare right answers, cost per task and time.
+4. **Fix the prompt only where answers got worse.** Instructions that repaired a weakness of the old model can hurt with the new one, so also try to remove them.
+5. **Check what depends on the model:** output limits, timeouts, the number of tokens for the same text, rate limits, and the prompt cache.
+6. **Release it to a few percent of users**, as a [canary](/blog/canary-release-llm-prompts), with the old model still ready.
+7. **Switch, then delete** the old name, its special cases and the flag.
+
+Steps 1 to 3 fit in a day or two if the test exists. Without a test, most of the 60 days goes into writing one.
+
+Embeddings are a different story. Vectors of two models cannot be compared, so a new embedding model means computing the whole index again. Plan it as a data migration, not as a change of a name.
+
+## When the date has passed
+
+If requests suddenly fail with 404, do not assume a retirement. OpenAI notes that `model_not_found` alone does not confirm it, because a missing permission looks the same. Check the status page or the models API, then:
+
+- switch to the tested backup, not to a model chosen in a hurry,
+- stop retries of the old name, since they can never succeed,
+- hold queued jobs until one of them has passed on the new model.
+
+If you use the model through a cloud platform, look at the dates of that platform. They can differ from the dates of the provider.
+
+## Limits of these numbers
+
+I parsed two public pages on 28 December 2026, with 31 models since June 2025. Other providers have other habits. For open models the rule changes: nobody can switch off a file that you host, but a hosting company can stop serving it whenever it likes. The [script](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/model-choice) reads the current pages, so you can repeat the count.
+
+## The short version
+
+Your model has an end date, even if nobody has written it down yet. Keep the name in one place, let CI watch the dates, and save a baseline today. Then a retirement is two days of work instead of an outage.
+
+## References
+
+### Sources
+- [Deprecations, OpenAI documentation](https://developers.openai.com/api/docs/deprecations) - dates, replacements and notice periods
+- [Model deprecations, Claude documentation](https://platform.claude.com/docs/en/about-claude/model-deprecations) - status, dates and the usage export
+- [Models API, OpenRouter](https://openrouter.ai/api/v1/models) - the field `expiration_date`
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/model-choice) - the script that counts the days
+
+### Further Reading
+- [Migration guide, Claude documentation](https://platform.claude.com/docs/en/about-claude/models/migration-guide) - an example of what changes between two generations
+
+---
+
+~Seb 👊

@@ -1,0 +1,168 @@
+---
+title: 'LLM Fallback: The Backup Model Ignored My Parameters'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'fallback', 'openrouter', 'reliability', 'llm-gateway']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'An LLM fallback can answer 200 OK and drop half of your request. I sent nine features to nine models to see what survives a switch and what fails in silence.'
+---
+
+An LLM fallback needs more than a second model name. The backup may reject a parameter, which you will notice, or ignore it, which you will not. I sent nine request features to nine current models. Only three features worked on all of them: JSON schema output, tool calls, and reading a tool result that another model asked for.
+
+So build your fallback on those three, send only parameters that every model in the chain supports, and check the answer the same way no matter who wrote it.
+
+This is part 2 of a three-part series. Part 1 shows [how to choose a model on your own test](/blog/choose-llm-own-test), and part 3 covers [model retirement](/blog/llm-model-deprecation-migration).
+
+## What survives a switch
+
+I sent each request twice through OpenRouter. "Refused" means that I got an error. "Ignored" means a normal answer in which the feature had no effect. The table shows the way most code sends it, without extra settings:
+
+| Feature | Works | Dropped or ignored | Refused |
+|---|---|---|---|
+| JSON schema | all 9 | - | - |
+| Tool call | all 9 | - | - |
+| Tool result from another model's call | all 9 | - | - |
+| Temperature 0 | 4 | 5 | - |
+| Seed | 7 | 2 | - |
+| Stop sequence | 6 | 3 | - |
+| Forced call of one tool | 8 | - | 1 |
+| Reasoning switched off | 5 | - | 4 |
+| Answer started for the model | 1 | 6 | 2 |
+
+The nine models were Claude Sonnet 5.6 and Haiku 5.5, GPT-6.2 Sol and GPT-6 Luna, Mistral 5 Nano, Qwen4 35B, DeepSeek V4.1 Flash, Gemma 4 26B and GLM 5.3 Flash.
+
+Three rows deserve a closer look:
+
+- **Temperature.** Both Claude and both GPT models, and Mistral, do not take the parameter. The request still succeeds. If you rely on a low temperature, you lose it without a message. [What you lose](/blog/llm-temperature-top-p) is less than many people think.
+- **Stop sequence.** I asked for "one two three four five" and set a stop at "three". Both GPT models returned all five words. Code that uses a stop to cut the output will get text it has never seen.
+- **Answer started for the model.** An old trick is to write the beginning of the answer yourself, so that the model continues it. Both Claude models refuse it now. Most others start again from the beginning, so you get "Colour: turquoise" instead of "quoise".
+
+## Turn silence into an error
+
+A gateway translates your request for each provider. When a provider does not know a parameter, OpenRouter by default [leaves it out](https://openrouter.ai/docs/guides/routing/provider-selection). One setting changes that:
+
+```json
+{
+  "model": "openai/gpt-6-luna",
+  "messages": [{ "role": "user", "content": "..." }],
+  "stop": ["three"],
+  "provider": { "require_parameters": true }
+}
+```
+
+With it, the same request to Luna returned 404 and the text "No endpoints found that can handle the requested parameters". That is what you want in a test. **Run your real requests against every model of the chain with this setting before you need the chain.**
+
+It is strict in both directions. Haiku 5.5 was refused when I forced a tool call, although the same request without the setting worked. And Mistral 5 Nano accepted the stop sequence officially, then returned an empty answer. A declared feature is not a tested feature.
+
+## Where the switch should happen
+
+| Place | Good for | What it does not solve |
+|---|---|---|
+| Inside the gateway | One provider is down or rate-limited | The gateway itself is down |
+| In your code, two providers called directly | The whole path to one company fails | You write and maintain two adapters |
+| Above the model: a form, a search, a later answer | Everything is down | The user gets less |
+
+The gateway version is one line. In OpenRouter you send [a list of models](https://openrouter.ai/docs/guides/routing/model-fallbacks):
+
+```json
+{
+  "models": ["anthropic/claude-haiku-5.5", "mistralai/mistral-5-nano"],
+  "messages": [{ "role": "user", "content": "..." }]
+}
+```
+
+Read two details in the documentation. By default **any error** moves the request to the next model, including a conversation that is too long and a refusal by moderation. And you pay the price of the model that answered, which you find in the field `model` of the response.
+
+The first detail can hide a bug. If your request is broken for the first model, the second one answers every time, and the only sign is a different name in a field that nobody reads. Count the answers per model and set an alert.
+
+## Which errors should switch
+
+If you write the fallback yourself, do not send everything to the backup:
+
+| Error | What to do |
+|---|---|
+| Timeout, 500, 502, 503, 529 | Retry once, then switch |
+| 429, too many requests | Wait as long as the header says, or switch if the user is waiting |
+| 400, a bad request | Do not switch. Fix the request |
+| 401 or 403 | Do not switch. Wake somebody up |
+| 404 for the model | Switch, and wake somebody up: the model may be [retired](/blog/llm-model-deprecation-migration) |
+| The answer fails validation | Retry with the reason, then switch |
+| The model refuses the content | Decide in advance. Another model may answer something you do not want |
+
+A [circuit breaker](/blog/circuit-breaker-llm-api) belongs in front of this, so that you do not wait for a timeout on every request while the first model is down.
+
+## A request that every model understands
+
+Keep a small common request, and add extras per model instead of the other way round:
+
+```typescript
+type Answer = { text: string; model: string };
+type Call = (model: string, request: object) => Promise<Answer>;
+
+/** Only features that every model in the chain supports. */
+const common = (messages: object[], schema: object) => ({
+  messages,
+  response_format: { type: 'json_schema', json_schema: { name: 'answer', strict: true, schema } },
+});
+
+/** Extras that one model needs and another one would refuse. */
+const extras: Record<string, object> = {
+  'qwen/qwen4-35b-a3b': { temperature: 0, reasoning: { enabled: false } },
+};
+
+const canSwitch = (error: unknown): boolean =>
+  error instanceof Error && 'status' in error && [404, 408, 429, 500, 502, 503, 529].includes(Number(error.status));
+
+/** Tries the models in order and accepts an answer only when it passes the check. */
+export async function askWithFallback(call: Call, models: string[], messages: object[], schema: object, isValid: (text: string) => boolean): Promise<Answer> {
+  for (const model of models) {
+    try {
+      const answer = await call(model, { ...common(messages, schema), ...extras[model] });
+      if (isValid(answer.text)) return answer;
+    } catch (error) {
+      if (!canSwitch(error)) throw error;
+    }
+  }
+  throw new Error('No model in the chain gave a valid answer');
+}
+```
+
+`isValid` is the important argument. A schema fixes the shape and [not the content](/blog/llm-structured-output), so check the values with the same function for every model. Your `call` should set a timeout, throw errors with a `status`, and return the name of the model that really answered.
+
+## Choose the backup by what can fail
+
+A second model of the same company shares its login, billing, network and sometimes its bad day. A model of another company on the same gateway shares the gateway. There are also reasons that no error code shows, such as a [model that was suspended](/blog/fable-5-suspension-llm-vendor-risk-architecture) overnight.
+
+Quality matters less than people expect, if you plan for it. A backup that solves 80% of the cases and passes the rest to a person is better than an error page. But you have to know that it is 80%. In my test of nine models, cheap neighbours on the price list got [between 1 and 40 of 40](/blog/choose-llm-own-test) tasks right.
+
+## A drill for one hour
+
+1. Take 20 real requests from the last week.
+2. Send them to the backup with strict parameters. Fix what is refused.
+3. Send them again as in production and run your validation.
+4. Block the first model in a test environment and watch the logs. Do you see who answered?
+5. Repeat it when you change a model, a tool or a schema.
+
+## Limits of this test
+
+It was one gateway on 28 December 2026, with one or two calls per cell. OpenRouter sits between me and the providers, so a direct call may fail where the gateway hides the problem, and the other way round. The support changes from month to month. Run the [script](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/model-choice) with your own models; the full matrix cost me about 0.01 USD.
+
+## The short version
+
+A fallback fails in silence more often than with an error. Use the features that every model shares, make the gateway strict in tests, validate every answer, and count who wrote it.
+
+## References
+
+### Sources
+- [Model fallbacks, OpenRouter documentation](https://openrouter.ai/docs/guides/routing/model-fallbacks) - what triggers the next model and who is billed
+- [Provider selection, OpenRouter documentation](https://openrouter.ai/docs/guides/routing/provider-selection) - `require_parameters` and unknown parameters
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/model-choice) - the full matrix, strict and normal
+
+### Further Reading
+- [API errors, Claude documentation](https://platform.claude.com/docs/en/api/errors) - the meaning of each status code
+
+---
+
+~Seb 👊
