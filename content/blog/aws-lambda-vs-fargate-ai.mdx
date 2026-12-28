@@ -1,0 +1,185 @@
+---
+title: 'AWS Lambda vs Fargate for AI Apps: What Waiting for a Model Costs'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['AWS', 'Serverless', 'Architecture', 'LLM']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Lambda Event Functions, Lambda Web Functions or Fargate for an app that waits 20 seconds for a model: monthly cost at six volumes, the limits and how to choose.'
+---
+
+For an app that streams answers from a language model, start with Lambda Web Functions if it is Node.js or Python, or with ECS on Fargate if it needs a container or a private network. Classic Lambda functions bill the whole wait: a million 20-second answers cost about $134 in Frankfurt, against $9 on Web Functions and $67 on Fargate.
+
+An AI endpoint is an unusual workload. It sends a prompt, waits, and forwards text as it arrives. The request is open for many seconds, and the processor has almost nothing to do.
+
+So the question that decides the bill is simple: does the platform charge for waiting?
+
+This is part 1 of a three-part series on AWS for AI applications. [Part 2](/blog/ecs-fargate-production-setup) sets up a Fargate service for long streams, and [part 3](/blog/aws-hidden-costs-nat-gateway) covers the costs around the compute.
+
+I did not run anything on AWS for this post. The prices come from the public AWS price list for Frankfurt, read on 28 December 2026. The limits come from the AWS documentation. The monthly costs are my calculation, and [the script is in the repository](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/aws).
+
+## The short version
+
+| Your case | Start with |
+|---|---|
+| Chat or API in Node.js or Python, public, uneven traffic | Lambda Web Functions |
+| Container image, private network, WebSocket, long streams | ECS on Fargate |
+| Short jobs started by a queue, a file or a schedule | Lambda Event Functions |
+| An agent that waits hours for a person | Lambda durable functions |
+| App Runner | Closed to new customers since 30 April 2026 |
+
+## Lambda is now two products with two bills
+
+Most comparisons of Lambda and Fargate describe only the classic model. AWS now calls it [Event Functions](https://docs.aws.amazon.com/lambda/latest/dg/welcome.html): one environment handles one request at a time, and you pay for memory multiplied by duration.
+
+[Web Functions](https://docs.aws.amazon.com/lambda/latest/dg/web-functions.html) work like a normal web server. One environment handles many requests at once, 64 by default. You pay for requests, for CPU time that was really used, and for memory while the environment lives.
+
+Here is what each one measures:
+
+| | Event Functions | Web Functions | Fargate |
+|---|---|---|---|
+| Requests per environment | 1 | up to 64, or 128 if you raise it | whatever your server handles |
+| Waiting for the model | billed in full | memory only, shared by all open requests | included in the task |
+| No traffic | $0 | $0 | the tasks still run |
+| Unit prices, Frankfurt, ARM | $0.0000133334 per GB-second, $0.20 per million requests | $0.000035 per vCPU-second, $0.0000046 per GB-second, $0.30 per million requests | $0.03725 per vCPU-hour, $0.00409 per GB-hour |
+
+The prices are on the [Lambda](https://aws.amazon.com/lambda/pricing/) and [Fargate](https://aws.amazon.com/fargate/pricing/) pricing pages.
+
+A second detail matters for streaming. With an Event Function you pay for the full duration [even if the client disconnects](https://docs.aws.amazon.com/lambda/latest/dg/configuration-response-streaming.html). A user who closes the tab does not stop the meter.
+
+## What a month costs
+
+I assumed a chat endpoint with these numbers:
+
+- One answer keeps the request open for 20 seconds.
+- One request uses 0.2 seconds of CPU, the value AWS uses in its own streaming example.
+- Traffic comes in 220 hours a month, ten hours on 22 days.
+- Lambda uses 512 MB. A Web Function environment handles 32 open requests on average.
+- Fargate runs two ARM tasks of 0.5 vCPU and 1 GB all month, behind a load balancer, and adds tasks at 60% CPU.
+
+Free tiers and model tokens are left out.
+
+| Requests a month | Event Functions | Web Functions | Fargate |
+|---|---|---|---|
+| 10,000 | $1.34 | $1.91 | $67 |
+| 100,000 | $13 | $2.56 | $67 |
+| 500,000 | $67 | $5.48 | $67 |
+| 1,000,000 | $134 | $9.13 | $67 |
+| 5,000,000 | $668 | $44 | $86 |
+| 20,000,000 | $2,671 | $175 | $159 |
+
+The table shows three points where the cheapest option changes:
+
+- Event Functions are cheapest up to about 15,000 requests a month. At that level all three bills are small.
+- Fargate becomes cheaper than Event Functions at about 506,000 requests.
+- Fargate becomes cheaper than Web Functions at about 15 million requests.
+
+At low volume, the Web Functions number depends on how long AWS keeps an idle environment alive. The documentation does not give a time. I charged one environment for all 220 busy hours, which costs $1.84 and is close to the worst case for this traffic.
+
+### The wait changes one column
+
+I changed only the length of an answer, at a million requests:
+
+| Request open for | Event Functions | Web Functions | Fargate |
+|---|---|---|---|
+| 2 seconds | $14 | $9 | $67 |
+| 20 seconds | $134 | $9 | $67 |
+| 60 seconds | $400 | $13 | $68 |
+
+This is the whole argument in one table. A slower model or an agent with more steps multiplies the Event Functions bill. The other two barely notice.
+
+### CPU changes the other one
+
+If your code parses documents, resizes images or runs embeddings, the picture moves. With one second of CPU per request instead of 0.2, Fargate overtakes Web Functions at about 5 million requests a month instead of 15 million.
+
+Measure CPU time per request before you choose. In Node.js, `process.cpuUsage()` gives it for the whole process, so divide the difference by the number of requests.
+
+## Compare it with the model bill first
+
+A thousand tokens of input and 500 tokens of output on a model priced at $2 and $10 per million tokens cost $0.007. A million such requests cost $7,000.
+
+Next to that, the difference between $9 and $67 a month is noise. The difference between $67 and $400 is not large either.
+
+So let cost decide only at the extremes. For most products the limits below matter more, and the money is in the [cost of a task](/blog/llm-cost-per-task).
+
+## Limits that decide before the price does
+
+### Web Functions
+
+The [configuration page](https://docs.aws.amazon.com/lambda/latest/dg/web-functions-configuration.html) and the [networking page](https://docs.aws.amazon.com/lambda/latest/dg/web-functions-networking.html) give these limits:
+
+- Node.js or Python in a .zip package, not a container image.
+- At most 2 vCPUs and 2 GB of memory per environment.
+- A request timeout of 30 seconds by default and 900 seconds at most.
+- No WebSocket. Server-sent events work.
+- A public endpoint only. A custom domain or a web application firewall needs CloudFront in front.
+
+The timeout covers the whole stream. When it passes, the stream ends early, although the client already received status 200. Set `timeoutSeconds` on the first day, and make the client [detect a cut answer](/blog/llm-streaming-errors-mid-response).
+
+Shutdown is short too. Your process gets [one second after SIGTERM](https://docs.aws.amazon.com/lambda/latest/dg/web-functions-env-lifecycle.html), and open requests are finished on a best-effort basis.
+
+### Event Functions
+
+A function can now run for up to [30 minutes](https://docs.aws.amazon.com/lambda/latest/dg/configuration-timeout.html), so many older articles that say 15 are out of date.
+
+To stream, you need a function URL or API Gateway in streaming mode. A function URL does not support streaming [inside a VPC](https://docs.aws.amazon.com/lambda/latest/dg/configuration-response-streaming.html).
+
+### Fargate
+
+Fargate has no request limit of its own. The limits come from the load balancer, which closes a connection after 60 silent seconds by default. Part 2 shows which settings to change.
+
+You pay for at least one task all month. For production use two, in two zones.
+
+## What about App Runner?
+
+[App Runner closed to new customers](https://aws.amazon.com/apprunner/) on 30 April 2026. Existing customers can keep using it.
+
+AWS [recommends](https://docs.aws.amazon.com/apprunner/latest/dg/apprunner-availability-change.html) a move to ECS, and points new projects to [ECS Express Mode](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/express-service-overview.html). You give it an image and two roles, and it creates a Fargate service with a load balancer, scaling and a URL. The mode is free, and you pay for the resources it creates. Several services can share one load balancer.
+
+I would use it to start a container service quickly. You can see and change what it created, so it is not a separate platform to leave later.
+
+## Agents that wait for a person
+
+An agent that asks for approval may wait until Monday. No request should stay open that long.
+
+[Durable functions](https://docs.aws.amazon.com/lambda/latest/dg/durable-functions.html) save the state after each step and can continue for up to a year. During the wait there is no compute charge. You pay per operation and for the state you store.
+
+The same pattern works on any platform with a database. The [LangGraph and Postgres post](/blog/langgraph-checkpointer-durability-postgres) shows how to save each step without AWS.
+
+## How to choose
+
+1. Does the work start from an event and end within minutes? Use Event Functions.
+2. Is it a public HTTP app in Node.js or Python that fits in 2 GB? Use Web Functions.
+3. Do you need a container, a private endpoint, more memory or streams longer than 15 minutes? Use Fargate.
+4. Does the process wait for hours? Save the state and end the request, on any of them.
+
+I would not start with Kubernetes on AWS for one AI service. The post on [Kubernetes and Docker Compose](/blog/kubernetes-vs-docker-compose) explains when it begins to pay.
+
+Whatever you choose, keep the code an ordinary HTTP server with a port, a health check and a handler for SIGTERM. Such a server runs on Web Functions and on Fargate, so the choice stays easy to change.
+
+## What this calculation does not show
+
+Real environments will not reach exactly 32 open requests, and traffic has peaks inside the busy hours. Cold starts are not included. Prices differ by Region: the same Web Functions CPU second costs about 21% less in Northern Virginia.
+
+Put your own numbers at the top of `compute.mjs` before you use the result.
+
+## References
+
+### Sources
+
+- [AWS price list for Lambda, Frankfurt](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSLambda/current/eu-central-1/index.json) - the unit prices, published 10 December 2026
+- [AWS Lambda pricing](https://aws.amazon.com/lambda/pricing/) - what each function type bills, with a streaming example
+- [Lambda Web Functions](https://docs.aws.amazon.com/lambda/latest/dg/web-functions.html) - concurrency, scaling and limits
+- [Lambda response streaming](https://docs.aws.amazon.com/lambda/latest/dg/configuration-response-streaming.html) - full duration billing and VPC limits
+- [App Runner availability change](https://docs.aws.amazon.com/apprunner/latest/dg/apprunner-availability-change.html) - what AWS suggests instead
+- [Lab for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/aws) - prices, scripts and assumptions
+
+### Further Reading
+
+- [SSE vs WebSocket for LLM streaming](/blog/sse-vs-websocket-llm-streaming)
+- [Estimating LLM cost before you build](/blog/llm-cost-estimation)
+
+---
+
+~Seb 👊

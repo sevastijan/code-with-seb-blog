@@ -1,0 +1,195 @@
+---
+title: 'AWS Hidden Costs: NAT Gateway, VPC Endpoints, IPv4 and Logs'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['AWS', 'DevOps', 'Architecture', 'Cost Optimization']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Two small Fargate tasks cost $33 a month, and the network around them can cost $171. When a NAT gateway or a VPC endpoint pays, and where logs get expensive.'
+---
+
+On a small AWS setup the biggest costs are often not the servers. In Frankfurt, two small Fargate tasks cost about $33 a month, a NAT gateway in each of two zones costs $83, and five interface endpoints cost $88. All of it is due before the first request arrives.
+
+These charges are hidden because nobody chooses them one by one. They come with a network diagram from a reference architecture.
+
+This is part 3 of a three-part series on AWS for AI applications. [Part 1](/blog/aws-lambda-vs-fargate-ai) chooses the compute, and [part 2](/blog/ecs-fargate-production-setup) sets up the Fargate service that I count here.
+
+I did not run this on AWS. The numbers are my calculation from the public price list for Frankfurt, read on 28 December 2026, for a month of 730 hours. [The calculator is in the repository](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/aws), so you can put in your own Region.
+
+## The short version
+
+| Cost | Price in Frankfurt | What to do |
+|---|---|---|
+| NAT gateway | $0.052 an hour per zone, plus $0.052 per GB | Count the hours first, they dominate at low traffic |
+| Interface endpoint | $0.012 an hour per zone, plus $0.01 per GB | Add one for security, or above 418 GB a month |
+| Gateway endpoint for S3 and DynamoDB | $0 | Always add it |
+| Public IPv4 address | $0.005 an hour, used or not | Count load balancer addresses too |
+| Logs | $0.63 per GB written | Do not log full prompts there, set retention |
+| Traffic between zones | $0.01 per GB in each direction | Matters from terabytes |
+
+## One small service, five networks
+
+The service is two ARM tasks with 0.5 vCPU and 1 GB each, in two Availability Zones, behind an Application Load Balancer. The tasks cost $33.16. The load balancer costs $19.71 and its two public addresses $7.30.
+
+Only the way out to the internet changes:
+
+| Layout | Network | Total | Tasks' share |
+|---|---|---|---|
+| Public subnets, one address per task | $7 | $67 | 49% |
+| Private subnets, one NAT gateway | $42 | $102 | 33% |
+| Private subnets, a NAT gateway per zone | $83 | $143 | 23% |
+| Private subnets, five interface endpoints, no NAT | $88 | $148 | 22% |
+| A NAT gateway per zone and five endpoints | $171 | $231 | 14% |
+
+The code, the tasks and the users are the same in all five rows. The last one costs more than three times the first.
+
+Data charges and load balancer capacity units are not included. At this size they add little.
+
+## NAT gateway: you pay for hours, not for traffic
+
+A task in a private subnet needs a NAT gateway to reach the internet, for example a model API. The [price](https://aws.amazon.com/vpc/pricing/) has two parts: every hour and every gigabyte.
+
+People worry about gigabytes. For an app that calls a language model, the hours matter more. I assumed 32 KB for the prompt and 150 KB for a streamed answer:
+
+- A million model calls move 182 GB.
+- Processing them on a NAT gateway costs $9.46.
+- The two gateways cost $83 even with zero calls.
+
+### Are regional NAT gateways cheaper?
+
+AWS now has [regional NAT gateways](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateways-regional.html), which expand to the zones where you have resources. They are easier to manage, but the [price](https://aws.amazon.com/vpc/pricing/) is still per zone and hour. Two zones are two charges.
+
+### Can you run without one?
+
+A public subnet with a public address per task is the cheap option, $7 instead of $83. It sounds unsafe, and the address alone is not the problem. What protects the task is the security group that accepts traffic only from the load balancer.
+
+The difference is what happens after a mistake. In a public subnet, one wrong security group rule exposes the task. In a private subnet, the same mistake does nothing. I would accept the public layout for a prototype or an internal tool, and pay for the private one when the service holds customer data.
+
+One NAT gateway for two zones is the middle way. If its zone fails, tasks in the other zone lose the internet. Traffic from the other zone also pays for crossing.
+
+## Interface endpoints: cheap per gigabyte, not per hour
+
+An interface endpoint gives a private path to one AWS service. The hour is cheaper than on a NAT gateway, but you need one endpoint per service and pay for each zone.
+
+A Fargate service without a NAT gateway typically needs these:
+
+- `ecr.api` and `ecr.dkr`, to pull images
+- `logs`, to write logs
+- `secretsmanager`, to read secrets
+- `bedrock-runtime`, if the models run on Bedrock
+
+Five endpoints in two zones cost $87.60 a month, slightly more than the two NAT gateways they replace. They also give no way to an API outside AWS.
+
+### When does an endpoint pay?
+
+If you already have a NAT gateway, an endpoint saves $0.042 per gigabyte and costs $17.52 a month in two zones.
+
+```text
+17.52 / (0.052 - 0.01) = 418 GB a month to one AWS service
+```
+
+Below that, an endpoint is a security decision, not a saving. It is a good one: traffic stays in the AWS network, and an endpoint policy can limit what is called. Just do not put it in the plan as an optimization.
+
+## The free one: a gateway endpoint for S3
+
+A [gateway endpoint](https://docs.aws.amazon.com/vpc/latest/privatelink/gateway-endpoints.html) for S3 or DynamoDB has no hourly and no data charge. There is no reason to skip it.
+
+It helps even if your app never uses S3. ECR stores [image layers in S3](https://docs.aws.amazon.com/AmazonECR/latest/userguide/vpc-endpoints.html), so every image pull from a private subnet goes through the NAT gateway without it.
+
+I assumed 20 deployments a day, 22 days, two tasks and an image of 500 MB. That is 440 GB of pulls and $22.88 of NAT processing for nothing. A smaller image cuts it as well, and starts faster.
+
+```hcl
+resource "aws_vpc_endpoint" "s3" {
+  vpc_id            = var.vpc_id
+  vpc_endpoint_type = "Gateway"
+  service_name      = "com.amazonaws.eu-central-1.s3"
+  route_table_ids   = var.private_route_table_ids
+}
+```
+
+Attach it to the route tables of the private subnets. If you forget them, the endpoint exists and nothing uses it.
+
+## Public IPv4 addresses
+
+Each public IPv4 address costs $0.005 an hour, so $3.65 a month, [also when it is not in use](https://aws.amazon.com/vpc/pricing/). The number of addresses surprises people more than the price:
+
+- A load balancer has at least one per zone.
+- Every NAT gateway has one.
+- Every task in a public subnet with a public address has one.
+
+One load balancer for several services is the easy saving. Three small services with their own load balancers cost $81 a month before traffic, and a shared one costs $27.
+
+## Logs: an AI app writes far more than you expect
+
+A normal request writes one line. An AI request tempts you to write the whole prompt and the whole answer.
+
+I compared both for a million calls a month, with 34 KB of text or half a kilobyte of numbers:
+
+| What you log | Written | Cost to write |
+|---|---|---|
+| Full prompt and answer | 34 GB | $21.42 |
+| Model, tokens, time and status | 0.5 GB | $0.32 |
+
+An agent with ten steps repeats its history in every call, so its logs grow much faster.
+
+Storage is the slow part. CloudWatch Logs keeps data [forever by default](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/WhatIsCloudWatchLogs.html). After two years, the full version would hold 816 GB before compression, which costs up to $26 every month. With 30 days of retention it stays near $1.
+
+The money is the smaller reason to change this. Prompts contain personal data, and a log group without retention keeps it without a purpose. The [post on what to log in LLM traces](/blog/llm-tracing-what-to-log) shows what to store instead.
+
+```hcl
+resource "aws_cloudwatch_log_group" "app" {
+  name              = "/ecs/assistant"
+  retention_in_days = 30
+}
+```
+
+Create the group in Terraform. A group that is created for you automatically usually has none.
+
+## Traffic between zones
+
+Data between two zones costs [$0.01 per GB in each direction](https://aws.amazon.com/ec2/pricing/on-demand/), so $20 for a terabyte. For a chat app this is small change.
+
+It becomes visible with a vector database or a cache that answers from another zone, and with replication. Do not give up the second zone to save it.
+
+## Where the money really is
+
+The network of this small service costs between $7 and $171 a month. If the app sends a million requests to a model at $0.007 each, the model costs $7,000.
+
+So the network matters in two situations:
+
+- **Many small environments.** Ten projects with test and production copies of the $171 layout cost $3,420 a month and serve almost nobody.
+- **A product before its first users.** The fixed part is the whole bill.
+
+In other cases, spend the time on [the cost of a task](/blog/llm-cost-per-task) first.
+
+## A check you can do today
+
+1. Open Cost Explorer and group by usage type for last month.
+2. Look for `NatGateway-Hours`, `NatGateway-Bytes`, `VpcEndpoint-Hours`, `PublicIPv4` and `DataProcessing-Bytes`.
+3. Add the free gateway endpoint for S3 where it is missing.
+4. Set retention on every log group.
+5. Delete NAT gateways and load balancers in environments nobody uses.
+6. Set a budget with an alert, so that the next surprise arrives in days and not at the end of the month.
+
+Steps 3 and 4 do not change how the app works. Existing S3 connections may [drop for a moment](https://docs.aws.amazon.com/AmazonECR/latest/userguide/vpc-endpoints.html) when you add the endpoint, so do it outside busy hours.
+
+## References
+
+### Sources
+
+- [Amazon VPC pricing](https://aws.amazon.com/vpc/pricing/) - NAT gateways, regional NAT gateways and public IPv4 addresses
+- [AWS PrivateLink pricing](https://aws.amazon.com/privatelink/pricing/) - interface endpoints
+- [Gateway endpoints](https://docs.aws.amazon.com/vpc/latest/privatelink/gateway-endpoints.html) - S3 and DynamoDB without a charge
+- [NAT gateway cost advice](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-pricing.html) - what AWS itself suggests
+- [Amazon CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/) - log ingestion and storage
+- [Lab for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/aws) - prices and the calculator
+
+### Further Reading
+
+- [Estimating LLM cost before you build](/blog/llm-cost-estimation)
+- [Terraform plan and safe apply](/blog/terraform-plan-safe-apply)
+
+---
+
+~Seb 👊

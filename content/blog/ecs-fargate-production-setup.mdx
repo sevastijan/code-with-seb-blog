@@ -1,0 +1,232 @@
+---
+title: 'ECS Fargate in Production: A Setup That Survives Long LLM Streams'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['AWS', 'Terraform', 'DevOps', 'LLM']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'A tested Terraform setup for ECS Fargate: network, two IAM roles, timeouts for long LLM streams, scaling, rollback and deploys from GitHub without access keys.'
+---
+
+A production service on ECS Fargate needs a load balancer, at least two tasks, two separate IAM roles, a rollback for failed versions and a deploy role without stored keys. For an app that streams model answers, also change two load balancer timeouts, because the defaults cut long or silent streams.
+
+The defaults were made for short requests. An answer from a language model can take three minutes and stay silent for one of them.
+
+This is part 2 of a three-part series on AWS for AI applications. [Part 1](/blog/aws-lambda-vs-fargate-ai) compares Fargate with Lambda, and [part 3](/blog/aws-hidden-costs-nat-gateway) counts the costs around the compute.
+
+I did not deploy this configuration to AWS. I tested it with Terraform 1.17.3 and a mocked AWS provider, without an account. Such a test proves what the configuration says. It does not prove that AWS accepts it, so run a plan in your own account first. [The full code is in the repository](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/aws).
+
+## The short version
+
+| Setting | Default | For long streams |
+|---|---|---|
+| Load balancer idle timeout | 60 s | longest silent pause plus 30 s |
+| Deregistration delay | 300 s | longest answer plus 60 s |
+| `stopTimeout` of the container | 30 s | 120 s, the maximum |
+| Circuit breaker with rollback | off | on |
+| Scaling metric | none | requests per task, not CPU |
+| Log retention | forever | 30 days |
+
+## The parts and who may talk to whom
+
+- The **load balancer** sits in public subnets and accepts HTTPS from the internet.
+- The **tasks** sit in private subnets. Their security group accepts traffic only from the load balancer's group.
+- Tasks reach the model provider through a NAT gateway or a VPC endpoint.
+
+On Fargate each task gets its own network interface, and image pulls, logs and secrets [go through it](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-task-networking.html). A task without a route to the registry never starts. If a new service hangs in `PENDING`, check the route first.
+
+Private subnets are not the only valid choice. A public address per task with the same strict security group is cheaper, and part 3 shows by how much.
+
+## Two roles that people mix up
+
+ECS has two roles per task, and the names are easy to confuse:
+
+| Role | Who uses it | What it needs |
+|---|---|---|
+| Execution role | ECS, before your code starts | pull the image, write logs, read the secrets it injects |
+| Task role | your code | only the AWS calls the code makes |
+
+If your code only calls a model provider over HTTPS, its task role needs no permissions at all. In my configuration it has none.
+
+This matters more in an AI app. A model with tools can be talked into a bad call, and the task role is the last limit on what that call can reach. The [post on agent permissions](/blog/least-privilege-ai-agent-tools) goes further.
+
+Give the API key as a reference to Secrets Manager:
+
+```hcl
+secrets = [{ name = "PROVIDER_API_KEY", valueFrom = var.secret_arn }]
+```
+
+A plain `environment` value stays readable in the task definition. ECS injects a secret [only when the container starts](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/specifying-sensitive-data.html), so force a new deployment after you rotate the key.
+
+## Three timeouts decide whether a stream survives
+
+Most stream problems on ECS come from three settings that act at different moments.
+
+### 1. Idle timeout: the model is silent
+
+The load balancer closes a connection after [60 seconds without a byte](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-load-balancer-attributes.html). A model that thinks for 90 seconds before the first word is enough.
+
+You have two fixes, and I would use both:
+
+- Raise `idle_timeout` above the longest pause.
+- Send a comment line such as `: ping` every 15 seconds. This also helps with proxies you do not control.
+
+HTTP/2 PING frames [do not reset the timer](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-load-balancer-attributes.html), so the bytes have to be real data.
+
+### 2. Deregistration delay: a new version is coming
+
+Many guides say that a task has 30 seconds to finish when you deploy. For a service behind a load balancer, that is not the first thing that happens.
+
+The [task lifecycle](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-lifecycle-explanation.html) has this order:
+
+1. ECS removes the old task from the target group. New requests go elsewhere.
+2. The load balancer waits for open requests, up to the deregistration delay of 300 seconds.
+3. ECS sends `SIGTERM` to the container.
+4. After `stopTimeout`, ECS sends `SIGKILL`.
+
+So with default settings, an answer shorter than 300 seconds survives a deployment, and the container does not even see a signal before that.
+
+The danger is a shortcut. The AWS guide suggests [a delay of 5 seconds](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/load-balancer-connection-draining.html) to speed up deployments, and the same page warns against it for streaming. Many people copy the value without the warning.
+
+### 3. stopTimeout: the last chance
+
+`stopTimeout` is 30 seconds by default and [120 at most](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task_definition_parameters.html) on Fargate.
+
+It is the only protection for a worker that reads a queue, because nothing drains it first. A job that takes longer than two minutes has to be safe to repeat. The post on [crashed workers](/blog/postgres-job-queue-crashed-workers) shows how.
+
+### Derive all of them from one number
+
+I would not set these values by hand in three places. In the lab, two variables describe the product, and the timeouts follow:
+
+```hcl
+variable "longest_answer_seconds" { default = 180 }
+variable "silence_seconds"        { default = 90 }
+
+resource "aws_lb" "this" {
+  idle_timeout = var.silence_seconds + 30
+}
+
+resource "aws_lb_target_group" "this" {
+  target_type          = "ip"
+  deregistration_delay = var.longest_answer_seconds + 60
+}
+```
+
+The price is a slower deployment: the old tasks may live for four more minutes. If no request is open, the load balancer [finishes at once](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-target-group-attributes.html), although the status changes only after the delay.
+
+## Do not scale a waiting service on CPU
+
+Most examples scale on 60% CPU. A task that waits for a model can hold a hundred open streams and use almost no processor, so this rule never adds a task. Memory or open connections run out first.
+
+Scale on the number of requests per task instead:
+
+```hcl
+target_tracking_scaling_policy_configuration {
+  target_value       = 100
+  scale_out_cooldown = 60
+  scale_in_cooldown  = 300
+  predefined_metric_specification {
+    predefined_metric_type = "ALBRequestCountPerTarget"
+    resource_label         = "${aws_lb.this.arn_suffix}/${aws_lb_target_group.this.arn_suffix}"
+  }
+}
+```
+
+The metric counts requests in a minute, not open ones. Convert with the length of an answer: 100 requests a minute that last 20 seconds each mean about 33 open streams.
+
+Find the real limit of one task with a load test, then set the target to about half. AWS does not support this metric with its [blue/green deployment type](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/service-autoscaling-targettracking.html).
+
+## A failed version should go back by itself
+
+Without a circuit breaker, ECS keeps trying to start a broken version. With one, it returns to the last completed deployment:
+
+```hcl
+deployment_minimum_healthy_percent = 100
+deployment_maximum_percent         = 200
+deployment_circuit_breaker {
+  enable   = true
+  rollback = true
+}
+```
+
+The [circuit breaker](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/deployment-circuit-breaker.html) watches whether tasks start and pass health checks. It does not know that your new prompt gives worse answers. For that you need [a canary with a quality metric](/blog/canary-release-llm-prompts).
+
+Two more details help here:
+
+- Pin the image by digest, not by tag. Then a restarted task always runs the same code.
+- Keep the health check local. If `/health` calls the model provider, the provider's outage restarts all your tasks.
+
+## Deploy from GitHub without access keys
+
+A stored access key works from anywhere and does not expire. GitHub Actions can sign in with a short-lived token instead, and AWS checks which repository and environment it comes from:
+
+```hcl
+StringEquals = {
+  "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+  "token.actions.githubusercontent.com:sub" = "repo:${var.github_repository}:environment:production"
+}
+```
+
+There is a new trap. Repositories created after 15 July 2026 use [an immutable subject format](https://docs.github.com/en/actions/reference/security/oidc) with numeric IDs: `repo:octo-org@123456/octo-repo@456789`. A trust policy copied from an older article will not match, and the error only says that you may not assume the role.
+
+The role itself can do three things: update this one service, register a task definition, and pass exactly two roles to ECS. Without the limit on `iam:PassRole`, the pipeline could start a task with any role that ECS may use.
+
+Note also that a wildcard at the end of the subject lets every branch and pull request deploy. That is one of the mistakes my test looks for.
+
+## Test it without an account
+
+Terraform can run tests against a mocked provider. No request leaves your machine except the download of the provider itself:
+
+```hcl
+mock_provider "aws" {}
+
+run "a_deploy_waits_for_the_longest_answer" {
+  assert {
+    condition     = tonumber(aws_lb_target_group.this.deregistration_delay) >= var.longest_answer_seconds
+    error_message = "The old task is stopped before its longest answer ends."
+  }
+}
+```
+
+The lab has six such tests. A test that never fails proves nothing, so the script then breaks the configuration in five ways:
+
+```text
+caught: drain for 5 seconds
+caught: default idle timeout
+caught: no rollback
+caught: public address
+caught: any branch can deploy
+```
+
+This is useful in review. Someone who shortens the delay to speed up deployments gets a message about streams, not a complaint from users a week later. The [post on Terraform modules](/blog/terraform-modules-best-practices-refactoring) describes this kind of test in more detail.
+
+## Before the first real deployment
+
+1. Run `terraform plan` in a test account and read every line.
+2. Deploy a version with a broken health check and watch it roll back.
+3. Start a three-minute stream, deploy during it, and check that it ends normally.
+4. Remove a task by hand and check that the client can [continue the answer](/blog/resumable-llm-stream-redis-sse).
+
+Steps 2 to 4 are what a mocked test cannot show.
+
+## References
+
+### Sources
+
+- [Amazon ECS task lifecycle](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-lifecycle-explanation.html) - deregistration before the stop signal
+- [Connection draining for ECS](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/load-balancer-connection-draining.html) - the 5-second setting and its warning
+- [Task definition parameters](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task_definition_parameters.html) - `stopTimeout` limits
+- [Load balancer attributes](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-load-balancer-attributes.html) - idle timeout
+- [Task IAM role](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-iam-roles.html) - task role against execution role
+- [GitHub OIDC reference](https://docs.github.com/en/actions/reference/security/oidc) - both formats of the subject claim
+- [Lab for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/aws) - the Terraform code and its tests
+
+### Further Reading
+
+- [Zero-downtime deployment for Node.js](/blog/zero-downtime-deployment-node)
+- [Production Docker image for Node.js](/blog/node-docker-image-production)
+
+---
+
+~Seb 👊
