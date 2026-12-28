@@ -1,0 +1,235 @@
+---
+title: 'ADR Example: Decision Records People Actually Read'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['architecture', 'adr', 'documentation', 'ci-cd', 'teamwork']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'A complete ADR example, a template of five parts, and a 70-line script that shows the right decision record on the pull request that is about to break it.'
+---
+
+Here is a complete ADR example. An architecture decision record is a one-page file in the repository that says what was decided, why, and what it costs. This one covers a move from sending e-mail inside a request to using a queue.
+
+```markdown
+# 3. Move slow work to a queue
+
+Date: 2026-08-17
+Applies-to: apps/api/src/orders/**, apps/worker/**
+Review-when: more than one team adds job types, or we need to
+replay jobs older than a day
+
+## Status
+
+Accepted
+
+Supersedes [2. Send e-mail inside the request](0002-send-email-inside-the-request.md)
+
+## Context
+
+Ordering waits for the mail server and for the courier. When either is
+slow, buyers see a spinner and press the button twice.
+
+We already run Redis for sessions. Nobody on the team has operated Kafka.
+
+## Decision
+
+The API adds a job to a Redis stream and answers at once. A worker sends
+the e-mail and books the courier.
+
+We looked at two other options:
+
+- **BullMQ:** less code, but it owns the data layout, and the reporting
+  service is written in Python.
+- **Kafka:** keeps history for replay. We do not need that today, and it
+  would be the largest system we run.
+
+## Consequences
+
+- A slow mail server no longer blocks an order.
+- A job can run twice, so every handler has to be idempotent.
+- Redis now holds data we cannot lose, so it needs persistence and backups.
+- An order can exist for a few seconds before its e-mail is sent.
+```
+
+The shop is invented. The shape is the one Michael Nygard [described in 2011](https://cognitect.com/blog/2011/11/15/documenting-architecture-decisions), with two extra lines at the top. `Applies-to` and `Review-when` are what make people read it, and most of this article is about them.
+
+This is part 1 of a two-part series on architecture documentation. Part 2 covers [the C4 model as code](/blog/c4-model-diagrams-as-code).
+
+## Why this ADR example works
+
+Read it again as someone who joined last week and wants to replace Redis with Kafka.
+
+- **The context has facts.** Buyers press the button twice, Redis is already there, nobody knows Kafka. If one of these stops being true, the decision is open again.
+- **The options include the reason they lost.** "We do not need that today" tells you exactly what would change the answer.
+- **The consequences include bad ones.** Jobs can run twice, and Redis needs backups. A record with only good news was written to win an argument.
+- **The decision is one sentence in the active voice.** You can check whether the code follows it.
+
+## A bad ADR, for comparison
+
+```markdown
+# 3. Message queue
+
+## Status
+Accepted
+
+## Context
+We need a scalable and reliable solution for asynchronous processing.
+
+## Decision
+We will use Redis Streams, as it is fast, modern and widely adopted.
+
+## Consequences
+The system will be more scalable and easier to maintain.
+```
+
+Nothing here is false, and nothing here helps. The title names a topic, not a choice. The context fits any system. There are no alternatives, so the reader cannot tell whether anyone looked. When someone proposes Kafka next year, the whole discussion starts from zero.
+
+A quick test: replace the name of the technology with its competitor. If the text still reads well, it contains no reasoning.
+
+## An ADR template with five parts
+
+| Part | Question it answers | Length |
+|---|---|---|
+| Title | What did we choose? | A short sentence, such as "Move slow work to a queue" |
+| Status | Is this still true? | One word and a link |
+| Context | What was true when we decided? | 3 to 6 sentences |
+| Decision | What do we do, and what did we reject? | 1 sentence, plus a line for each option |
+| Consequences | What becomes easier, and what becomes harder? | 3 to 5 points, at least one bad |
+
+One page is enough. Martin Fowler's [advice](https://martinfowler.com/bliki/ArchitectureDecisionRecord.html) is to put the most important material first and to stay within a couple of pages. If you prefer a ready-made file, [MADR](https://adr.github.io/madr/) has a minimal and a full version. The tools do not matter much. Pick one format and stop discussing it.
+
+## What deserves a record
+
+Write one when undoing the decision would take more than a few days, or when a new colleague would ask "why on earth is it like this?".
+
+| Worth a record | Not worth one |
+|---|---|
+| Database, queue, framework | A date library |
+| How services talk to each other | Names of folders |
+| Where the business rules live | Formatting rules, the linter has them |
+| A rule you break on purpose | A decision that a test already enforces |
+| Saying no to something popular | Anything you would undo in an afternoon |
+
+The last row on the left is underrated. "We do not use microservices, because..." saves a meeting every six months.
+
+## Never edit the decision, replace it
+
+An accepted record is history. When the decision changes, write a new record and connect the two:
+
+1. The new one says `Supersedes [2. ...]`.
+2. The old one changes its status to `Superseded by [3. ...]`. Nothing else in it changes.
+
+This way a reader can follow the reasoning over time, and see that the old answer was sensible with the old facts. Fixing a typo or a broken link is fine.
+
+Step 2 is easy to forget. Then the folder holds two accepted records that contradict each other, and that is worse than having none. It is also easy to check with a script.
+
+## Why nobody reads decision records
+
+The usual complaint is that a team wrote twenty records and nobody opened them again. The cause is rarely the writing. The records sit in a folder, and nothing brings you there when you need them.
+
+The moment you need a record is when you are about to change the code it covers. So the record should say which code that is, and the pull request should show it. That is the job of `Applies-to`:
+
+```text
+Applies-to: apps/api/src/orders/**, apps/worker/**
+```
+
+I wrote a [small script without dependencies](https://github.com/sevastijan/code-with-seb-blog/blob/main/labs/adr-c4/adr.mjs) with two commands. The first takes a list of changed files and prints the accepted records that cover them:
+
+```bash
+node adr.mjs for docs/decisions $(git diff --name-only origin/main...HEAD)
+```
+
+For a change in `apps/api/src/orders/create.ts` it prints this:
+
+```markdown
+- [1. One API for all business rules](docs/decisions/0001-one-api-for-web-and-worker.md)
+- [3. Move slow work to a queue](docs/decisions/0003-move-slow-work-to-a-queue.md), review when more than one team adds job types, or we need to replay jobs older than a day
+```
+
+Record 2 covers the same folder, but it is superseded, so it stays out. Post the output as a comment on the pull request. The author and the reviewer now see the rule and the reason before the discussion starts.
+
+The core of it is a few lines, thanks to `matchesGlob` in Node's `path` module:
+
+```javascript
+export const covering = (records, files) =>
+  records.filter(({ status, appliesTo }) =>
+    status === 'Accepted' && files.some((file) => appliesTo.some((glob) => matchesGlob(file, glob))));
+```
+
+Keep the patterns narrow. A record that applies to `**` appears on every pull request, and people learn to skip the comment.
+
+## Check the records in CI
+
+The second command validates the folder:
+
+```bash
+node adr.mjs check docs/decisions
+```
+
+It checks that numbers have no gaps, the title matches the file name, the status is a known word, every record has `Applies-to`, and both sides of a replacement point at each other. When I set the replaced record back to `Accepted`, it failed with:
+
+```text
+0003-move-slow-work-to-a-queue.md: 0002-send-email-inside-the-request.md is still marked Accepted
+```
+
+Two branches that both add record 4 will fail as well, once the second one is merged with main. Renumber the later one.
+
+Do not let the script judge the text. A rule such as "the context must have 100 words" produces 100 words.
+
+## When to review a decision
+
+Many templates have a review date. A date tells you that time has passed, and not that anything changed. A condition is more useful:
+
+- "Review when more than one team adds job types"
+- "Review when the table passes 50 million rows"
+- "Review when the vendor changes its price per seat"
+
+Write the condition while you still remember what worried you. If you can measure it, add an alert. Otherwise the comment on the pull request shows it to the people most likely to notice.
+
+## Decision records and coding agents
+
+Coding agents read the repository, and they have no memory of the meeting where you rejected Kafka. A record with a clear decision and rejected options is a good instruction for them.
+
+Do not paste all the records into the agent's instructions file. Point to them instead:
+
+```markdown
+## Architecture decisions
+Before you change files in apps/, run
+`node adr.mjs for docs/decisions <files>` and follow the records it lists.
+If a change needs to break one, stop and propose a new record.
+```
+
+The agent loads only what applies to the files in front of it, which keeps [its context small](/blog/context-engineering-claude-code-guide). An agent can also draft a record from a long discussion. Check the reasons yourself, because a model will happily write convincing ones that nobody had.
+
+## How to start in an existing project
+
+1. Create `docs/decisions` and add the check to CI.
+2. Write record 1 about a decision that people still argue about. Date it today and say in the context that it describes an older choice.
+3. Add a record whenever a pull request discussion goes past ten comments about design.
+4. Add the comment on pull requests once you have about five records.
+
+Do not document the past systematically. Records for decisions nobody questions will not be read, and writing thirty of them is how the habit dies.
+
+## The short version
+
+A good record states facts that can stop being true, options with the reason they lost, and at least one bad consequence. It is replaced and never rewritten. And it finds the reader, because the pull request shows it.
+
+Decisions explain why. For what the system looks like now, you need a diagram that stays correct, and that is [part 2](/blog/c4-model-diagrams-as-code). If the decision in your next record is about splitting a system, [combining a monorepo with services](/blog/mono-services-architecture-combining-the-advantages-of-monorepo-and-microservices) and [Redis Streams compared with Kafka](/blog/redis-streams-practical-guide-vs-kafka) give you options to list.
+
+## References
+
+### Sources
+- [Documenting Architecture Decisions](https://cognitect.com/blog/2011/11/15/documenting-architecture-decisions) - Michael Nygard's original format
+- [Architecture Decision Record](https://martinfowler.com/bliki/ArchitectureDecisionRecord.html) - Martin Fowler on length, order and statuses
+- [AWS: ADR process](https://docs.aws.amazon.com/prescriptive-guidance/latest/architectural-decision-records/adr-process.html) - accepted records are immutable, and code reviews refer to them
+- [MADR](https://adr.github.io/madr/) - Markdown templates, minimal and full
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/adr-c4) - the script and the three records
+
+### Further Reading
+- [Microsoft: maintain an ADR](https://learn.microsoft.com/en-us/azure/well-architected/architect-role/architecture-decision-record) - append-only logs and confidence levels
+- [ADR examples collection](https://github.com/architecture-decision-record/architecture-decision-record) - many templates in one place
+
+---
+
+~Seb 👊

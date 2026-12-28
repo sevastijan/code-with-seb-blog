@@ -1,0 +1,209 @@
+---
+title: 'C4 Model in Practice: Diagrams That Stay Correct'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['architecture', 'c4-model', 'documentation', 'diagrams-as-code', 'structurizr']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'The C4 model with a full example: two diagrams most teams need, one text file that draws them, and a CI check that fails when the diagram and system differ.'
+---
+
+The C4 model describes a software system at four zoom levels: context, containers, components and code. Most teams need only the first two. Its author [recommends](https://c4model.com/diagrams/component) component diagrams only if they add value, and [advises against](https://c4model.com/diagrams/code) code diagrams for long-lived documentation.
+
+Drawing them takes an afternoon. Keeping them true is the hard part. In this article one text file produces every diagram, and a CI check fails when the diagram and the running system stop matching.
+
+This is part 2 of a two-part series on architecture documentation. Part 1 covers [decision records, with a full ADR example](/blog/architecture-decision-record-example).
+
+## The four levels of the C4 model
+
+| Level | Shows | For whom | Do you need it? |
+|---|---|---|---|
+| 1. System context | Your system as one box, its users and the systems around it | Everyone | Yes |
+| 2. Containers | Applications and data stores inside that box | Developers, operations | Yes |
+| 3. Components | The main parts of one container | Developers of that container | Only for a complicated one |
+| 4. Code | Classes and functions | Nobody, your editor shows it | No |
+
+The levels work like a map. You zoom into one box and get a new diagram with the same neighbours around it.
+
+**A container is not a Docker container.** In C4 it is anything that runs or stores data: a web app, an API, a database schema, a bucket, a single serverless function. A library is not a container, because it does not run on its own. This word causes most of the confusion around C4, so say "application or data store" when you explain it to someone new.
+
+## Level 1: system context
+
+The example is an invented shop for used books.
+
+<figure class="prose-figure"><img src="/static/images/c4-context-bookshop.png" alt="C4 system context diagram: buyer and seller use the Bookshop, which charges cards through a payment provider and books pickups with a courier" class="prose-img" /><figcaption class="prose-figcaption">System context: one box for the system, plus people and external systems</figcaption></figure>
+
+It answers three questions: who uses this, what does it depend on, and where does our responsibility end. There is no technology in the boxes, so you can show it to someone from sales.
+
+It looks too simple to be useful. Draw it with the team anyway. The usual surprise is an external system that only one person knew about.
+
+## Level 2: containers
+
+<figure class="prose-figure"><img src="/static/images/c4-containers-bookshop.png" alt="C4 container diagram of the Bookshop: web app, API, worker, PostgreSQL database and Redis Streams queue, with the payment provider and courier outside" class="prose-img" /><figcaption class="prose-figcaption">Containers: what runs, what stores data, and who talks to whom</figcaption></figure>
+
+This is the diagram people come back to. It shows the technology of each part, the protocol on each arrow, and which part talks to the outside.
+
+Two modelling questions come up almost every time:
+
+- **Is a managed database ours or external?** Ours. You do not run Amazon RDS, but you own the schema and the data. The C4 site [says the same about S3 buckets](https://c4model.com/abstractions/container).
+- **How do I draw a message broker?** As separate queues and topics. One box called "Kafka" in the middle, with arrows from everywhere, [hides who depends on whom](https://c4model.com/abstractions/queues-and-topics).
+
+And what about microservices? If one team owns them all, they are containers in one system. If each has its own team, each becomes a [software system of its own](https://c4model.com/abstractions/microservices), and the others see it as a single box.
+
+## Rules that make a diagram readable
+
+The C4 model does not prescribe a notation, but it has [recommendations](https://c4model.com/diagrams/notation). These matter the most:
+
+1. **A title with the type and scope.** "Container diagram for Bookshop".
+2. **Every box has a name, a type and one sentence.** "Worker, container, sends e-mails and books couriers".
+3. **Every arrow has a direction and a verb.** "Adds shipping jobs to" and never just "uses".
+4. **Arrows between containers name the protocol.**
+5. **A legend**, if colours or shapes mean something.
+
+Test it by giving the diagram to someone from another team and saying nothing. Every question they ask is a missing label.
+
+## One model, many diagrams
+
+You can draw C4 in any tool, but with separate drawings the same API box exists three or four times. Rename it, and you have to find every copy.
+
+With [Structurizr](https://docs.structurizr.com/), made by the author of C4, you describe the system once and define views on top. A shortened version of the example:
+
+```text
+workspace "Bookshop" {
+    !identifiers hierarchical
+
+    model {
+        buyer = person "Buyer" "Searches for and orders books"
+        payments = softwareSystem "Payment provider" "Takes card payments"
+
+        shop = softwareSystem "Bookshop" "Lets people buy and sell used books" {
+            web = container "Web app" "Pages for buyers and sellers" "Next.js"
+            api = container "API" "Orders, listings and accounts" "NestJS"
+            db = container "Database" "Orders, listings, accounts" "PostgreSQL"
+        }
+
+        buyer -> shop.web "Searches and orders in" "HTTPS"
+        shop.web -> shop.api "Places orders through" "JSON over HTTPS"
+        shop.api -> shop.db "Stores orders in" "SQL"
+        shop.api -> payments "Charges cards with" "JSON over HTTPS"
+    }
+
+    views {
+        systemContext shop {
+            include *
+            autoLayout lr
+        }
+        container shop {
+            include *
+            autoLayout lr
+        }
+    }
+}
+```
+
+Notice what is missing: nobody wrote that the shop talks to the payment provider. The API does, so the context diagram gets that arrow by itself.
+
+In the full example with four views, I renamed the API. That was **one changed line in the model, and three diagrams updated**.
+
+## Structurizr Lite and the CLI are gone
+
+Most tutorials tell you to install Structurizr Lite, or the Structurizr CLI. Both have [reached end of life](https://docs.structurizr.com/), together with the on-premises version and the cloud service. One tool replaces them:
+
+```bash
+curl -O https://download.structurizr.com/structurizr.war
+
+# View and arrange the diagrams in a browser
+java -jar structurizr.war local
+
+# Check the syntax
+java -jar structurizr.war validate -workspace workspace.dsl
+
+# Check the quality of the model
+java -jar structurizr.war inspect -workspace workspace.dsl
+
+# Create Mermaid files
+java -jar structurizr.war export -workspace workspace.dsl -format mermaid -output diagrams
+```
+
+It needs Java 21, and there is a Docker image. Every command [is free except `server`](https://docs.structurizr.com/commands).
+
+`inspect` is worth adding to CI. On my first draft it reported a relationship without a technology and a system with no decision records. You can fix the second one by pointing `!adrs` at the folder from [part 1](/blog/architecture-decision-record-example). Structurizr then shows the records next to the diagrams, and it understood the links between replaced ones.
+
+One warning about the Mermaid export. The files rendered correctly with Mermaid 11.17. With Mermaid 13.0, the same files showed raw HTML tags inside the boxes. The images in this article were made with version 11, and I moved one overlapping label by hand. Check your version before you publish exported files.
+
+## Alternatives to Structurizr
+
+| Tool | Good for | Watch out for |
+|---|---|---|
+| Structurizr | Several diagrams from one model | A new syntax, and Java |
+| [Mermaid](https://mermaid.js.org/syntax/c4.html) `C4Context` and `C4Container` | One small diagram in a README | Each diagram is separate, and the layout depends on the order of the lines |
+| [C4-PlantUML](https://github.com/plantuml-stdlib/C4-PlantUML) | Teams that already use PlantUML | Each diagram is separate |
+| [LikeC4](https://likec4.dev/) | A model as code with interactive views | Its own syntax, close to Structurizr's |
+| A whiteboard or drawing tool | Workshops and new ideas | Out of date by the next sprint |
+
+For one diagram, use Mermaid in the README. Move to a model when the same box appears in a second diagram.
+
+## Fail the build when the diagram is wrong
+
+A diagram as code is still only as true as the last person who remembered it. But the container level has a useful property: it lists what runs, and so does your deployment configuration. You can compare the two.
+
+The model exports to JSON, and Docker Compose can print its service names. The [script](https://github.com/sevastijan/code-with-seb-blog/blob/main/labs/adr-c4/drift.mjs) is about 20 lines:
+
+```bash
+java -jar structurizr.war export -workspace workspace.dsl -format json -output build
+node drift.mjs build/workspace.json $(docker compose config --services)
+```
+
+I added a search service to the list and left out the worker:
+
+```text
+running but not in the diagram: search
+in the diagram but not running: worker
+```
+
+The build fails, and the person who added the service updates the diagram in the same pull request, while they still know why it exists.
+
+The identifiers in the model have to match the service names, so `shop.api` in Structurizr is `api` in Compose. With Kubernetes or Terraform, compare against the list of deployments. Things that are not services, such as a bucket or a single-page app, go on a short list of exceptions.
+
+This check covers the boxes and not the arrows. Arrows can be compared with traces, if you have [distributed tracing](/blog/nextjs-opentelemetry-observability-guide) in place, but start with the boxes. A missing service misleads people far more than a missing arrow.
+
+## Dynamic and deployment diagrams
+
+Two extra types are worth knowing:
+
+- **Dynamic:** the numbered steps of one scenario, such as placing an order. Use it for the flow that every newcomer asks about, and for incidents.
+- **Deployment:** which containers run where, for one environment. Useful with several regions or networks. For a single cluster, the configuration is clearer.
+
+Structurizr draws both from the same model. Each scenario needs its own list of steps, so make one or two, not twenty.
+
+## Common mistakes with C4
+
+- **Mixing levels.** A class next to a database. If one box is much smaller than its neighbours, it belongs one level down.
+- **Everything on one page.** Above about 15 boxes, make one diagram for each area. The C4 author [suggests the same](https://c4model.com/faq).
+- **Component diagrams for every service.** They change weekly and nobody updates them.
+- **A diagram of the plan, presented as the present.** Put "target" in the title, or keep it in a branch.
+- **Using C4 for a process.** For business processes, states or data models, use the diagram type made for it.
+
+## The short version
+
+Draw the context and the containers. Give every arrow a verb. Keep the model in the repository, let CI compare it with what you deploy, and skip the levels that nobody would update.
+
+C4 also works well when you have to explain a design in a short time, since it gives you an order: context first, then containers, then one detail. That is a good structure for a [system design interview](/blog/frontend-system-design-interview-2026-guide) as well.
+
+## References
+
+### Sources
+- [C4 model](https://c4model.com/) - definitions of the levels, notation, queues, microservices and FAQ
+- [Structurizr documentation](https://docs.structurizr.com/) - DSL, commands and end-of-life notices
+- [Structurizr binaries](https://docs.structurizr.com/binaries) - Docker image, Java version and downloads
+- [Mermaid C4 diagrams](https://mermaid.js.org/syntax/c4.html) - supported diagram types and layout limits
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/adr-c4) - the full workspace, the drift check and the tests
+
+### Further Reading
+- [Structurizr DSL tutorial](https://docs.structurizr.com/dsl/tutorial) - the syntax step by step
+- [Spotify: software visualization](https://engineering.atspotify.com/2022/7/software-visualization-challenge-accepted) - C4 across many teams
+
+---
+
+~Seb 👊
