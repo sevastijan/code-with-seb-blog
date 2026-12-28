@@ -1,0 +1,183 @@
+---
+title: 'Retry Storm: How Retries Keep a Service Down'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['resilience', 'architecture', 'backend', 'nodejs', 'reliability']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'After a 10-second outage, a service at 80% load never recovered: a retry storm sent 4 times the traffic. Jitter did not help. A retry budget did, and one server fix.'
+---
+
+A service stops for 10 seconds and then works again. It is healthy, and it can handle more traffic than it gets. Two minutes later, it still has not answered a single request in time.
+
+That is a retry storm. I simulated one, with a perfectly normal setup: three retries, exponential backoff, and jitter. The service never recovered in the three minutes that I simulated. **Without any retries, it was back to normal after 35 seconds.**
+
+This article shows why that happens, and tests what stops it.
+
+This is part 2 of a two-part series on retries. Part 1 compares [backoff strategies](/blog/exponential-backoff-jitter-tested).
+
+## The experiment
+
+The service handles 100 requests per second and gets 80. It has a queue for requests that wait. Clients give up after 1 second and may try again up to three times.
+
+After 30 seconds, the service stops for 10 seconds. Then it works again at full speed.
+
+| Clients | Calls per second after the outage | Answered in time, two minutes later | Back to normal after |
+|---|---|---|---|
+| No retries | 80 | 80 per second | 35 s |
+| 3 retries at once | 308 | **0** | never |
+| 3 retries, backoff and jitter | 315 | **0** | never |
+| The same, with a retry budget of 10% | 88 | 80 per second | 67 s |
+
+"Never" means within the simulation. Nothing in it would have changed later, because the traffic did not change.
+
+## Why it does not recover
+
+During the outage, 800 requests collect in the queue. When the service starts again, it works through them in order. But their clients gave up long ago. **The service is busy, and every answer goes to someone who is no longer there.**
+
+Meanwhile, new requests wait behind the old ones. They wait longer than a second, so their clients also give up, and try again. Now each user produces four calls. The service gets more than 300 per second and can handle 100. The queue never gets shorter.
+
+The original problem is gone. The overload now keeps itself alive. Researchers call this a [metastable failure](https://www.usenix.org/conference/osdi22/presentation/huang-lexiang), and they found it behind real outages at large companies.
+
+From the outside, it is confusing. The processor is busy, there are no errors in the service, and restarting it helps for a moment, until the retries fill the queue again.
+
+### Why jitter does not help here
+
+Jitter spreads retries over time, so there are no peaks. That solved the problem in part 1, where 1,000 clients had to be served once.
+
+Here, new users keep coming. Spreading 300 calls per second evenly still gives you 300 calls per second. **Backoff and jitter change when the retries arrive, not how many there are.**
+
+## Fix 1: a retry budget
+
+A retry budget limits retries to a share of the normal traffic, for example one retry for every ten requests. If a few calls fail, all of them can be repeated. If everything fails, almost none are.
+
+```javascript
+export class RetryBudget {
+  #tokens;
+  constructor({ ratio = 0.1, max = 10 } = {}) {
+    this.ratio = ratio;
+    this.max = max;
+    this.#tokens = max;
+  }
+  onRequest() {
+    this.#tokens = Math.min(this.max, this.#tokens + this.ratio);
+  }
+  take() {
+    if (this.#tokens < 1) return false;
+    this.#tokens--;
+    return true;
+  }
+}
+```
+
+Each new request adds a tenth of a token, and each retry takes a whole one. In the `retry` function from part 1, it needs two more lines: `budget.onRequest()` at the start, and `if (!budget.take()) throw error` before the wait.
+
+I tested it with 200 requests that all fail. Without a budget, that makes 600 calls. With it, there were **229**.
+
+Create one budget per service that you call, and share it between all requests in your process. A budget per request does nothing.
+
+This is not a new idea. Google describes the same 10% rule in its book on [handling overload](https://sre.google/sre-book/handling-overload/), and Amazon [added a token bucket for retries](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/) to its SDK in 2016.
+
+In the table, the version with a budget took 67 seconds, longer than no retries at all. That is the price. In return, you keep the retries that help on a normal day, when one call in a hundred fails.
+
+## Fix 2: do not answer people who have left
+
+The second fix is in the service. Before it starts to work on a request, it checks whether the client is still waiting. If not, it throws the request away.
+
+I ran the worst case again, with three retries at once and no budget, and changed only that:
+
+| Service | Answered in time, first 20 seconds | Back to normal after |
+|---|---|---|
+| Works through the whole queue | 0 per second | never |
+| Drops requests that are too old | 80 per second | **at once** |
+
+This was the strongest fix of all. The old queue disappears in a moment, and new requests get their answers in time, so nobody retries.
+
+To do this, the service has to know the deadline. You can send it with the request:
+
+```javascript
+// Client: how long will I wait?
+headers: { 'x-deadline-ms': String(Date.now() + 1000) }
+
+// Service: is it still worth starting?
+if (Date.now() > Number(req.headers['x-deadline-ms'])) {
+  return res.status(503).end();
+}
+```
+
+This example compares the clocks of two machines. If you cannot trust them, send the remaining time, and let the service add it to the moment when the request arrived.
+
+If you cannot change the client, use the time in the queue: whoever has waited longer than a typical client would, has probably left. And keep queues short. A queue that holds 10 seconds of work, for clients who wait 1 second, can only store useless work.
+
+For jobs in the background the opposite is true. Nobody has left, and a long queue is fine.
+
+## Retry in one place only
+
+Most systems have several layers: a browser calls your API, the API calls a service, and the service calls a database. If each of them tries three times, the attempts multiply:
+
+| Layers that retry | Calls to the last service for one click |
+|---|---|
+| 1 | 3 |
+| 2 | 9 |
+| 3 | 27 |
+| 4 | 81 |
+
+The last service gets 81 calls for one click, exactly when it has a problem.
+
+Nobody decides to build this. One layer is an SDK with retries that nobody noticed. The [Claude SDK](https://platform.claude.com/docs/en/api/errors), for example, makes up to three attempts by default. If you wrap it in your own function with three attempts, you have nine.
+
+Choose one layer, and switch off retries in the others. It should usually be the layer directly above the call that fails, because it knows what went wrong. The layers above pass the error on.
+
+When a layer has used all its attempts, it should say so. Return an error that the caller will not retry, or add a header such as `x-should-retry: false`.
+
+## Budget or circuit breaker?
+
+Both limit the damage, in different ways:
+
+| | Retry budget | Circuit breaker |
+|---|---|---|
+| Stops | Extra calls | All calls |
+| First attempts | Always go through | Refused while it is open |
+| Helps against | Overload from your retries | Your own workers waiting for a broken service |
+| Can go wrong by | Allowing too few retries | Opening when the service is fine |
+
+A budget is simpler and cannot switch off a service that works. I would always use it when there are retries. Add a [circuit breaker](/blog/circuit-breaker-pattern-nodejs) when waiting for the other service hurts the rest of your app.
+
+## How to notice a retry storm
+
+Your normal charts may not show one, because retries look like traffic. Measure these:
+
+- **Calls divided by requests.** On a normal day, it is close to 1. If it goes above 1.2, something is failing. At 3, you are in a storm.
+- **Attempt number** in every log line, so that you can tell new requests from repeated ones.
+- **Work that nobody received.** Count answers that were ready after the client had left.
+- **Age of the oldest request in the queue.** If it is higher than the time limit of your clients, all work is useless.
+
+If you are in the middle of one, adding servers may not be enough, because the traffic is several times higher than normal. Reduce the load first: switch off retries, refuse a part of the requests at the door, or empty the queue. Then let the traffic back in slowly. Prepare a switch for this in advance.
+
+## What the simulation leaves out
+
+It has one service, one queue, steady traffic, and clients who give up after exactly one second. Real users close the page or press the button again. Real services also get slower under load, which makes the problem worse.
+
+The 80% load matters too. The service had 20 free places per second to work through the queue. With 50% load, it would have had more room to recover. Run the lab with your own numbers before you use mine.
+
+## The short version
+
+A retry is a bet that the problem is short and small. When it is not, retries multiply the traffic and keep the service down. Backoff and jitter do not change that. Limit retries to about 10% of your requests, retry in one layer only, and let the service drop requests that nobody is waiting for. Then a short outage stays short.
+
+## References
+
+### Sources
+- [Metastable Failures in the Wild](https://www.usenix.org/conference/osdi22/presentation/huang-lexiang) - a study of outages that keep themselves alive
+- [Handling Overload](https://sre.google/sre-book/handling-overload/) - Google's retry budgets
+- [Timeouts, retries, and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/) - retry in one place, and the token bucket in the AWS SDK
+- [Claude API errors](https://platform.claude.com/docs/en/api/errors) - default retries in the SDK
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/retry-backoff) - the storm, the layers and the budget
+
+### Further Reading
+- [Circuit breaker for LLM APIs](/blog/circuit-breaker-llm-api) - when calls take 30 seconds even on a good day
+- [Token bucket in Redis](/blog/token-bucket-algorithm-redis-rate-limiter) - refusing part of the traffic at the door
+
+---
+
+~Seb 👊

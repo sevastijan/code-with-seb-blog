@@ -1,0 +1,183 @@
+---
+title: 'Exponential Backoff Without Jitter Can Be Worse Than None'
+date: '2026-12-28'
+category: 'Development'
+tags: ['resilience', 'backend', 'nodejs', 'architecture', 'api']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Exponential backoff without jitter left 9% of 1,000 clients waiting after 10 minutes. With jitter, 99% were done in 19 seconds. Five retry strategies compared.'
+---
+
+"Use exponential backoff" is the standard advice for retries. After each failure, wait twice as long as before: 1 second, 2, 4, 8. It gives the other service time to recover.
+
+I simulated 1,000 clients that fail at the same moment and then retry. With exponential backoff alone, half of them needed **five minutes**, and 90 were still waiting after ten. Retrying every second, the "bad" solution, was finished in under 40 seconds.
+
+The missing part is a random element, called jitter. With it, 99% of the clients were done in 19 seconds, with a fifth of the calls.
+
+This is part 1 of a two-part series on retries. Part 2 shows [how retries keep a service down](/blog/retry-storm-retry-budget) after the original problem is gone.
+
+## Five ways to wait
+
+The service in my simulation accepts 100 calls per second and refuses the rest. At the start, 1,000 clients call it within 50 milliseconds. That happens after a short outage, a deployment, or a job that starts at the full hour.
+
+Each strategy decides how long a client waits after failure number n. The waiting time never goes above 20 seconds:
+
+| Strategy | Waiting time |
+|---|---|
+| Fixed | 1 second |
+| Exponential | 1, 2, 4, 8, 16, 20, 20 ... |
+| Equal jitter | Half of the exponential time, plus a random part of the other half |
+| Full jitter | Random, between 0 and the exponential time |
+| Decorrelated jitter | Random, between 1 second and three times the previous wait |
+
+The results are averages of 20 runs:
+
+| Strategy | Total calls | Half done after | 99% done after | Busiest moment later |
+|---|---|---|---|---|
+| Fixed, 1 second | 19,750 | 19 s | 39 s | 990 calls in 100 ms |
+| Exponential, no jitter | 19,496 | 302 s | over 10 min | 990 calls in 100 ms |
+| Equal jitter | 4,302 | 8.8 s | 27 s | 213 |
+| Full jitter | 4,214 | **4.9 s** | 19 s | 149 |
+| Decorrelated jitter | **3,120** | 5.9 s | 19 s | **69** |
+
+The minimum possible time is about 10 seconds, because the service handles 100 calls per second.
+
+## Why backoff alone does so badly
+
+All clients failed together, so they all wait 1 second and come back together. The service accepts 10 of them and refuses 990. Those wait 2 seconds and come back together again.
+
+Longer waits do not solve this. **They only add more empty time between the crowds.** The service has nothing to do for 20 seconds, then gets 900 calls at once, accepts 10, and has nothing to do again. That is why a fixed second is faster here: the crowds are the same, but they come more often.
+
+Jitter spreads the clients over the whole waiting time. The service gets a steady stream that it can work through.
+
+My simulation is a hard case, because all clients start within 50 milliseconds, and the service accepts very few at a time. With traffic that is spread out anyway, the difference is smaller. But retries matter most when many things fail at once, and then you are in the hard case.
+
+## Which one to use
+
+**Full jitter** is a good default. It is one line of code, and it was the fastest for half of the clients:
+
+```javascript
+const wait = Math.random() * Math.min(capMs, baseMs * 2 ** attempt);
+```
+
+It can choose a wait close to zero. That looks wrong, and it is fine, because only a few clients get such a short time.
+
+**Decorrelated jitter** made the fewest calls and had the smallest peak in my test, because it never waits less than a second. Choose it if refused calls are expensive for the service. You have to remember the previous wait.
+
+I would not choose equal jitter. It was slower than full jitter and made about as many calls.
+
+Amazon's engineers [compared the same strategies](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/) years ago and also recommend jitter. If you use an SDK from a large provider, you probably have it already. Check before you write your own.
+
+## What to retry
+
+Waiting is the easy half. The harder question is whether another attempt makes sense at all.
+
+| Failure | Retry? |
+|---|---|
+| Connection lost, timeout | Yes, if repeating the call is safe |
+| 408, 429, 500, 502, 503, 504 | Yes, if repeating the call is safe |
+| 529 from the Claude API | Yes. It means that the API is overloaded |
+| 400, 401, 403, 404, 422 | No. The second answer will be the same |
+| 429 because a budget is used up | No. Waiting a few seconds does not help |
+
+"If repeating the call is safe" is the important part. After a timeout, you do not know whether the other side did the work. A second attempt to read a page is harmless. A second attempt to charge a card may charge it twice.
+
+So retry calls that change something only if the service can recognise a repeated request, usually through an idempotency key. The key must be created **before** the first attempt and stay the same for all of them.
+
+### Listen to the service
+
+If a response contains `Retry-After`, use that time and not your own. The service knows more than you do. Some APIs also tell you when not to retry: both the [Claude](https://platform.claude.com/docs/en/api/errors) and [OpenAI](https://developers.openai.com/api/docs/guides/rate-limits) documentation describe an `x-should-retry` header.
+
+If the time in `Retry-After` is longer than your user will wait, do not wait. Return an error with a useful message, or move the work to a queue.
+
+## Set a limit for the whole operation
+
+Many retry functions limit the number of attempts and the time of each one. The total is a surprise:
+
+- 3 attempts with 30 seconds each, plus waiting, is more than 90 seconds.
+- Your user left after 10.
+- The server in front of yours may have given up after 30 or 60.
+
+Work backwards. If the user should get an answer within 15 seconds, then 15 seconds is the limit for everything, including retries and waiting. This function does that:
+
+```javascript
+const sleep = (ms, signal) => new Promise((resolve, reject) => {
+  const timer = setTimeout(resolve, ms);
+  signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+});
+
+const RETRYABLE = new Set([408, 429, 500, 502, 503, 504, 529]);
+const canRetry = (error) => error.status === undefined || RETRYABLE.has(error.status);
+
+export async function retry(call, {
+  attempts = 3, baseMs = 500, capMs = 8000, attemptMs = 5000, totalMs = 15_000,
+} = {}) {
+  const deadline = Date.now() + totalMs;
+  const total = AbortSignal.timeout(totalMs);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await call(AbortSignal.any([total, AbortSignal.timeout(attemptMs)]));
+    } catch (error) {
+      if (attempt + 1 >= attempts || total.aborted || !canRetry(error)) throw error;
+      const backoff = Math.random() * Math.min(capMs, baseMs * 2 ** attempt);
+      const wait = error.retryAfterMs ?? backoff;
+      if (Date.now() + wait >= deadline) throw error;
+      await sleep(wait, total);
+    }
+  }
+}
+```
+
+You use it by passing the signal on, so that a call that takes too long is really cancelled:
+
+```javascript
+const user = await retry(async (signal) => {
+  const res = await fetch(url, { signal });
+  if (!res.ok) {
+    const seconds = Number(res.headers.get('retry-after'));
+    throw Object.assign(new Error(`Status ${res.status}`), {
+      status: res.status,
+      retryAfterMs: seconds > 0 ? seconds * 1000 : undefined,
+    });
+  }
+  return res.json();
+});
+```
+
+`Retry-After` can also be a date. This code then falls back to its own waiting time, which is acceptable for most cases.
+
+An error without a status counts as a network problem here. That also includes a bug in your own code, such as reading a field of `undefined`. If you want to be strict, check the type of the error too.
+
+## Test it without waiting
+
+Retry code runs only when something is broken, so it is often broken itself. These are the cases I check, with waiting times of a few milliseconds:
+
+- A 503 is tried three times, and a 400 once.
+- Two failures and then a success return the result.
+- A `Retry-After` is respected, and one that is too long stops at once.
+- A call that never answers ends at the total limit, not at attempts times limit.
+
+The last test finds the most mistakes. All four are in the [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/retry-backoff).
+
+## The short version
+
+Never use exponential backoff without jitter. When many clients fail together, it brings them all back together, only later. Use full jitter, follow `Retry-After`, and retry only what can succeed and is safe to repeat. Give the whole operation one time limit, based on how long somebody will wait for it.
+
+Next: [why retries can keep a service down](/blog/retry-storm-retry-budget), even with perfect backoff and jitter.
+
+## References
+
+### Sources
+- [Exponential Backoff And Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/) - the AWS article that compares these strategies
+- [Timeouts, retries, and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/) - Amazon Builders' Library
+- [Claude API errors](https://platform.claude.com/docs/en/api/errors) - which errors the SDK retries, and how long it waits
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/retry-backoff) - the simulation, the function and its tests
+
+### Further Reading
+- [Token bucket in Redis](/blog/token-bucket-algorithm-redis-rate-limiter) - the other side: how a service calculates `Retry-After`
+- [LangGraph checkpoints](/blog/langgraph-checkpointer-durability-postgres) - what is repeated when an agent continues after a crash
+
+---
+
+~Seb 👊

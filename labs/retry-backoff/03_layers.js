@@ -1,0 +1,2 @@
+/** Calls that reach the last service when every layer tries up to three times and everything fails. */
+for (const layers of [1, 2, 3, 4]) { let calls = 0; const call = async n => { if (n === 0) { calls++; throw new Error("down"); } for (let i = 1; ; i++) try { return await call(n - 1); } catch (e) { if (i === 3) throw e; } }; await call(layers).catch(() => {}); console.log(`${layers} layers: ${calls} calls`); }

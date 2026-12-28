@@ -1,0 +1,13 @@
+/** A service with a queue handles 100 calls per second and gets 80. It stops for 10 seconds. Clients wait 1 second, then try again. Does it recover? */
+import { random } from "./random.js";
+const RATE = 100, LOAD = 80, TIMEOUT = 1, END = 180;
+function run(policy, seed) { const r = random(seed), queue = [], timers = []; let budget = policy.budget ? 10 : Infinity, sent = 0, next = 0, clock = 0; const good = new Array(END).fill(0), calls = new Array(END).fill(0);
+  const push = (at, n, start) => timers.push({ at, n, start }); for (let t = 0; t < END; t += -Math.log(1 - r()) / LOAD) push(t, 0, t);
+  const buckets = Array.from({ length: END * 100 + 1 }, () => []); const put = e => { const i = Math.floor(e.at * 100); if (i < buckets.length) buckets[i].push(e); }; timers.forEach(put); let served = 0;
+  for (let i = 0; i < END * 100; i++) { const now = i / 100;
+    for (const e of buckets[i]) { if (e.check) { if (e.call.done) continue; e.call.gone = true; if (e.n >= policy.retries) continue; if (policy.budget) { if (budget < 1) continue; budget--; } const w = policy.wait ? r() * Math.min(20, 2 ** e.n) : .01; put({ at: now + Math.max(.01, w), n: e.n + 1 }); continue; }
+      if (e.n === 0 && policy.budget) budget = Math.min(10, budget + .1); calls[Math.floor(now)]++; if (queue.length >= 1000) { const call = { done: false }; put({ at: now + .01, check: true, call, n: e.n }); continue; } const call = { done: false }; queue.push(call); put({ at: now + TIMEOUT, check: true, call, n: e.n }); }
+    if (now < 30 || now >= 40) { const c = queue.shift(); if (c && !c.gone) { c.done = true; good[Math.floor(now)]++; } else if (c && policy.skip) { while (queue.length && queue[0].gone) queue.shift(); } } }
+  const avg = (a, f, t) => a.slice(f, t).reduce((x, y) => x + y, 0) / (t - f); const back = good.findIndex((_, s) => s >= 40 && s < END - 10 && avg(good, s, s + 10) >= LOAD * .95); return [avg(calls, 40, 60), avg(good, 40, 60), avg(good, 150, 180), back < 0 ? Infinity : back - 40]; }
+const policies = { "no retries": { retries: 0 }, "3 retries at once": { retries: 3 }, "3 retries, backoff + jitter": { retries: 3, wait: true }, "same, with a 10% budget": { retries: 3, wait: true, budget: true }, "3 at once, server drops old calls": { retries: 3, skip: true } };
+for (const [name, p] of Object.entries(policies)) { const rows = Array.from({ length: 10 }, (_, s) => run(p, s + 1)), m = i => rows.map(r => r[i]).sort((a, b) => a - b)[5]; console.log(`${name.padEnd(36)} calls/s after the outage ${m(0).toFixed(0).padStart(4)}  answered in time/s: first 20 s ${m(1).toFixed(0).padStart(3)}, two minutes later ${m(2).toFixed(0).padStart(3)}  back to normal after ${m(3) === Infinity ? "never" : m(3) + " s"}`); }
