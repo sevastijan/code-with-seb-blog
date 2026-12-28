@@ -1,0 +1,262 @@
+---
+title: 'Idempotency Key in Postgres: 435 Double Charges Later'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['idempotency', 'postgresql', 'api-design', 'payments', 'nodejs']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'How to handle an idempotency key in Postgres. I tested six handlers with duplicates and 100 server kills. The usual check-then-insert charged customers twice.'
+---
+
+An idempotency key is an id that a client sends with a request, so that the server can recognise the same request when it comes again. The first one does the work, and every repeat gets the first answer.
+
+The usual way to build it is to look the key up, do the work, and save the key at the end. In my test, **that version charged every single customer three times** when three copies arrived together. It also charged 435 of 6,716 customers twice when I killed the server 100 times.
+
+This article compares six ways to handle a key, and ends with a function of about 40 lines that you can use.
+
+This is part 1 of a three-part series. Part 2 covers [duplicate webhooks and events](/blog/webhook-idempotency-duplicate-events), and part 3 is about [idempotent tools for AI agents](/blog/idempotent-tools-ai-agents).
+
+## Why the same request comes twice
+
+A client sends a payment and the connection drops. It cannot know which of these happened:
+
+- The request never arrived.
+- The server crashed in the middle.
+- The payment went through, and only the answer was lost.
+
+Retrying is wrong in the third case, and giving up is wrong in the first two. A key removes the question. The client creates it once, **before the first attempt**, and sends it with every repeat:
+
+```http
+POST /payments
+Idempotency-Key: 6f1c2b1e-5d0a-4c55-9d0e-0c6f6f1b8a37
+Content-Type: application/json
+
+{ "order_id": "ord_1042", "amount": 4999 }
+```
+
+`GET`, `PUT` and `DELETE` are supposed to be safe to repeat without a key. The key is for `POST`, and for any other call that adds something. Retries come from more places than your own code: SDKs, proxies, job queues and people who click twice. How often to retry is a separate topic, which I tested in [backoff and jitter](/blog/exponential-backoff-jitter-tested).
+
+## Test 1: three copies at the same time
+
+I sent 500 payments, each one three times. The provider needs about 20 ms for a charge. The gap is the time between the copies.
+
+| Handler | Gap 0 ms | Gap 5 ms | Gap 100 ms |
+|---|---|---|---|
+| No key | 1,500 charges | 1,500 | 1,500 |
+| Look up, work, save | **1,500 charges** | **1,500** | 500 |
+| Claim the key, work, save | 500 | 500 | 500 |
+| All in one transaction | 500 | 500 | 500 |
+
+Look at the second row. With a gap of 100 ms it is perfect, so it passes a test that sends one request after another. With copies that arrive during the work, it is the same as no key at all. All three requests look, all three find nothing, and all three charge.
+
+So **write the key before the work, not after it**. A primary key on the table then decides who is first:
+
+```sql
+INSERT INTO api_keys_seen (account_id, key, request_hash, locked_until)
+VALUES ($1, $2, $3, now() + interval '60 seconds')
+ON CONFLICT DO NOTHING;
+```
+
+One row inserted means that you own the key. No row means that somebody else does. No separate lock is needed.
+
+What should the second request get while the first one is still running? In my test the claiming handler answered `409` in about 1 ms, and the client tries again a moment later. The [draft standard for the header](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/) says the same. In the one-transaction version, the second request waits until the first is done.
+
+## Test 2: a server that dies in the middle
+
+Now the harder part. Ten clients send payments and repeat each one with the same key until they get an answer. During that time I kill the server process 100 times.
+
+| Handler | Payments | Charged twice | Never got an answer |
+|---|---|---|---|
+| Look up, work, save | 6,716 | **435** | 0 |
+| Claim, work, save | 911 | 0 | **132** |
+| Claim with a lease | 3,194 | **233** | 0 |
+| Claim with a lease, key passed to the provider | 3,296 | 0 | 0 |
+| One transaction, external charge | 7,129 | **471** | 0 |
+| One transaction, work in the same database | 7,284 | 0 | 0 |
+
+The number of payments differs because stuck keys and waiting leases slow the clients down. Each row fails for its own reason.
+
+### Claimed keys can get stuck
+
+The simple claim never charges twice. But when the server dies after the claim, the key stays "in progress" forever, and the client sees `409` until it gives up. 132 customers ended there, and nobody can tell which of them already paid.
+
+### A lease frees the key, and brings back the double charge
+
+A lease is a claim with an end time. After that time, the next request may take over. No key is stuck now, but the new owner cannot know whether the old one charged before it died. So it charges again: 233 times.
+
+### A transaction does not cover the outside world
+
+In one transaction, a crash rolls the key back. That is right for your own tables and wrong for a call to somebody else. The charge stays, the key is gone, and the retry charges again: 471 times.
+
+Two rows are clean, and they give you the whole rule:
+
+- **The work is only in your database:** put the key and the work into one transaction.
+- **The work calls another system:** claim the key with a lease, and pass a key on to that system.
+
+A payment provider that accepts its own idempotency key makes the takeover harmless. The second call returns the first charge. If the other system has no such key, no code on your side can close the gap completely. Then save "started" before the call, and check with the other system before you repeat it. I wrote about this problem in [saga steps](/blog/saga-pattern-compensating-transactions).
+
+## Do not hold a transaction during a slow call
+
+The one-transaction version has a second problem. It keeps a database connection while it waits for the provider.
+
+I sent 20 payments per second through a pool of 10 connections, with a provider that takes one second. At the same time, another part of the app ran `SELECT 1`:
+
+| Handler | Median wait of the other query | 99th percentile |
+|---|---|---|
+| Claim, work, save | 0.7 ms | 1.6 ms |
+| One transaction | **5,060 ms** | **9,591 ms** |
+
+A slow payment provider took down every page that needs the database. The claim uses a connection for a moment before the call, and for a moment after it.
+
+## The code
+
+The table first. The key belongs to an account:
+
+```sql
+CREATE TABLE api_keys_seen (
+  account_id   bigint NOT NULL,
+  key          text NOT NULL CHECK (length(key) <= 255),
+  request_hash text NOT NULL,
+  locked_until timestamptz NOT NULL,
+  status       int,
+  response     jsonb,
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (account_id, key)
+);
+```
+
+Without `account_id`, one customer could send the key of another and receive a stranger's saved response. Take the account from the login, never from the request body.
+
+```javascript
+import { createHash } from 'node:crypto';
+
+const hashOf = (body) => createHash('sha256').update(JSON.stringify(body)).digest('hex');
+
+/** Runs `work` once for each key and gives every repeated request the first answer. */
+export async function idempotent(db, { account, key, body }, work) {
+  const hash = hashOf(body);
+  const claim = await db.query(
+    `INSERT INTO api_keys_seen (account_id, key, request_hash, locked_until)
+     VALUES ($1, $2, $3, now() + interval '60 seconds')
+     ON CONFLICT (account_id, key) DO UPDATE SET locked_until = excluded.locked_until
+       WHERE api_keys_seen.request_hash = excluded.request_hash
+         AND api_keys_seen.status IS NULL
+         AND api_keys_seen.locked_until < now()
+     RETURNING locked_until::text AS lease`,
+    [account, key, hash]);
+
+  if (claim.rowCount === 0) {
+    const { rows: [seen] } = await db.query(
+      'SELECT request_hash, status, response FROM api_keys_seen WHERE account_id = $1 AND key = $2',
+      [account, key]);
+    if (seen.request_hash !== hash) return { status: 422, body: { error: 'key_used_for_another_request' } };
+    if (seen.status === null) return { status: 409, body: { error: 'request_in_progress' } };
+    return { status: seen.status, body: seen.response };
+  }
+
+  const { lease } = claim.rows[0];
+  try {
+    const result = await work(hashOf([account, key]));
+    await db.query(
+      'UPDATE api_keys_seen SET status = $4, response = $5 WHERE account_id = $1 AND key = $2 AND locked_until = $3::timestamptz',
+      [account, key, lease, result.status, result.body]);
+    return result;
+  } catch (error) {
+    // The outcome is unknown. Let the next attempt take over, with the same downstream key.
+    await db.query(
+      'UPDATE api_keys_seen SET locked_until = now() WHERE account_id = $1 AND key = $2 AND locked_until = $3::timestamptz',
+      [account, key, lease]);
+    throw error;
+  }
+}
+```
+
+The caller passes the work as a function. It receives the key for the provider, a hash of the account and the key, so it always has the same length:
+
+```javascript
+const result = await idempotent(db, { account: user.accountId, key, body }, async (providerKey) => {
+  const payment = await provider.charge(body, { idempotencyKey: providerKey });
+  return { status: 201, body: { id: payment.id, status: payment.status } };
+});
+```
+
+Five details matter:
+
+- **The hash.** The same key with another body is a bug in the client, so it gets `422` and not an old answer.
+- **The lease is longer than the slowest call**, including its timeout. Set the timeout of the provider call well below 60 seconds.
+- **The final update checks the lease.** If a slow request lost its key to a newer one, it must not overwrite the newer answer.
+- **An error releases the key.** After a timeout nobody knows the outcome, so the next attempt runs again with the same provider key.
+- **A clear "no" is saved.** A declined card is a result. Return it from `work` with its status, and the repeat gets the same answer.
+
+`JSON.stringify` depends on the order of the fields. If your clients can send the same body in another order, hash the validated object that you build from it.
+
+## Which answers to save
+
+APIs disagree about errors. Stripe's first API version saves every result after the work has started, [including 500 errors](https://docs.stripe.com/api/idempotent_requests), so a retry gets the same 500 back. In version 2 of its API, a retry continues failed work where that is possible.
+
+I prefer the second behaviour for a new API:
+
+| Result | Save it? | What a retry gets |
+|---|---|---|
+| Success | Yes | The same answer |
+| A clear refusal, such as a declined card | Yes | The same answer |
+| Invalid input | No, check it before the claim | A new check |
+| Timeout or crash | No | A new attempt with the same provider key |
+
+## How long to keep a key
+
+Keep it longer than any client keeps retrying. Stripe removes keys after at least 24 hours. If a job queue sends to your API and can hold a message for three days, 24 hours is too short, because a repeat after that is a new payment.
+
+Delete old rows with a scheduled job, or split the table by day and drop whole days. The draft standard asks you to write the lifetime into your documentation. Do it, because the client cannot guess it.
+
+If the operation can only happen once by nature, add a second guard that never expires. A unique index on `payments (order_id)` stops a second payment for the same order even when the client sends a new key by mistake.
+
+## Mistakes on the client side
+
+Your server can be perfect and still see duplicates:
+
+- **A new key for each attempt.** The key must be created outside of the retry loop.
+- **A key in the memory of a browser tab.** A reload creates a new one. Create it with the order and store it there.
+- **A key made from the amount and the date.** Two real purchases of the same coffee become one.
+- **One key for a whole batch.** The first answer comes back for all of them.
+
+The best key is the id of something that already exists on the client: the order, the invoice or the job. AI agents make some of these mistakes in their own way, and [part 3](/blog/idempotent-tools-ai-agents) shows how.
+
+## How to test it
+
+Three tests catch everything in this article:
+
+1. Send the same request three times **at the same moment** with `Promise.all`. Sequential tests hide the most common bug.
+2. Kill the process between the charge and the save, then repeat the request.
+3. Send the same key with another amount, and with another account.
+
+Count the rows on the provider's side, not the answers. Every customer who paid twice in my test got a normal `200`.
+
+## The short version
+
+- Write the key before the work, and let the primary key decide.
+- Work in your own database: one transaction.
+- Work in another system: a lease, and a key for that system.
+- Never hold a transaction while you wait for somebody else.
+- Refuse a known key with a new body.
+
+If your current code starts with a `SELECT` on the key table, begin there. That is the row with 1,500 charges.
+
+The other half of the problem is on the receiving side, where events arrive twice and in the wrong order. That is [part 2](/blog/webhook-idempotency-duplicate-events).
+
+## References
+
+### Sources
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/idempotency) - all six handlers, the crash test and the finished function
+- [IETF draft: the Idempotency-Key header](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/) - status codes 400, 409 and 422, version 09 from November 2026
+- [Stripe: idempotent requests](https://docs.stripe.com/api/idempotent_requests) - saved errors, 24 hours, 255 characters
+- [PostgreSQL: INSERT](https://www.postgresql.org/docs/current/sql-insert.html) - what `ON CONFLICT` guarantees
+
+### Further Reading
+- [Brandur Leach: Stripe-like idempotency keys in Postgres](https://brandur.org/idempotency-keys) - recovery points for requests with many steps
+- [MDN: Idempotency-Key](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Idempotency-Key) - the header in short
+
+---
+
+~Seb 👊
