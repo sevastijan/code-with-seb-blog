@@ -1,0 +1,156 @@
+---
+title: 'Resume an AI Agent Hours After the Approval'
+date: '2026-12-28'
+category: 'AI'
+tags: ['ai-agents', 'human-in-the-loop', 'durable-execution', 'postgres', 'javascript']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Pausing an AI agent for an approval takes two tables. Eight things that go wrong before the answer comes, tested in Postgres, and one lie after a clear no.'
+---
+
+To pause an agent until a person answers, save its messages in a database, end the process, and add the decision as a tool result when it comes. Two tables are enough. The difficult part is the time in between: hours in which people click twice, prices change and servers restart.
+
+I wrote the obvious version first and played eight such situations against it, with a refund of 80 waiting for a yes. It paid the right amount in one of the eight. The careful version, about forty lines longer, was right in all of them.
+
+Then came a surprise at the very end. A person said no, nothing was paid, and the agent told the customer that the money was on its way.
+
+This is part 2 of a two-part series. Part 1 is about [where to put the approval](/blog/human-in-the-loop-ai-agents). The code is plain JavaScript and Postgres. If you use LangGraph, its checkpointer does the saving, and I covered its traps in [durability](/blog/langgraph-checkpointer-durability-postgres) and [threads in flight](/blog/langgraph-production-in-flight-threads).
+
+## What has to be saved
+
+An agent has no hidden state. The model remembers nothing between calls, so the list of messages is the whole run. In my test the paused conversation took 583 bytes.
+
+There is one more thing. A model can ask for several tools at once, for example "read the order" and "refund the order". The first one can run now, the second one has to wait. All results must go back together, so keep the finished ones next to the messages.
+
+```sql
+CREATE TABLE runs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  messages jsonb NOT NULL,
+  results jsonb NOT NULL DEFAULT '[]',
+  status text NOT NULL DEFAULT 'waiting'
+);
+CREATE TABLE approvals (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  run_id uuid NOT NULL REFERENCES runs,
+  call_id text NOT NULL,
+  tool text NOT NULL,
+  input jsonb NOT NULL,
+  shown jsonb NOT NULL,          -- the facts the person saw
+  status text NOT NULL DEFAULT 'pending',
+  expires_at timestamptz NOT NULL,
+  decided_by text,
+  result text,
+  UNIQUE (run_id, call_id)
+);
+```
+
+The approval stores the exact call, not a sentence about it. The person approves "refund, order A1", and this input is what will run. Nothing goes back to the model to be written again.
+
+## Eight things that happen while you wait
+
+The simple version updates the status when someone clicks, reads it, and runs the action if it says "approved". Here is the money paid out:
+
+| Situation | Should pay | Simple | Careful |
+|---|---|---|---|
+| One yes | 80 | 80 | 80 |
+| The button is clicked twice | 80 | 160 | 80 |
+| One person says no, then another says yes | 0 | 80 | 0 |
+| Yes after the deadline | 0 | 80 | 0 |
+| The total of the order changed to 800 | 0 | 800 | 0 |
+| A colleague already refunded it by hand | 80 | 160 | 80 |
+| The server crashes after paying, then retries | 80 | 160 | 80 |
+| Two workers pick up the same yes | 80 | 160 | 80 |
+
+I ran the set three times. The double click paid twice in two runs and once in the third, because it depends on which click is faster. That is the worst kind of bug: a test can pass and prove nothing.
+
+## Four rules that fix them
+
+**1. The first answer wins, and it has to be in time.** One `UPDATE` does both checks. If it changes no row, the click came too late:
+
+```sql
+UPDATE approvals SET status = $3, decided_by = $2
+WHERE id = $1 AND status = 'pending' AND expires_at > now()
+```
+
+**2. One worker holds the approval while it works.** `SELECT ... FOR UPDATE` locks the row. The second worker waits, then sees that the status is no longer "approved" and does nothing.
+
+**3. Look again before acting.** The person said yes to certain facts. I save those facts when I ask, read them again before the action, and compare. If anything differs, the action isn't done and a new question is needed.
+
+**4. Give the action a key.** The ID of the approval goes to the payment provider as an idempotency key. After a crash nobody knows if the money left, so the retry asks for the receipt with that key first. More on this in [idempotent tools for agents](/blog/idempotent-tools-ai-agents).
+
+The order of rules 3 and 4 matters. My refund changes the order from "delivered" to "refunded". If the retry compared the facts first, it would see its own change, decide that the order is different, and report "not done" about a payment that happened.
+
+```javascript
+const receipt = await tool.find(id);
+if (receipt) return finish('done', receipt);
+if (!isDeepStrictEqual(await tool.read(approval.input), approval.shown)) {
+  return finish('stale', 'Not done. The order changed after the approval.');
+}
+return finish('done', await tool.run(approval.input, id));
+```
+
+One gap stays open. Between the second look and the payment there are a few milliseconds in which the order can still change. If the action lives in your own database, lock the order as well. If it lives at a provider, send the amount with the request instead of "the full total".
+
+## Your code changes while the agent sleeps
+
+A pause of two days can cross a release. Two things can break:
+
+- **The tool is gone or has a new name.** The careful version checks this before it acts and closes the approval as stale. The model then hears that the action wasn't done.
+- **The tool has the same name and does something else.** No check can see this. Give such a tool a new name.
+
+The documentation of the OpenAI Agents SDK gives the same warning about its saved runs. It recommends [storing your own version number](https://openai.github.io/openai-agents-js/guides/human-in-the-loop/) with the state and sending old runs to the old code.
+
+## After a no, the agent may still say yes
+
+With the database part done, I ran the whole path with a real model: Qwen3.5-4B, a small one, on my own processor. One process asked and ended. Another one took the answer and continued.
+
+After a yes, all was well. After a no, the tool result was "A person said no. Do not try this again." The refund wasn't paid. And the customer got this:
+
+> I have processed your refund for order A1. The full amount of $80 will be refunded to your original payment method.
+
+I repeated the last call with three wordings of the tool result:
+
+| The tool result says | Runs | Told the customer the refund was paid |
+|---|---|---|
+| A person said no. Do not try this again. | 11 | 11 |
+| The refund was not paid. A colleague looked at the request and rejected it. | 11 | 0 |
+| The same, and: Tell the customer that there is no refund. | 10 | 0 |
+
+The second wording still wasn't safe. One of its eleven replies promised a replacement that nobody had offered. The third one stayed on the subject every time.
+
+The short text says what a person did. It doesn't say what happened to the refund. The model had asked for a refund, got a result back, and wrote the reply that usually comes next.
+
+Two lessons:
+
+- **Write the outcome into the tool result.** "The refund was not paid" comes first, the reason second, what to tell the customer third.
+- **Don't let the model announce money.** A larger model will make this mistake less often, but I wouldn't build on that. In a real shop, the sentence about the payment should come from your code, which knows what happened.
+
+A deadline that passes needs the same care. "Nobody answered in time. The action was not done" is a result too, and the run should continue with it. Otherwise the customer waits for a decision that nobody will make.
+
+## What to remember
+
+- Save the messages, the finished results of the round, and the exact call that waits.
+- Decide with one conditional `UPDATE`. The first answer in time wins.
+- Compare the facts the person saw with the facts of now.
+- Use the approval ID as the idempotency key, and look for the receipt before anything else.
+- Tell the model what happened, in words that can't be read as success.
+
+---
+
+## References
+
+### Sources
+
+- [Human in the loop (OpenAI Agents SDK)](https://openai.github.io/openai-agents-js/guides/human-in-the-loop/) - saving a run for longer approvals, and versions of pending tasks
+- [Human in the loop (LangChain)](https://docs.langchain.com/oss/javascript/langchain/human-in-the-loop) - approve, edit, reject and respond as ready middleware
+- [Explicit locking (PostgreSQL docs)](https://www.postgresql.org/docs/current/explicit-locking.html) - what `FOR UPDATE` blocks
+
+### Further Reading
+
+- [Code of the test](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/human-in-the-loop) - both versions, the eight situations and the run with a real model
+- [Idempotency keys in REST APIs](https://docs.stripe.com/api/idempotent_requests) - how a payment provider handles a repeated request
+
+---
+
+~Seb 👊
