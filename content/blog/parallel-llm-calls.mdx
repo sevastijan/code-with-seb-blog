@@ -1,0 +1,243 @@
+---
+title: 'Parallel LLM Calls: You Wait for the Slowest One'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'python', 'asyncio', 'latency', 'ai-workflows']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Parallel LLM calls cut waiting time, but you wait for the slowest one. Fan-out latency, lost results in asyncio.gather, rate limits, and whether voting helps.'
+---
+
+Parallel LLM calls are the easiest way to make a multi-step feature faster. Five independent steps that take 12 seconds in a row take a little over 4 when they run together. Most tutorials stop there.
+
+Three things go wrong after that. The slowest call sets the waiting time, one failed call can throw away the four that worked, and a burst of calls runs into rate limits. This article measures each problem and ends with a helper of about 25 lines that handles all of them. It also tests the other reason to run calls in parallel: asking several times and taking the majority.
+
+This is part 3 of a series on prompt chaining and routing. Part 1 compares [a chain with one prompt](/blog/prompt-chaining-vs-single-prompt), and part 2 covers [routing between models](/blog/llm-routing-cost-vs-accuracy).
+
+## Which steps can run together
+
+Two steps can run in parallel when neither needs the output of the other. In practice there are two shapes:
+
+- **Sectioning.** Different jobs on the same input: summary, tone check, list of facts. Or the same job on different pieces, such as one call per document.
+- **Voting.** The same job several times, to compare the answers.
+
+[Anthropic's article on agent patterns](https://www.anthropic.com/engineering/building-effective-agents) uses the same two names.
+
+A quick test for the first shape: could you hand the steps to different people who are not allowed to talk to each other? If two people would have to agree on something first, such as terminology or structure, put that decision in a step before the split. Otherwise you save time on the calls and lose it on merging.
+
+## The slowest call decides
+
+Response times of language models have a long tail. Most answers arrive at a normal pace, and a few take several times longer. When you wait for one call, you rarely meet the tail. When you wait for ten, you meet it often.
+
+I simulated this with a typical shape: a median of 2 seconds and one call in twenty slower than 6 seconds. Each row is 20,000 runs.
+
+| Steps | In sequence, median | In sequence, p95 | In parallel, median | In parallel, p95 | One step over 6 s |
+|---|---|---|---|---|---|
+| 1 | 2.0 s | 6.0 s | 2.0 s | 6.0 s | 5% |
+| 3 | 6.9 s | 13.6 s | 3.5 s | 8.2 s | 14% |
+| 5 | 11.9 s | 20.3 s | 4.3 s | 9.4 s | 23% |
+| 10 | 24.3 s | 35.6 s | 5.4 s | 11.0 s | 40% |
+| 20 | 49.2 s | 64.9 s | 6.8 s | 12.9 s | 64% |
+
+Parallel is much faster in every row. It is also not the 2 seconds you might expect from "they all run at once". With ten steps, the median user waits 5.4 seconds, and 40% of users see at least one slow call. Google described this effect for its own services in [The Tail at Scale](https://research.google/pubs/the-tail-at-scale/), and it applies to any fan-out.
+
+Your numbers will differ, so take the median and p95 from your own logs. The shape stays the same.
+
+### Three ways to cut the tail
+
+**Do not wait for everything.** If three of five reviewers are enough, continue when three have answered. In the same simulation, p95 fell from 9.4 to 3.6 seconds.
+
+**Repeat a slow call.** Send a second copy when the first has not answered within its usual p95, and take whichever comes first. That moved p99 from 13.7 to 9.6 seconds and p95 from 9.4 to 8.0. It repeats about 5% of the calls.
+
+**Make the outputs shorter.** The time to finish depends mostly on how much the model writes. A step that returns three fields instead of three paragraphs helps more than any concurrency trick.
+
+## One failure can lose four good answers
+
+This is the code in most examples:
+
+```python
+results = await asyncio.gather(summary(), tone(), facts(), risks(), title())
+```
+
+I let one of five steps fail after one second while the others needed four:
+
+| Pattern | What you get | What happens to the other four |
+|---|---|---|
+| `asyncio.gather` | An exception, no results | They keep running, and nobody reads the answers |
+| `asyncio.TaskGroup` | An exception, no results | They are cancelled |
+| `gather` with `return_exceptions=True` | Four results and one exception in the list | They finish and you keep them |
+
+The first row is documented: with the default settings, [other awaitables are not cancelled and continue to run](https://docs.python.org/3/library/asyncio-task.html#asyncio.gather). For model calls that means you pay for four answers and throw them away.
+
+`TaskGroup` is the right choice when the steps are worthless without each other. Cancelling stops your side from waiting. Whether the provider stops generating, and stops charging, depends on the provider, so check that before you count on it.
+
+The third row is what you usually want, with one catch. The exception sits in the result list and nothing is raised. If you forget to look for it, `RuntimeError('503')` ends up in the text for the next prompt.
+
+JavaScript has the same split. `Promise.all` rejects on the first failure while the others keep running, and `Promise.allSettled` gives you every outcome:
+
+```javascript
+const names = Object.keys(steps);
+const settled = await Promise.allSettled(
+  names.map((name) => steps[name](AbortSignal.timeout(20_000))),
+);
+
+const results = {};
+const errors = {};
+settled.forEach((outcome, i) => {
+  if (outcome.status === 'fulfilled') results[names[i]] = outcome.value;
+  else errors[names[i]] = outcome.reason;
+});
+```
+
+### Decide what a missing part means
+
+Before you merge the results, give every step one of three labels:
+
+- **Required.** Without it there is no answer. Fail the whole request with a clear message.
+- **Optional.** Leave it out and say so. "Tone check unavailable" is honest, and an empty section is not.
+- **Replaceable.** Use a cached value, a rule or another model.
+
+This is a product decision, so make it while you design the feature. At three in the morning, the code will make it for you.
+
+## Rate limits arrive with the fan-out
+
+One user who triggers ten calls looks to the provider like ten users. I simulated 60 calls against a service that accepts 10 at a time:
+
+| Client | Rejected | Finished after |
+|---|---|---|
+| No limit | 50 of 60 | 2 s |
+| Semaphore of 10 | 0 | 12 s |
+
+A semaphore makes your own calls wait in your process, where waiting is free.
+
+Three details matter in production:
+
+- **The limit must be shared.** A semaphore inside a request handler limits one request. Create it once per process, and with several processes put the counter somewhere central, such as Redis.
+- **Limits count tokens too.** Anthropic measures [requests, input tokens and output tokens per minute](https://platform.claude.com/docs/en/api/rate-limits), and notes that 60 requests per minute might be enforced as one per second. Ten calls with a large document each can hit the token limit long before the request limit.
+- **Retries need jitter.** Ten calls rejected together and retried together will be rejected together again. Honour the `retry-after` header when there is one, and otherwise add a random delay.
+
+## Parallel calls can miss the prompt cache
+
+When all steps share a long prefix, such as the same document, you would expect the cache to pay for it once. It does not if all of them start at the same moment. According to [Anthropic's documentation](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), a cache entry becomes available only after the first response starts. Ten calls at once can mean ten full-price copies of the document.
+
+The fix is to send one call first, wait until its response begins, and then send the rest. You lose one time to first token and pay the cached price for the other nine. With a short shared prefix it is not worth the trouble.
+
+## A helper that handles all of it
+
+```python
+import asyncio
+import random
+
+
+async def run_steps(steps, *, gate, timeout=20.0, attempts=2):
+    """Run named steps at the same time and never lose a finished one.
+
+    `steps` maps a name to a function that returns a new coroutine.
+    `gate` is a semaphore shared by the whole process.
+    """
+    results, errors = {}, {}
+
+    async def one(name, start):
+        for attempt in range(attempts):
+            try:
+                async with gate, asyncio.timeout(timeout):
+                    results[name] = await start()
+                errors.pop(name, None)
+                return
+            except Exception as error:
+                errors[name] = error
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(random.uniform(0, 2 ** attempt))
+
+    async with asyncio.TaskGroup() as group:
+        for name, start in steps.items():
+            group.create_task(one(name, start))
+    return results, errors
+```
+
+Using it looks like this:
+
+```python
+GATE = asyncio.Semaphore(10)
+
+results, errors = await run_steps(
+    {
+        "summary": lambda: summarise(document),
+        "facts": lambda: extract_facts(document),
+        "tone": lambda: check_tone(document),
+    },
+    gate=GATE,
+)
+if "facts" in errors:
+    raise RuntimeError("Cannot answer without the facts") from errors["facts"]
+```
+
+A few choices in there are deliberate:
+
+- **Steps are functions, not coroutines.** A coroutine can be awaited only once, so a retry needs a way to create a new one.
+- **The timeout starts after the semaphore.** Otherwise steps at the back of the queue time out before they begin.
+- **Results have names.** Merging by position breaks as soon as someone reorders the list.
+- **Errors come back as data.** The caller has to decide what a missing part means.
+
+In the lab I ran it with five steps, of which one failed once and one never returned. It gave back four results and one `TimeoutError`.
+
+Before you use it, narrow `except Exception`. A timeout, a 429 or a 503 deserves another attempt. A 400 will fail again in the same way.
+
+## Does voting make answers better?
+
+The other use of parallel calls is to ask the same question several times and take the majority. I tested it on 24 long orders that had to be priced with discounts and changes, a task where small models make mistakes. Each model answered each order five times.
+
+| | Haiku 5.5 | GPT-6 Luna |
+|---|---|---|
+| One answer, right on average | 19.2 of 24 | 16.4 of 24 |
+| Majority of 3, right | 20 | 16 |
+| Majority of 3, no majority | 4 | 5 |
+| Majority of 3, wrong | 0 | 3 |
+| Majority of 5, right | 20 | 18 |
+| Majority of 5, no majority | 4 | 4 |
+| Majority of 5, wrong | 0 | 2 |
+
+Voting hardly produced more right answers. When a model could not solve an order, it gave a different wrong number each time, and there was no majority to find.
+
+That is the useful part. With one call, Haiku's wrong answers look exactly like its right ones. With three, all of them showed up as "no majority", and none slipped through. Voting works here as an alarm, not as a cure. You still need a plan for the orders that trigger it, such as a stronger model or a person.
+
+GPT-6 Luna shows the limit. Three orders had a wrong majority, so agreement is a strong hint and not a guarantee.
+
+The price is plain: three votes cost about three times as much. The median wait grew only from 7.7 to 8.9 seconds for Haiku, because the calls ran in parallel. If a check in code can catch the same mistakes, it is free and more reliable, and [part 1](/blog/prompt-chaining-vs-single-prompt) has an example.
+
+## Debugging a fan-out
+
+Give the whole run one ID and every step a name, and log the start, end, attempts, tokens and outcome of each. Then you can answer the two questions that come up: which step was the slowest, and which one was missing.
+
+Add a metric for incomplete answers. A feature that quietly drops an optional part in 8% of requests looks healthy on a dashboard that counts only errors. The post on [agent observability](/blog/ai-agent-observability-production-failure-modes) goes deeper into traces.
+
+To test the merge, you do not need a model. Replace each step with a function that returns, raises or sleeps, and check every combination you labelled as required, optional or replaceable.
+
+If parallel branches write to shared state or have to survive a crash, plain asyncio is not enough. I covered that case in the post on [LangGraph checkpoints](/blog/langgraph-checkpointer-durability-postgres).
+
+## Limits of these numbers
+
+The latency and rate limit tables come from a simulation, because it lets anyone repeat them in seconds without an API key. The voting table comes from real calls through OpenRouter on 28 December 2026, on one type of task. All of it is in the [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/prompt-chaining).
+
+## The short version
+
+Run independent steps in parallel, but plan for the slowest and for the one that fails. Search your code for `asyncio.gather` and `Promise.all` around model calls today, and check what happens to the other answers when one call returns a 503.
+
+## References
+
+### Sources
+- [asyncio tasks, Python documentation](https://docs.python.org/3/library/asyncio-task.html) - behaviour of `gather`, `TaskGroup` and `timeout`
+- [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents) - sectioning and voting
+- [Claude rate limits](https://platform.claude.com/docs/en/api/rate-limits) - what is counted and how bursts are treated
+- [Claude prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) - when a cache entry becomes available
+- [The Tail at Scale](https://research.google/pubs/the-tail-at-scale/) - why fan-out makes rare slow calls common
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/prompt-chaining) - the simulation, the helper and the voting test
+
+### Further Reading
+- [Promise.allSettled, MDN](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/allSettled) - the JavaScript counterpart
+- [OpenAI latency optimization guide](https://developers.openai.com/api/docs/guides/latency-optimization) - fewer tokens, fewer requests, parallel steps
+
+---
+
+~Seb 👊

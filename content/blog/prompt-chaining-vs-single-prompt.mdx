@@ -1,0 +1,210 @@
+---
+title: 'Prompt Chaining vs One Prompt: 1,440 Runs Measured'
+date: '2026-12-28'
+category: 'AI'
+tags: ['prompt-chaining', 'llm', 'prompt-engineering', 'ai-workflows', 'python']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Prompt chaining compared with one prompt on four models. Splitting the task helped a little. Replacing one step with code helped a lot, and halved the cost.'
+---
+
+Prompt chaining means splitting a task into several model calls, where each call works on the output of the previous one. The usual advice is that this makes answers more accurate. On current models, the split alone gave me very little. What helped was that a chain has gaps between the calls, and you can put code in them.
+
+I gave four models the same job in three forms: one prompt, three chained prompts, and two prompts with ordinary code between them. On the largest orders, Claude Haiku 5.5 got 25 of 40 right with one prompt, 27 with three, and 40 with code in the middle. That last version was also the cheapest and the fastest.
+
+This is part 1 of a three-part series on prompt chaining and routing. Part 2 covers [routing requests between a small and a large model](/blog/llm-routing-cost-vs-accuracy), and part 3 covers [running steps in parallel](/blog/parallel-llm-calls).
+
+## The task
+
+A customer sends an order by email. The program has to read it, price it, and write a confirmation. The emails contain what real ones contain: a line that gets cancelled further down, a quantity that changes, and a mention of last month's order that should be ignored.
+
+```text
+Hi, could you send us:
+- 12 x green notebook
+- 3 x black desk lamp
+- 7 x white cable box
+
+I need 2 more of the black desk lamp than I wrote above.
+Last month we also got 5 of the blue wall clock, no need for more.
+We need it fast, so express please.
+```
+
+The pricing rules fit in four lines: 10% off a line with ten or more pieces, a flat price for standard or express shipping, free shipping above a threshold, and rounding to two decimals.
+
+A script generates the emails, so it knows the right answer for each. Nothing here is graded by another model. An order counts as correct only when the items, the total and the reply are all right.
+
+## Three ways to build it
+
+**One prompt.** The rules, the price list and the email go in. One JSON object with items, total and reply comes out.
+
+**Three model steps.** The first call extracts the order, the second calculates the total, the third writes the reply. This is the textbook chain.
+
+**Model, code, model.** The same first and last call, but the middle step is a function:
+
+```python
+def price(order):
+    goods = sum(
+        PRICES[name] * qty * (0.9 if qty >= 10 else 1)
+        for name, qty in order["items"].items()
+    )
+    shipping = 0 if goods >= 600 else 24 if order["express"] else 12
+    return round(goods + shipping, 2)
+```
+
+## What the chain changed
+
+Each number is how many of 40 orders were fully correct. I ran 40 orders for every combination of model, order size and variant.
+
+| Model | Lines in the order | One prompt | Three model steps | Model, code, model |
+|---|---|---|---|---|
+| Claude Haiku 5.5 | 3 | 34 | 36 | 40 |
+| Claude Haiku 5.5 | 12 | 32 | 38 | 40 |
+| Claude Haiku 5.5 | 30 | 25 | 27 | 40 |
+| GPT-6 Luna | 3 | 37 | 37 | 40 |
+| GPT-6 Luna | 12 | 35 | 37 | 39 |
+| GPT-6 Luna | 30 | 24 | 31 | 36 |
+| Mistral 5 Nano | 3 | 37 | 37 | 40 |
+| Mistral 5 Nano | 12 | 39 | 40 | 40 |
+| Mistral 5 Nano | 30 | 37 | 37 | 38 |
+| Llama 3.1 8B | 3 | 1 | 0 | 18 |
+| Llama 3.1 8B | 12 | 0 | 0 | 4 |
+| Llama 3.1 8B | 30 | 0 | 0 | 0 |
+
+Add up the three newer models and you get 300 of 360 for one prompt, 320 for three model steps, and 353 with code. With 40 orders per cell, a gap of two or three is noise. The gap between the last column and the other two is not.
+
+Llama 3.1 8B is a model from 2024, and I included it on purpose. Much of the advice about prompt chaining was written for models of that size. The chain did not rescue it either: a model that cannot do the arithmetic in one prompt cannot do it in a prompt of its own.
+
+### Cost and time
+
+The chain sends some of the text more than once, and every extra call adds a round trip. The code step does the opposite. It removes the part where the model writes out its arithmetic, and with it about half of the output tokens or more.
+
+| 30 lines | One prompt | Three model steps | Model, code, model |
+|---|---|---|---|
+| Haiku 5.5, USD per 1,000 orders | 1.76 | 1.75 | 0.93 |
+| Haiku 5.5, median seconds | 11.1 | 11.1 | 5.8 |
+| GPT-6 Luna, USD per 1,000 orders | 1.10 | 1.09 | 0.43 |
+| GPT-6 Luna, median seconds | 11.3 | 14.1 | 5.8 |
+
+So before you ask whether to split a prompt, ask which part of it is not a language problem. Arithmetic, date calculations, lookups, sorting, permission checks and formatting all belong in code.
+
+## What a chain does to errors
+
+A chain has a weakness that a single prompt does not. The second step sees the output of the first one, and believes it.
+
+To see how often a later step notices a mistake, I damaged correct extractions on purpose. In one set I removed a line, in the other I added 10 to a quantity. Then the writing step ran in three setups, 30 orders each:
+
+| Damage | The writer sees | Haiku 5.5 caught it | GPT-6 Luna caught it |
+|---|---|---|---|
+| Missing line | only the order | 0 | 0 |
+| Missing line | order and email | 30 | 4 |
+| Missing line | order, email, told to compare | 30 | 27 |
+| Wrong quantity | only the order | 0 | 0 |
+| Wrong quantity | order and email | 7 | 0 |
+| Wrong quantity | order, email, told to compare | 30 | 25 |
+
+"Caught" means the model either stopped or wrote the right value.
+
+The first row is expected, because the writer has nothing to compare with. The second and fifth are the ones to remember. Passing the original text along is not a check. Both models had the email in front of them, and most wrong quantities still went out in a polite, well-written confirmation.
+
+Telling the step to compare first worked much better, and neither model raised a false alarm on 30 undamaged orders. It costs extra tokens, and on the weaker model it still let some errors through.
+
+## Put a gate in code between the steps
+
+[Anthropic's guide to agent patterns](https://www.anthropic.com/engineering/building-effective-agents) recommends programmatic checks between chained steps. The difficulty is that code usually does not know the right answer. If it did, you would not need the model.
+
+It can still check that nothing got lost. Ask the model to account for everything it saw, including what it left out:
+
+```json
+{
+  "items": [{ "name": "black desk lamp", "qty": 5 }],
+  "excluded": [{ "name": "blue wall clock", "reason": "older order" }]
+}
+```
+
+Then compare that with the products that appear in the email:
+
+```python
+def gate(email, data):
+    ordered = {row["name"]: row["qty"] for row in data["items"]}
+    excluded = {row["name"] for row in data["excluded"]}
+    mentioned = {name for name in PRICES if name in email}
+
+    problems = [f"not accounted for: {n}" for n in mentioned - ordered.keys() - excluded]
+    problems += [f"not in the email: {n}" for n in ordered.keys() - mentioned]
+    problems += [f"both ordered and excluded: {n}" for n in ordered.keys() & excluded]
+    problems += [f"bad quantity: {n}" for n, q in ordered.items() if not isinstance(q, int) or q < 1]
+    return problems
+```
+
+I ran this on 40 orders with 30 lines. GPT-6 Luna made four real extraction mistakes, each time dropping one product. The gate stopped all four and raised no false alarm on the other 36. For Haiku, which made no mistakes in that run, it also stayed quiet.
+
+The gate has limits, and you should know them. It proves that every product is accounted for, not that a quantity is right. It works here because product names come from a catalogue and appear literally in the text. If customers write "the lamp from last time", you need a matching step first.
+
+The same idea carries over to other tasks:
+
+- A summary step returns the IDs of the paragraphs it used. Code checks that the IDs exist.
+- A translation step must keep every number and every placeholder. Code compares both lists.
+- A classification step returns one of six labels. Code rejects the seventh.
+
+For the shape of the data itself, use a schema and a validator. I covered the TypeScript side in the [Zod guide](/blog/zod-typescript-validation-complete-guide).
+
+### When the gate says no
+
+Decide this before you write the chain, because the default is usually an exception nobody handles.
+
+1. **Retry once with the reason.** Send the list of problems back with the original input. A bare retry at temperature 0 will often repeat the same mistake.
+2. **Escalate.** Use a stronger model for this one item. [Part 2](/blog/llm-routing-cost-vs-accuracy) measures what that costs.
+3. **Hand it to a person.** Show them the input, the output and the failed rule.
+
+Put a limit on step 1. Two attempts are a retry, and ten are a loop that spends money.
+
+## When one prompt is better
+
+Models now do much of the splitting on their own. [Anthropic's current prompting guide](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#chain-complex-prompts) says that Claude handles most multistep reasoning internally, and that explicit chaining is still useful when you need to inspect intermediate outputs or enforce a specific structure. My numbers agree with that.
+
+| Situation | Build |
+|---|---|
+| You only want the final text, and errors are cheap | One prompt |
+| A step can be written as a function | Code for that step |
+| You need to check, store or show a result halfway | Chain with a gate |
+| Steps need different models, tools or permissions | Chain |
+| Two steps have goals that conflict, such as writing and criticising | Chain |
+| The number of steps depends on the input | An agent loop, not a chain |
+
+"The answer is sometimes wrong" is missing from the table on purpose. A chain does not fix that by itself. Find out which part is wrong first.
+
+## How to split a prompt that already exists
+
+1. **Score the parts separately.** Take 30 to 50 real inputs with known answers and check each field on its own. For Haiku the extraction was nearly perfect and the arithmetic was not. An overall score would have hidden that.
+2. **Move whatever can be computed into code.** Measure again. You may be done.
+3. **Split only the step that still fails,** and give it only the input it needs.
+4. **Add a gate after every step whose errors are silent.**
+5. **Log the input and output of every step** under one request ID. A chain you cannot replay is harder to debug than one long prompt. The [observability guide](/blog/ai-agent-observability-production-failure-modes) shows what to record.
+
+You do not need a framework for this. Three functions called in order are a prompt chain. When a run has to survive a restart or wait for approval, a runtime such as LangGraph starts to pay off, and I compared the options in [LangChain vs LangGraph](/blog/langchain-vs-langgraph).
+
+## Limits of this test
+
+This is one task with clean, generated emails, run once at temperature 0 through OpenRouter on 28 December 2026. Latency includes the network and depends on the provider. A task that is language from start to finish, such as writing in stages, has no arithmetic to remove, so the last column would not help there. The [lab code](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/prompt-chaining) is public, and the generator is the part to replace with your own data.
+
+## The short version
+
+Do not split a prompt because it is long. Split it where you want to check something, or where a step should not be done by a model at all. Take your longest prompt today, underline every sentence that describes a calculation, and turn those into a function first.
+
+Then look at which requests need an expensive model. That is [part 2](/blog/llm-routing-cost-vs-accuracy).
+
+## References
+
+### Sources
+- [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents) - prompt chaining with programmatic checks
+- [Claude prompting best practices](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#chain-complex-prompts) - when explicit chaining is still useful
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/prompt-chaining) - the generator, the three variants, the damaged extractions and the gate
+
+### Further Reading
+- [AI Chains](https://arxiv.org/abs/2110.01691) - the 2021 paper that studied chaining prompts as a way to make model behaviour easier to inspect
+- [Prompt chaining, Prompting Guide](https://www.promptingguide.ai/techniques/prompt_chaining) - a document question-answering example
+
+---
+
+~Seb 👊
