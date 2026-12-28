@@ -1,0 +1,207 @@
+---
+title: 'LangGraph Checkpointer: Crashes, Double Charges, 87 MB Chats'
+date: '2026-12-28'
+category: 'AI'
+tags: ['langgraph', 'ai-agents', 'postgres', 'durable-execution', 'python']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'A LangGraph checkpointer saves state, not side effects. I killed the process mid-run in every durability mode, and measured a 600-message chat that took 87 MB.'
+---
+
+A LangGraph checkpointer saves the state of a run after every step, so the run can continue after a crash. I tested that claim by killing the process in the middle of an order, 12 times for each setting, and resuming it in a new process.
+
+With the default setting, and a crash right after the payment step, **the customer was charged twice in 12 out of 12 runs**. With another setting the order was charged once and then lost, with nothing left to resume.
+
+None of this is a bug. The documentation describes all of it. But "it resumes after a crash" hides three decisions you have to make: when state is written, which side effects can repeat, and how long you keep the history. This article covers each one with measurements.
+
+This is part 2 of a three-part series on LangGraph. Part 1 compares [LangChain and LangGraph](/blog/langchain-vs-langgraph), and part 3 covers [deploying changes while threads are paused](/blog/langgraph-production-in-flight-threads).
+
+## What a LangGraph checkpointer stores
+
+A graph runs in steps. After each step, the checkpointer writes a snapshot of the state and the names of the nodes that come next. All snapshots with the same `thread_id` form a thread.
+
+```python
+from langgraph.checkpoint.postgres import PostgresSaver
+
+with PostgresSaver.from_conn_string(DATABASE_URL) as checkpointer:
+    checkpointer.setup()
+    graph = builder.compile(checkpointer=checkpointer)
+    config = {"configurable": {"thread_id": "order-1042"}}
+    graph.invoke({"order": "1042"}, config)
+```
+
+To continue a run that stopped, call the graph with `None` as the input and the same thread:
+
+```python
+graph.invoke(None, config)
+```
+
+The in-memory saver is for tests. It forgets everything when the process ends, which is the one moment you needed it.
+
+## I killed the process mid-run
+
+The test graph has three nodes: reserve stock, charge the card, send an email. Each writes a line to a file, which stands for something outside the graph. The process kills itself at a chosen point with no cleanup, like a container that runs out of memory. A new process then resumes the thread, and I count the lines.
+
+LangGraph has three [durability modes](https://docs.langchain.com/oss/python/langgraph/checkpointers#durability-modes), set on each call:
+
+- `sync` writes the checkpoint before the next step starts
+- `async` writes it while the next step runs, and is the default
+- `exit` writes only when the run ends
+
+### Crash after the charge has finished
+
+The charge node returned, and the process died at the start of the email node.
+
+| Durability | Time in the email node before the crash | Charged | Email sent |
+|---|---|---|---|
+| `sync` | 0 ms | Once, 12 of 12 | Yes |
+| `async` | 0 ms | **Twice, 12 of 12** | Yes |
+| `async` | 5 ms | Twice, 6 of 12 (7 of 12 in a second run) | Yes |
+| `async` | 50 ms | Once, 12 of 12 | Yes |
+| `exit` | any | Once, 12 of 12 | **Never** |
+
+With `async`, the write was still on its way when the process died. LangGraph resumed from the previous checkpoint and ran the charge again. The window was only a few milliseconds with a local database. It grows with a slower network, a bigger state or a busy server.
+
+With `exit`, nothing had been written. The resume call failed with `EmptyInputError`, because as far as the database knows, that order never existed. The money was taken and no record in LangGraph says so.
+
+### Crash between the charge and the return
+
+Now the payment succeeds and the process dies before the node returns.
+
+| Durability | Result after resuming |
+|---|---|
+| `sync` | Charged twice, 12 of 12 |
+| `async` | Charged twice, 12 of 12 |
+| `exit` | Charged once, email never sent, nothing to resume |
+
+**The strictest setting did not help.** A checkpoint is written between nodes, so LangGraph cannot know what happened inside one that never finished. It runs the node again from its first line.
+
+This is the point to remember from the whole article: a checkpointer protects your state, and only you can protect your side effects.
+
+## Make the side effect safe to repeat
+
+Send an idempotency key with the operation, so the other system recognises the second attempt. The key has to come from data that was saved before the node started:
+
+```python
+def charge(state):
+    payment = payments.create(
+        amount=state["amount"],
+        idempotency_key=f"charge-{state['order']}",
+    )
+    return {"payment_id": payment.id}
+```
+
+A random key created inside the node looks similar and does nothing. The second run creates a new one, and the payment goes through again. The [fault tolerance guide](https://docs.langchain.com/oss/python/langgraph/fault-tolerance#retry-boundaries-and-idempotency) makes the same point.
+
+If the other system does not support such keys, record the operation in your own database with a unique constraint, and check it first. That narrows the gap but does not close it, because you can still crash between the call and the record. In that case, treat the outcome as unknown and ask the provider before you repeat the call.
+
+Three more rules follow from the same behaviour:
+
+- **One side effect per node.** Two in one node repeat together.
+- **Put side effects after a pause, not before it.** When a node calls `interrupt()` to wait for a person, resuming runs the node from the top. In my test, the code before the pause ran twice.
+- **Retries work the same way.** A retry policy runs the whole node again.
+
+One thing LangGraph does handle for you is parallel branches. When one branch failed and the other succeeded, resuming ran only the failed one. The finished branch's result had already been saved.
+
+## Which durability mode to choose
+
+| Situation | Mode |
+|---|---|
+| Any node moves money, sends messages or changes another system | `sync` |
+| Chat or research, where repeating a step only costs tokens | `async` |
+| Short runs you would simply start again | `exit` |
+
+You choose it for each call:
+
+```python
+graph.invoke(inputs, config, durability="sync")
+```
+
+What does `sync` cost? In the storage test below, a short chat turn took 15.4 ms at the median with `sync` and 11.7 ms with `async`. When I repeated the whole test, the difference disappeared. The database was on the same machine, so expect more over a network, but a few milliseconds do not matter next to a model call.
+
+## Storage: a 600-message chat took 87 MB
+
+By default, every checkpoint stores the full value of each field that changed. For a list of messages, that means the whole conversation is written again each time it grows.
+
+I ran one chat of 300 turns on Postgres 16. Every message has about 1,000 characters, so the text itself is about 0.6 MB.
+
+| Setup | Checkpoints | Size on disk | Turn time, first 20 | Turn time, last 20 |
+|---|---|---|---|---|
+| Default, `async` | 900 | 86.7 MB | 11.7 ms | 74.0 ms |
+| Default, `sync` | 900 | 86.7 MB | 15.4 ms | 80.0 ms |
+| Default, `exit` | 300 | 42.6 MB | 5.1 ms | 30.4 ms |
+| `DeltaChannel`, `async` | 900 | 3.7 MB | 11.0 ms | 26.0 ms |
+
+The database held about 140 times more than the conversation, and each turn became six times slower. Growth is quadratic: a chat twice as long takes about four times the space. A document or a search result kept in the state is copied in the same way whenever that field changes.
+
+### Fix 1: prune old checkpoints
+
+If you do not need to go back in time, keep only the latest checkpoint of a thread. The Postgres checkpointer has had a method for this since version 3.2:
+
+```python
+checkpointer.prune(["order-1042"], strategy="keep_latest")
+```
+
+After pruning and a `VACUUM FULL`, the same thread took 0.34 MB with all 600 messages intact. A normal vacuum makes the space reusable but usually does not shrink the files. `VACUUM FULL` locks the table, so it is not something to run during the day.
+
+Run pruning as a scheduled job for threads that have been quiet for a while, and use the `delete` strategy when a thread should disappear. This is also where personal data lives. If a user asks you to delete their conversation, the checkpoints are part of it.
+
+### Fix 2: DeltaChannel
+
+`DeltaChannel` stores only the change at each step and a full copy from time to time. It cut the size by about 96% in this test and kept turns faster.
+
+```python
+from typing import Annotated
+from typing_extensions import TypedDict
+from langgraph.channels.delta import DeltaChannel
+
+def append(current, writes):
+    """Adds every batch of new items to the list."""
+    return [*current, *(item for write in writes for item in write)]
+
+class State(TypedDict):
+    events: Annotated[list, DeltaChannel(append)]
+```
+
+Two warnings before you use it. It is [in beta](https://docs.langchain.com/oss/python/langgraph/checkpointers#optimize-checkpoint-storage), and its storage format may change. And the two fixes do not combine: pruning a thread that uses `DeltaChannel` with `keep_latest` raised `NotImplementedError`, because the latest value is rebuilt from the older checkpoints.
+
+There is also a newer `TranscriptChannel` for message lists, added in December 2026 and also in beta. The Postgres checkpointer I tested, version 3.3.0, refused it with an error, so it is one to watch.
+
+### Fix 3: keep large things out of the state
+
+The simplest fix needs no feature. Store the document in object storage or a table, and keep its id in the state. Load it in the node that needs it. The state should hold what the next step needs to decide, and not everything the run has seen.
+
+## A checklist before production
+
+1. Use Postgres or another persistent checkpointer, never the in-memory one.
+2. List every node that changes something outside the graph. Give each an idempotency key built from saved state.
+3. Set `durability="sync"` on runs that contain such nodes.
+4. Kill the process on purpose in a test environment, resume, and count the side effects.
+5. Decide how long checkpoints live, and schedule pruning.
+6. Measure the size of your longest real thread, not of a demo.
+
+Step 4 takes an hour and is the only one that proves the others. The [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/langgraph) has a script you can adapt.
+
+## The short version
+
+LangGraph gives you a reliable record of where a run stopped. It does not give you exactly-once execution, and it does not clean up after itself. Use `sync` where money or messages are involved, make every side effect safe to repeat, and prune.
+
+The next surprise comes with your second release. Rename one node while a thread is paused on it, and the thread ends without an error and without finishing its work. That is [part 3](/blog/langgraph-production-in-flight-threads). For seeing such things in a running system, see [AI agent observability](/blog/ai-agent-observability-production-failure-modes).
+
+## References
+
+### Sources
+- [LangGraph checkpointers](https://docs.langchain.com/oss/python/langgraph/checkpointers) - durability modes, storage and `DeltaChannel`
+- [LangGraph fault tolerance](https://docs.langchain.com/oss/python/langgraph/fault-tolerance) - retries, idempotency and unknown outcomes
+- [LangGraph interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts) - why a node restarts on resume
+- [LangGraph releases](https://github.com/langchain-ai/langgraph/releases) - versions that added pruning and the new channels
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/langgraph) - crash and storage tests, langgraph 1.3.6 on Postgres 16.14
+
+### Further Reading
+- [Stripe: idempotent requests](https://docs.stripe.com/api/idempotent_requests) - how a payment API handles repeated keys
+- [PostgreSQL: routine vacuuming](https://www.postgresql.org/docs/current/routine-vacuuming.html) - what vacuum does and does not return to the system
+
+---
+
+~Seb 👊

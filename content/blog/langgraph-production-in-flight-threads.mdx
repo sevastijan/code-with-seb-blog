@@ -1,0 +1,220 @@
+---
+title: 'LangGraph in Production: The Rename That Loses Paused Work'
+date: '2026-12-28'
+category: 'AI'
+tags: ['langgraph', 'ai-agents', 'testing', 'deployment', 'python']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'LangGraph in production runs new code on old threads. Rename a node while one is paused and it ends with no error. What breaks, what is safe, and tests for it.'
+---
+
+A user asks your agent to send an offer. The graph pauses and waits for approval. Meanwhile, you deploy a small refactoring that renames the `approve` node to `review`. The user clicks "yes".
+
+I ran that sequence with langgraph 1.3.6. The call returned normally. There was no exception and no warning in the log. The offer was never sent, and the graph reported the thread as finished.
+
+This is what makes LangGraph in production different from a normal web service. Your old requests are still in the database, stopped halfway, and the next deployment will run them. This article shows which changes are safe, which lose work, and how to test for both, along with two other problems that only appear with real traffic.
+
+This is part 3 of a three-part series on LangGraph. Part 1 compares [LangChain and LangGraph](/blog/langchain-vs-langgraph), and part 2 covers [checkpoints, crashes and storage](/blog/langgraph-checkpointer-durability-postgres).
+
+## New code runs on old threads
+
+Some workflow engines tie a run to the version of the code it started with. LangGraph does not. The [backward compatibility guide](https://docs.langchain.com/oss/python/langgraph/backward-compatibility) says the latest graph applies to every thread at once, including those that resume from a checkpoint.
+
+That is convenient for bug fixes. It also means that node names and state fields are a contract with your own database.
+
+I paused a thread at an approval step, changed the graph, and resumed it:
+
+| Change while the thread is paused | What happened on resume |
+|---|---|
+| No change | Finished correctly |
+| **Renamed the node it was paused on** | **Returned normally, did nothing, thread shows as finished** |
+| Renamed a node it had already passed | Finished correctly |
+| Renamed a node that comes later | Finished correctly |
+| Added a new node after the pause | Finished correctly, new node ran |
+| Removed a state field nobody reads later | Finished correctly |
+| New code reads a field old threads do not have | `KeyError` |
+
+Most changes are safe, which is why the dangerous one is easy to miss. The `KeyError` is annoying, but you will see it in your error tracker. The rename leaves nothing to see.
+
+The documentation says a missing node name fails the run. In version 1.3.6 I could not get it to fail. I tried an `interrupt()`, a thread stopped by `interrupt_before`, and one stopped by an exception, with the Postgres checkpointer as well as the in-memory one. All of them returned without an error. If your version behaves differently, the advice below still holds.
+
+### The work is not gone
+
+The checkpoint still says where the thread stopped. When I ran the old code again, the same thread showed `approve` as its next step, and resuming it finished the job. If you discover this after a deployment, put the old name back before you do anything else, and do not prune those threads.
+
+## Three ways to protect paused threads
+
+### 1. Refuse to resume a finished thread
+
+If someone answers an approval, there must be something waiting for it. Check that before you call the graph:
+
+```python
+def resume(graph, config, answer):
+    """Refuses to resume a thread the current graph sees as finished."""
+    if not graph.get_state(config).next:
+        thread_id = config["configurable"]["thread_id"]
+        raise RuntimeError(f"nothing to resume in thread {thread_id}")
+    return graph.invoke(Command(resume=answer), config)
+```
+
+With the renamed node, `next` is empty, and this turns silence into an error. It also catches a second click on an old approval link.
+
+### 2. Rename in two releases
+
+Add the new name and keep the old one, pointing at the same function:
+
+```python
+builder.add_node("review", ask_for_approval)
+builder.add_node("approve", ask_for_approval)  # old name, for paused threads
+builder.add_conditional_edges("review", route, ["send", END])
+builder.add_conditional_edges("approve", route, ["send", END])
+```
+
+No edge leads to `approve`, so new threads never enter it, and paused ones can still continue. Remove it once no thread is waiting there. It is the same routine as renaming a database column.
+
+### 3. Make a rename fail in CI
+
+People will forget, so let a test remember. Keep the list of node names in the repository and fail when one disappears:
+
+```python
+KNOWN_NODES = {"write", "approve", "send"}
+
+def test_no_node_disappears():
+    removed = KNOWN_NODES - set(build_graph().nodes)
+    assert not removed, f"paused threads may still need: {removed}"
+```
+
+Whoever removes a name has to edit this list, and that is the moment to ask whether anything is still paused there.
+
+### Add fields as optional
+
+Treat state like a public API. Mark new fields as `NotRequired` and read them with a default:
+
+```python
+language = state.get("language", "en")
+```
+
+A renamed field loses its old value, because LangGraph looks it up by name. Write both names for a while, or keep the old one.
+
+## Two messages at once lose an answer
+
+Users double-click. They also send a second message while the first is still being answered. Here is what happens when two runs overlap on one thread:
+
+```text
+two runs, no lock: ['q1', 'q2', 'answer to q2']
+two runs, lock   : ['q1', 'answer to q1', 'q2', 'answer to q2']
+```
+
+Without a lock, the answer to the first question is missing from the conversation. Both runs finished without errors. The second had loaded the state before the first saved its answer, and the last one to finish decided what the thread looks like. It happened in three out of three attempts.
+
+If you run LangGraph in your own service, allow one run per thread at a time. With Postgres already there, an advisory lock is enough:
+
+```python
+@contextmanager
+def thread_lock(thread_id):
+    """One run at a time per thread, across processes."""
+    with psycopg.connect(DATABASE_URL, autocommit=True) as conn:
+        conn.execute(
+            "SELECT pg_advisory_lock(hashtextextended(%s, 0))", (thread_id,)
+        )
+        yield
+```
+
+The lock is released when the connection closes, including after a crash. It holds a connection for the whole run and makes the second request wait. For long runs, use `pg_try_advisory_lock` and tell the user that the previous message is still in progress. Behind a connection pooler in transaction mode, session locks like this one do not work, so connect directly.
+
+## Retries do less than you think
+
+Nodes have no retry policy unless you add one:
+
+```python
+from langgraph.types import RetryPolicy
+
+builder.add_node("search", search, retry_policy=RetryPolicy(max_attempts=3))
+```
+
+The default rule for what counts as retryable is worth checking. I passed common exceptions to it:
+
+| Exception | Retried by default |
+|---|---|
+| `ConnectionError` | Yes |
+| `httpx.ReadTimeout`, `httpx.ConnectError` | Yes |
+| A plain `Exception` or your own subclass of it | Yes |
+| Python's built-in `TimeoutError` | **No** |
+| `OSError`, `ValueError`, `RuntimeError`, `KeyError` | No |
+
+If your client library raises the built-in `TimeoutError`, a timeout ends the run on the first attempt. And if your own error for "this customer does not exist" inherits from `Exception`, LangGraph repeats a request that cannot succeed. State the rule yourself:
+
+```python
+RetryPolicy(max_attempts=3, retry_on=(ConnectionError, TimeoutError))
+```
+
+A retry runs the whole node again, with all of its side effects. [Part 2](/blog/langgraph-checkpointer-durability-postgres) shows how to make that safe.
+
+## Testing a graph without calling a model
+
+Most of a graph is ordinary code, and you can test it in milliseconds.
+
+**Test a node** as a function. It takes a dictionary and returns one:
+
+```python
+def test_write():
+    assert build_graph().nodes["write"].invoke({}) == {"draft": "hello"}
+```
+
+**Test the routing** separately, because that is where your business rules live:
+
+```python
+def test_rejected_offer_is_not_sent():
+    assert route({"approved": "no"}) == END
+```
+
+**Start in the middle.** `update_state` lets you pretend that a node has already run, so you can test the end of a long graph without the beginning:
+
+```python
+def test_send_after_approval():
+    graph = build_graph(checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "test"}}
+    graph.update_state(
+        config, {"draft": "hi", "approved": "yes"}, as_node="approve"
+    )
+    assert graph.invoke(None, config)["sent"] is True
+```
+
+**Replace the model** with a scripted one that returns prepared messages. The [lab folder](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/langgraph) has a 20-line version. Use it for cases that are hard to produce on demand, such as a model that never stops calling a tool or one that calls a tool that does not exist.
+
+These tests tell you that the graph does what you designed. They say nothing about whether the model's answers are good. That needs a set of real cases and a separate evaluation.
+
+## Before each release
+
+1. Does the change remove or rename a node? Keep the old name for one release.
+2. Does it add a state field? Make it optional and read it with a default.
+3. Does it change the meaning of a step? Save a version number in the state when a thread starts, and branch on it.
+4. Pause a thread on the old version in staging, deploy, and resume it.
+5. After the release, watch for threads that ended without their final result. Compare approvals received with actions done.
+
+The last point matters most. An error rate cannot show you work that silently did not happen, so count the outcome itself. The same idea runs through the guide to [AI agent observability](/blog/ai-agent-observability-production-failure-modes).
+
+## The short version
+
+Once a graph can pause, your database contains unfinished work that depends on your code. Treat node names and state fields as a public interface, allow one run per thread, write down your own retry rule, and refuse to resume a thread with nothing to resume.
+
+If you do one thing today, add the `next` check to the place where you resume threads. It is three lines, and it turns the worst failure in this article into one you will hear about.
+
+## References
+
+### Sources
+- [LangGraph backward compatibility](https://docs.langchain.com/oss/python/langgraph/backward-compatibility) - safe and unsafe changes, and flow versions
+- [Graph API: graph migrations](https://docs.langchain.com/oss/python/langgraph/graph-api#graph-migrations) - rules for interrupted and finished threads
+- [LangGraph fault tolerance](https://docs.langchain.com/oss/python/langgraph/fault-tolerance) - retry policy and defaults
+- [LangGraph testing guide](https://docs.langchain.com/oss/python/langgraph/test) - nodes, partial runs and `update_state`
+- [PostgreSQL advisory locks](https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS) - session and transaction locks
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/langgraph) - every scenario above, langgraph 1.3.6
+
+### Further Reading
+- [LangGraph interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts) - how pausing and resuming work
+- [Time travel in LangGraph](https://docs.langchain.com/oss/python/langgraph/use-time-travel) - inspecting and replaying old checkpoints
+
+---
+
+~Seb 👊
