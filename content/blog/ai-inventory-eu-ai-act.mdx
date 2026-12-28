@@ -1,0 +1,164 @@
+---
+title: 'AI Inventory for the EU AI Act: One File Your CI Checks'
+date: '2026-12-28'
+category: 'AI'
+tags: ['ai-act', 'compliance', 'ci-cd', 'documentation', 'typescript']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'An AI inventory lists every feature that uses a model, with its owner, role and risk. Keep it in the repository and let CI fail when the code moves on.'
+---
+
+An AI inventory is a list of every feature that uses a model: what it's for, who owns it, which role you have under the EU AI Act, and what you decided about the duties. For a software team the best place for it is a file in the repository, because then CI can compare the list with the code.
+
+I wrote a small script that does this. On a sample project with two entries, it found five problems: a file that calls a model and isn't on the list, a model that was changed without an update, a missing decision about marking, an old review and a recruiting feature without an assessment.
+
+This is part 3 of a three-part series. Part 1 explains [if the AI Act applies to you](/blog/does-eu-ai-act-apply-developers), part 2 [what a chatbot has to show](/blog/eu-ai-act-article-50-chatbot).
+
+## Does the law ask for an inventory?
+
+No. I found no article in the [AI Act](https://eur-lex.europa.eu/eli/reg/2024/1689/2026-07-27) that asks an ordinary company to keep a list of all its AI features. What it does ask for is hard to do without one:
+
+| What the law asks for | Who | Source |
+|---|---|---|
+| Notices for people, marks on generated content | Providers and deployers | [Article 50](https://ai-act-service-desk.ec.europa.eu/en/ai-act/article-50) |
+| Measures for AI literacy | Providers and deployers | [Article 4](https://ai-act-service-desk.ec.europa.eu/en/ai-act/article-4) |
+| A written reason why a system from Annex III isn't high-risk | Providers | [Article 6(4)](https://ai-act-service-desk.ec.europa.eu/en/ai-act/article-6) |
+| Technical documentation, kept for 10 years | Providers of high-risk systems | [Articles 11 and 18](https://ai-act-service-desk.ec.europa.eu/en/ai-act/article-11) |
+| Logs, kept for at least six months | Both, for high-risk systems | [Articles 19 and 26](https://ai-act-service-desk.ec.europa.eu/en/ai-act/article-26) |
+
+You can't put a notice on a chat you don't know about. I'm a developer and not a lawyer, so take the table as a map and not as advice. The sources were read on 28 December 2026.
+
+## One entry per feature
+
+Write one entry for each feature, not for each model. The law looks at what a system is used for, and the same model can do harmless and high-risk work.
+
+```json
+{
+  "id": "support-chat",
+  "purpose": "Answers questions of customers about parcels",
+  "owner": "support team",
+  "role": "provider",
+  "files": ["src/support-chat.js"],
+  "provider": "Anthropic",
+  "model": "example-model-2",
+  "personalData": ["message text", "parcel status"],
+  "talksToPeople": true,
+  "notice": "First message and label in the chat window",
+  "generates": ["text"],
+  "marking": "Decision of 2026-12-01, see docs/marking.md",
+  "annexIII": false,
+  "reviewed": "2026-12-01"
+}
+```
+
+Each field has a job:
+
+| Field | Question it answers |
+|---|---|
+| `purpose` | What is it for? This decides about the risk category |
+| `owner` | Who answers when something is wrong? A team, not a person who may leave |
+| `role` | Provider, deployer or both? |
+| `files`, `model` | Where is it in the code? This makes the check possible |
+| `personalData` | What reaches the model? Also useful for the GDPR |
+| `talksToPeople`, `notice` | Is a notice needed, and where is it? |
+| `generates`, `marking` | Is a mark needed, and what did you decide? |
+| `annexIII`, `assessment` | Is it in a high-risk area, and where is the reasoning? |
+| `reviewed` | When did a person last look at it? |
+
+Fourteen fields sound like a lot. Most take one word. If you want more, add it later. A long form that nobody fills in is worth less than a short one that's true.
+
+## Let CI compare it with the code
+
+A list in a wiki is right on the day it's written. The code changes the next week. So the script looks for the places where the code talks to a model:
+
+```js
+const MODEL_CALL =
+  /from ['"](?:@anthropic-ai\/sdk|openai|ai|@ai-sdk\/[\w-]+|@google\/genai)['"]|api\.(?:openai|anthropic)\.com/;
+```
+
+Every file that matches has to be in some entry. Then each entry is checked: are all answers there, do the files exist, is the model in the code the one on the list, and is the last review younger than 180 days?
+
+This is the output for the sample project:
+
+```text
+- src/summarize-notes.js: calls a model, but is in no entry
+- support-chat: model "example-model-1" is not in the code
+- support-chat: generates content, but no decision about marking
+- application-ranking: last review 293 days ago
+- application-ranking: in an area of Annex III, but no written assessment (339 days until the rules apply)
+5 problems
+```
+
+The first line is the most valuable one. Someone added a feature and nobody told anybody. The pull request turns red, and the author fills in an entry while they still know what the feature is for.
+
+The second line catches a quiet change. A different model can behave differently, so a new name should bring a new look at the feature. If you also have quality tests, run them at the same moment.
+
+The 180 days are my choice. The law doesn't give a number for this.
+
+## What the script can't do
+
+- It checks that somebody **answered**, not that the answer is right. `"annexIII": false` on a tool that ranks applicants passes.
+- It finds only the packages and addresses in the pattern. A call through your own gateway needs its own line.
+- It doesn't see tools that people use in the browser, such as a chat subscription of the marketing team. Ask for those once a quarter and add them by hand with the role `deployer`. They have no files in the repository, so keep them in a separate list.
+
+I see it as a smoke detector. It tells you where to look. The thinking is still yours, and for hard cases your lawyer's.
+
+## Who does what
+
+Documentation dies when it belongs to everyone. A split that fits a small team:
+
+| Who | What | When |
+|---|---|---|
+| Author of the change | Adds or updates the entry | In the same pull request |
+| Reviewer | Reads `purpose` and asks if `annexIII` is still right | In the review |
+| Owner of the feature | Confirms the entry | Every six months |
+| One named person | Follows changes in the law, updates the questions | When something changes |
+
+The last row isn't optional. The dates for high-risk systems were moved in July 2026, less than a month before they would have applied. A team that wrote the old date into a document and never looked again is wrong now.
+
+## If a feature is high-risk
+
+Then one entry isn't enough. You need the technical documentation described in [Annex IV](https://ai-act-service-desk.ec.europa.eu/en/ai-act/annex-4). For the areas in Annex III these rules apply from 2 December 2027. Much of it is information that a team has today and loses by next year:
+
+| Annex IV asks for | Collect it now |
+|---|---|
+| Purpose, version, how it fits with other software | The inventory entry and release notes |
+| Key design choices and the reasons | Short decision records in the repository |
+| How third-party models were used and changed | Model name, date, settings, prompt version |
+| Tests, metrics, dated and signed reports | Output of your test runs, kept and not overwritten |
+| Human oversight | Who can stop the system, and how |
+| Security measures | The checks you already have, written down |
+| Changes over the life of the system | Git history with useful messages |
+
+The amended law lets small and medium companies use a simplified form, which the Commission has to prepare. If you don't have decision records yet, that's the first habit I'd start. The reasons for a choice are the one thing you can't reconstruct from the code.
+
+Logs need care too. The AI Act wants them kept, for at least six months in high-risk systems. The GDPR wants personal data deleted when it's no longer needed. The AI Act itself points to data protection law here, so decide which fields the log really needs. [My post on erasure](/blog/right-to-erasure-ai-app) shows where the text hides.
+
+## Start on Monday
+
+1. Search the code for model packages and API addresses. That's your first list.
+2. Write one entry for each feature. Leave unknown answers out, so the check fails and shows them.
+3. Add the check to CI as a warning. Make it blocking when it's green.
+4. Look at every entry with `annexIII: true` together with someone who knows the law.
+5. Put the next review in the calendar.
+
+The script, the sample project and twelve tests are in the [AI Act lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/ai-act). It has no dependencies, so you can copy one file and change the pattern.
+
+---
+
+## References
+
+### Sources
+
+- [AI Act, consolidated text of 27 July 2026](https://eur-lex.europa.eu/eli/reg/2024/1689/2026-07-27): Articles 4, 6, 11, 18, 19, 26, 50, 113 and Annex IV
+- [AI Act Service Desk: timeline](https://ai-act-service-desk.ec.europa.eu/en/ai-act/timeline/timeline-implementation-eu-ai-act)
+
+### Further Reading
+
+- [AI Act Service Desk: compliance checker](https://ai-act-service-desk.ec.europa.eu/en/eu-ai-act-compliance-checker)
+- [Commission: AI literacy, questions and answers](https://digital-strategy.ec.europa.eu/en/faqs/ai-literacy-questions-answers)
+
+---
+
+~Seb 👊
