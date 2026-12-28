@@ -1,0 +1,199 @@
+---
+title: 'Token Bucket Algorithm: A Redis Rate Limiter, Tested'
+date: '2026-12-28'
+category: 'Development'
+tags: ['redis', 'rate-limiting', 'nodejs', 'backend', 'typescript']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'The token bucket algorithm in 20 lines of Lua, tested against fixed and sliding windows in Redis. Plus the bugs that let through 3 to 10 times the limit.'
+---
+
+A rate limiter that lets everyone through looks exactly like one that works. Nobody complains, and the logs are clean. You find out on the day you need it.
+
+So I tested a few on purpose, against Redis 8. With a limit of 100 requests, one common version let through all 300. Another let through 1,000 of 1,000, because the clock on one server was 30 seconds ahead.
+
+This article explains the token bucket algorithm, compares it with the alternatives, and shows a version for Redis that passed these tests.
+
+This is part 1 of a three-part series on limits and caching for apps that call language models. Part 2 is about [limits in tokens instead of requests](/blog/llm-rate-limiting-tokens-per-minute), and part 3 about [semantic caching and its wrong answers](/blog/semantic-cache-llm-wrong-answers).
+
+## How a token bucket works
+
+Imagine a bucket that holds 100 tokens. Each request takes one. If the bucket is empty, the request is refused. New tokens drip in at a steady rate, for example 50 per second, until the bucket is full again.
+
+Two numbers describe the whole thing:
+
+- **Capacity**: how many requests can come at once, after a quiet period.
+- **Refill rate**: how many requests per second are allowed over time.
+
+You do not need a timer that adds tokens. You store the number of tokens and the time of the last change. When the next request arrives, you calculate how many tokens have dripped in since then.
+
+## Token bucket, fixed window, sliding log
+
+These are the usual choices:
+
+- **Fixed window** counts requests per period, such as "100 per minute", and starts again at zero.
+- **Sliding log** stores the time of every request and counts those in the last period.
+- **Token bucket** stores one number and one timestamp.
+
+I set each to 100 requests per 2 seconds and tried to break them in two ways. The "edge" client sends most of its requests just before a window ends, and more right after. The "greedy" client sends as fast as it can all the time. The table shows the most requests that got through in any 2 seconds:
+
+| Algorithm | Edge client | Greedy client |
+|---|---|---|
+| Fixed window | **199** | about 100 |
+| Sliding log | 100 | 100 |
+| Token bucket, capacity 100 | about 115 | **199** |
+| Token bucket, capacity 10 | 20 | 109 |
+
+The fixed window has a famous weakness: a client can use one full window at the end of a period and another at the start of the next. That is twice the limit in a moment.
+
+What surprises people is the third row. **A token bucket can also let through twice the limit.** A full bucket gives 100 requests at once, and 100 more drip in during the next 2 seconds. This is not a bug. It is what "capacity" means.
+
+So choose the capacity on purpose. If you must never go over 100 per period, a capacity equal to the limit is too large. With a capacity of 10, the worst case was 109. The price is that a client can never send more than ten requests at once.
+
+| You need | Use |
+|---|---|
+| A strict maximum in any period | Sliding log, if the limits are small |
+| A steady rate with short bursts | Token bucket |
+| Requests with different costs | Token bucket |
+| A rough limit with very little code | Fixed window |
+
+The sliding log is exact, but it stores one entry per request. At 10,000 requests per minute and user, that is a lot of memory. The token bucket always stores two numbers.
+
+## The version that works
+
+The check and the update must happen in one step. In Redis, a Lua script does that, because nothing else runs while the script is running:
+
+```lua
+local capacity, rate = tonumber(ARGV[1]), tonumber(ARGV[2])
+local cost, force = tonumber(ARGV[3]), ARGV[4] == 'force'
+
+local time = redis.call('TIME')
+local now = time[1] + time[2] / 1000000
+
+local saved = redis.call('HMGET', KEYS[1], 'tokens', 'at')
+local tokens = tonumber(saved[1]) or capacity
+local at = tonumber(saved[2]) or now
+tokens = math.min(capacity, tokens + math.max(0, now - at) * rate)
+
+local allowed = force or tokens >= cost
+if allowed then tokens = math.min(capacity, tokens - cost) end
+
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'at', now)
+redis.call('PEXPIRE', KEYS[1], math.ceil((capacity - tokens) / rate * 1000) + 1000)
+local wait = allowed and 0 or math.ceil((cost - tokens) / rate * 1000)
+return {allowed and 1 or 0, math.floor(tokens), wait}
+```
+
+The script takes the cost of a request as a parameter. For a normal API it is 1. The `force` mode takes tokens even if there are not enough, and the bucket can go below zero. You need both in [part 2](/blog/llm-rate-limiting-tokens-per-minute).
+
+Buckets that are full again delete themselves, because a missing key and a full bucket mean the same. So users who have left do not fill your memory.
+
+Calling it from Node.js:
+
+```typescript
+type Limit = { capacity: number; perSecond: number };
+
+export async function take(key: string, limit: Limit, cost = 1, mode = '') {
+  if (cost > limit.capacity) throw new Error(`Cost ${cost} never fits into ${limit.capacity}`);
+  const [allowed, remaining, waitMs] = (await redis.eval(TOKEN_BUCKET, {
+    keys: [key],
+    arguments: [limit.capacity, limit.perSecond, cost, mode].map(String),
+  })) as number[];
+  return { allowed: allowed === 1, remaining, waitMs };
+}
+```
+
+When a request is refused, answer with status 429 and a `Retry-After` header with the wait in seconds, rounded up. A client that knows when to return will not try every second.
+
+The first line of the function matters more than it looks. A request that costs more than the capacity can never pass, and the script would return a waiting time that is a lie.
+
+On my machine, one check took 0.3 ms at the median and 1.4 ms at the 99th percentile, with Redis on the same computer. In production, add the time of one network round trip.
+
+## Three bugs that switch your limiter off
+
+### Bug 1: read, then write
+
+```typescript
+const used = Number(await redis.get(key)) || 0;
+if (used >= 100) return false;
+await redis.set(key, used + 1);
+return true;
+```
+
+This looks correct and passes every simple test. I sent 300 requests at the same time from 20 connections, five times. **All 300 were allowed, every time.** They all read the same number before anyone wrote a new one.
+
+The Lua script allowed exactly 100 in every run. Test your limiter with parallel requests. One at a time, both versions look the same.
+
+### Bug 2: the time comes from your server
+
+Many examples calculate the time in the application and send it to Redis. As long as all clocks agree, that works. I set the clock of one of two servers 30 seconds ahead and alternated between them:
+
+| Version | Allowed of 1,000 requests |
+|---|---|
+| Time from the application, clocks equal | 100 |
+| Time from the application, 30 seconds apart | **1,000** |
+| Time from Redis | 100 |
+
+Every time the faster server asks, the script believes that 30 seconds have passed and refills the bucket. Then the slower server sets the time back, and it starts again.
+
+30 seconds is a lot, and synchronised servers are usually much closer. But a small difference still gives away tokens each time requests move between servers, and nothing will tell you. One call to `TIME` inside the script solves it.
+
+### Bug 3: nobody decided what happens when Redis is down
+
+I stopped Redis and sent one request through node-redis 6.4:
+
+| Situation | Default client | With protection |
+|---|---|---|
+| Redis is stopped | Error after 5 seconds | Error at once, with `disableOfflineQueue` |
+| Redis is frozen | No answer after 5 seconds | Error after 50 ms, with my own time limit |
+
+By default, the client keeps commands in a queue and hopes for a new connection. So when your limiter fails, every request to your API hangs with it. The part that was meant to protect you takes everything down.
+
+Give the check a short time limit and decide in advance what happens then:
+
+```typescript
+const timeout = (ms: number) =>
+  new Promise<never>((_, reject) => setTimeout(reject, ms, new Error('limiter timeout')));
+
+export const takeOr = (fallback: boolean, key: string, limit: Limit) =>
+  Promise.race([take(key, limit), timeout(50)]).catch(() => {
+    metrics.increment('limiter.unavailable');
+    return { allowed: fallback, remaining: 0, waitMs: 1000 };
+  });
+```
+
+- **Let requests through** where the limit is about fairness, such as a public search.
+- **Refuse requests** where the limit protects money or security, such as login attempts or calls to a paid model.
+
+In both cases, count these events and set an alert. A limiter that has been open for a week is the bug from the first paragraph.
+
+## What to limit by
+
+The key decides who shares a bucket. An IP address is easy, and it puts a whole office behind one limit. A user or API key is better, once the user has signed in.
+
+Often you need two: one bucket per user for fairness, and one for the whole system to protect what is behind it. Check the user's bucket first. Otherwise, one noisy user drains the shared bucket with requests that would be refused anyway.
+
+Also set different limits for different actions. Reading a list and generating a report should not cost the same. With a token bucket, you do not need two limiters for this, only two costs.
+
+## The short version
+
+A token bucket allows a steady rate with short bursts, and stores only two numbers. In the worst case, it lets through the capacity plus the refill, so choose a small capacity if that matters. Do the check and the update in one Lua script, take the time from Redis, and decide what happens when Redis is gone. Then test it with 300 requests at once.
+
+Next: [why counting requests is the wrong limit for a language model](/blog/llm-rate-limiting-tokens-per-minute).
+
+## References
+
+### Sources
+- [Rate limiting with Redis](https://redis.io/tutorials/howtos/ratelimiting/) - five algorithms compared, by the Redis team
+- [Token bucket with node-redis](https://redis.io/docs/latest/develop/use-cases/rate-limiter/nodejs/) - the official example
+- [Scripting with Lua](https://redis.io/docs/latest/develop/programmability/eval-intro/) - why a script runs in one step
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rate-limits-and-cache) - all algorithms, the bugs and the tests
+
+### Further Reading
+- [Next.js Server Actions security](/blog/nextjs-server-actions-security) - where limits fit in a Next.js app
+- [Fallback models and safe mode in Claude Code](/blog/claude-code-fallback-model-safe-mode-resilience-guide) - what to do when the limit is on the other side
+
+---
+
+~Seb 👊

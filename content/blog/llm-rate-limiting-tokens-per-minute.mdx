@@ -1,0 +1,163 @@
+---
+title: 'LLM Rate Limiting: Count Tokens, Not Requests'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'rate-limiting', 'redis', 'nodejs', 'ai-development']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'LLM rate limiting by requests refused four times more traffic than counting tokens, and still hit 429s. How to estimate, reserve and correct token usage.'
+---
+
+"60 requests per minute" is a sensible limit for a normal API, where requests cost about the same. For a language model it makes little sense. One request is a greeting with 50 tokens, and the next one is a contract with 30,000.
+
+I simulated an app that needs 20% more than its provider allows. A limiter that counted requests held back 469 requests per hour. One that counted tokens held back 106, sent slightly more tokens, and never saw a 429 error.
+
+This article shows how to count tokens before you know how many there will be, and how to share a limit between customers.
+
+This is part 2 of a three-part series on limits and caching for apps that call language models. Part 1 builds the [token bucket in Redis](/blog/token-bucket-algorithm-redis-rate-limiter), and part 3 is about [semantic caching and its wrong answers](/blog/semantic-cache-llm-wrong-answers).
+
+## What providers really limit
+
+As of December 2026, the [Claude API](https://platform.claude.com/docs/en/api/rate-limits) has three limits per model: requests per minute, input tokens per minute and output tokens per minute. It uses a token bucket, so capacity comes back all the time and not at the start of each minute. OpenAI also [limits requests and tokens](https://developers.openai.com/api/docs/guides/rate-limits) separately.
+
+Four details in the Claude documentation are easy to miss:
+
+- **Tokens read from the prompt cache do not count** toward the input limit. Uncached input and cache writes do.
+- **A high `max_tokens` has no rate limit downside.** Only the tokens that the model generates count as output. Do not assume this for other providers.
+- **Fast growth is limited too.** After a sharp increase in usage, you can get a 429 while you are under your limits.
+- **Not every 429 can be retried.** When you reach a spend cap, the error comes without a `retry-after` header, and trying again fails until access resumes.
+
+The first point is often the cheapest fix. If every request starts with the same 5,000 tokens of instructions, caching them frees most of your input limit without any limiter.
+
+## Why have your own limit at all?
+
+If the provider counts anyway, you could send everything and handle the errors. There are three reasons not to:
+
+1. **You choose who waits.** The provider refuses whichever request comes next. That may be the one from your most important customer.
+2. **You find out before the work is done.** An agent that gets a 429 at step 7 of 9 has already used the tokens of six steps.
+3. **You control the cost.** A provider's limit protects the provider. It does not know that one customer pays 20 euros a month and uses 200.
+
+## The simulation
+
+The provider allows 200,000 input tokens per minute. 80% of requests are short chats with 500 to 1,500 tokens, and 20% are documents with 10,000 to 30,000. The average is 4,800. The app asks for 120% of the limit. Each number is the average of 20 simulated hours, without retries.
+
+| Your limiter | 429 errors per hour | Held back by you | Limit used |
+|---|---|---|---|
+| None | 106 | 0 | 101% |
+| Counts requests | 20 | **469** | 97% |
+| Counts tokens, estimate 30% too low | 105 | 0 | 101% |
+| Same estimate, corrected afterwards | 2 | 150 | 100% |
+| Counts tokens exactly | 0 | 106 | 101% |
+
+A little over 100% is possible, because the bucket starts full.
+
+**Counting requests is wrong in both directions.** It refuses hundreds of short chats that would have cost almost nothing, and it still lets too many documents through at once.
+
+**A wrong estimate is as bad as no limiter.** In the third row, the limiter believed it was sending 84% of the limit. It never refused anything.
+
+**Correcting the estimate fixes almost everything.** The fourth row uses the same bad estimate, and takes the missing tokens from the bucket once the real number is known.
+
+When the app asked for 80% of the limit, all five versions were the same, with at most one error per hour. You do not need any of this until you get close to your limit.
+
+## Reserve, call, correct
+
+You know the real number of tokens only after the call. So you work in three steps, as a hotel does with a deposit:
+
+1. **Reserve** an estimate before the call. If the bucket does not have enough, wait or refuse.
+2. **Call** the model.
+3. **Correct** the bucket with the real usage from the response.
+
+This uses the `take` function from [part 1](/blog/token-bucket-algorithm-redis-rate-limiter). A negative cost gives tokens back, and `force` takes them even when the bucket is empty:
+
+```typescript
+const INPUT = { capacity: 200_000, perSecond: 200_000 / 60 };
+
+export async function callWithinLimit(request: MessageRequest) {
+  const estimate = estimateTokens(request);
+  const slot = await take('model:input', INPUT, estimate);
+  if (!slot.allowed) throw new RateLimited(slot.waitMs);
+
+  const response = await client.messages.create(request);
+
+  const { input_tokens, cache_creation_input_tokens } = response.usage;
+  const real = input_tokens + (cache_creation_input_tokens ?? 0);
+  await take('model:input', INPUT, real - estimate, 'force');
+  return response;
+}
+```
+
+If the call fails, or your server crashes between steps 1 and 3, the reservation is never corrected. With a token bucket that is harmless, because the bucket refills by itself. With a plain counter of "tokens in use", it would stay reserved forever.
+
+Do the same for output tokens, with a second bucket. You cannot know the length of an answer in advance, so reserve the average for that type of request, not `max_tokens`. The correction takes care of the rest.
+
+## Do not trust "characters divided by 4"
+
+The most common estimate is one token per four characters. I compared it with real counts from OpenAI's `o200k_base` tokenizer:
+
+| Text | Characters per token | The estimate gives |
+|---|---|---|
+| English prose | 5.0 | 124% of the real number |
+| C source code | 3.4 | 86% |
+| Polish e-mail | 3.1 | 77% |
+| Formatted JSON | 2.3 | **57%** |
+
+These are single samples and one tokenizer, so your numbers will differ. The pattern matters: the rule was made for English prose. Agents send a lot of JSON, and that is where it is furthest off.
+
+You have three better options:
+
+- **Count with the right tokenizer**, if the provider publishes one.
+- **Ask the provider.** Some have an endpoint that counts tokens. It costs an extra call.
+- **Learn the ratio.** After each call you know the characters and the real tokens. Keep an average for every type of request. It is simple and adapts by itself.
+
+I would start with the third, together with the correction step.
+
+## Sharing the limit between customers
+
+One limit for the whole app has a problem: the loudest customer gets most of it. I simulated one customer who needs 150% of the limit alone, and nine who need 4% each:
+
+| Setup | Requests served, heavy customer | Requests served, light customers |
+|---|---|---|
+| One shared bucket | 90% | 90% |
+| Shared bucket, and at most 50% per customer | 85% | **100%** |
+
+With the shared bucket, one in ten requests failed for nine customers who did nothing wrong. With a bucket per customer, only the heavy one noticed.
+
+The rule is simple: check the customer's own bucket first, then the shared one. The parts do not have to add up to 100%. Here they could add up to 500%, because the customers rarely need their maximum at the same time.
+
+If the second check refuses, give the tokens back to the first bucket. Otherwise, the customer pays for a request that never happened.
+
+## Large requests wait longer
+
+A token bucket has a side effect. In the simulation at 120% load, exact counting served 100% of the short chats and 83% of the documents. A small request fits into a nearly empty bucket, and a large one needs luck.
+
+For a chat, that is usually what you want. If documents matter as much, put them into a queue that waits until enough tokens have come back, and do not let new small requests overtake forever. Work that is not urgent does not belong here at all: batch APIs have their own limits and usually cost less.
+
+## What to tell the user
+
+"Too many requests" is not helpful to someone who sent one long document. Your limiter knows more than that:
+
+- **If waiting helps:** say how long. The bucket gives you the exact time.
+- **If the request is too large:** say so, because waiting will not help. In part 1, the `take` function throws an error in this case.
+- **If a daily budget is used up:** say when it starts again, and what still works.
+
+## The short version
+
+Limit tokens, because requests to a language model can differ in cost by a factor of a hundred. Reserve an estimate, make the call, and correct the bucket with the real usage. Do not rely on characters divided by 4, least of all for JSON. Give each customer a bucket of their own in front of the shared one. And first check whether prompt caching solves the problem for you.
+
+Next: [semantic caching](/blog/semantic-cache-llm-wrong-answers), which avoids the call completely, and sometimes returns the answer to another question.
+
+## References
+
+### Sources
+- [Claude API rate limits](https://platform.claude.com/docs/en/api/rate-limits) - token bucket, cached tokens, ramp limits and headers
+- [OpenAI rate limits](https://developers.openai.com/api/docs/guides/rate-limits) - limits, headers and retry behaviour
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rate-limits-and-cache) - the simulation and the token counts
+
+### Further Reading
+- [GPT-6 Astra pricing and cost control](/blog/gpt-6-astra-pricing-cost-control-guide) - budgets on the money side
+- [LangGraph in production](/blog/langgraph-production-in-flight-threads) - limiting how many calls one agent can make
+
+---
+
+~Seb 👊

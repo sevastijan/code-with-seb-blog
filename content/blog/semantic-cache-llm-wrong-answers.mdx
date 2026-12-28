@@ -1,0 +1,182 @@
+---
+title: 'Semantic Cache for LLMs: When It Answers the Wrong Question'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'caching', 'embeddings', 'redis', 'ai-development']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'A semantic cache rated "refund within 14 days" and "refund after 14 days" 0.987 similar, above every real paraphrase I tried. What to cache for an LLM instead.'
+---
+
+A semantic cache saves the answers of a language model and reuses them for similar questions. If someone asks "how do I reset my password?" and later someone asks "I forgot my password, what now?", the second answer is free and immediate.
+
+Now look at these two:
+
+- Can I get a refund **within** 14 days?
+- Can I get a refund **after** 14 days?
+
+The embedding model I tested gave this pair a similarity of 0.987. A real paraphrase, "Where can I turn on 2FA?" for "How do I enable two-factor authentication?", got 0.772. **No threshold accepts the second pair and rejects the first.**
+
+This article shows how often a semantic cache is wrong, why public benchmarks hide the worst cases, and which kinds of caching to use first.
+
+This is part 3 of a three-part series on limits and caching for apps that call language models. Part 1 builds a [token bucket in Redis](/blog/token-bucket-algorithm-redis-rate-limiter), and part 2 covers [limits in tokens](/blog/llm-rate-limiting-tokens-per-minute).
+
+## Three caches with different risks
+
+| Cache | What it reuses | Can it return a wrong answer? |
+|---|---|---|
+| Prompt cache, at the provider | The processed start of your prompt | No, the model still writes a new answer |
+| Exact cache | The answer to an identical request | Only if it is outdated or the key is incomplete |
+| Semantic cache | The answer to a similar question | Yes, and that is built in |
+
+Use them in this order. Many apps never need the third.
+
+## Start with an exact cache
+
+An exact cache stores the answer under a hash of everything that can change it. The hard part is "everything":
+
+```typescript
+import { createHash } from 'node:crypto';
+
+const cacheKey = (r: CacheableRequest) =>
+  'answer:' + createHash('sha256').update(JSON.stringify([
+    r.tenantId,        // answers based on private data must never be shared
+    r.model,           // a new model gives a different answer
+    r.promptVersion,   // so does a new system prompt
+    r.documentVersion, // and new source documents
+    r.language,
+    r.question.trim().toLowerCase().replace(/\s+/g, ' '),
+  ])).digest('hex');
+```
+
+Every field you forget becomes a bug that is hard to reproduce. Without `tenantId`, one customer reads the answer of another. Without `promptVersion`, you fix the prompt, and users keep seeing the old answer until it expires.
+
+### Fifty people ask at once
+
+A cache does not help when the same question arrives again before the first answer is ready. I sent 50 identical questions at the same time, to a fake model that takes 200 ms. A plain cache called the model **50 times**. The version below called it once:
+
+```typescript
+const running = new Map<string, Promise<string>>();
+
+export async function answer(key: string, ask: () => Promise<string>) {
+  const saved = await cache.get(key);
+  if (saved) return saved;
+  if (!running.has(key)) {
+    const call = ask()
+      .then(async (text) => { await cache.set(key, text); return text; })
+      .finally(() => running.delete(key));
+    running.set(key, call);
+  }
+  return running.get(key)!;
+}
+```
+
+This works inside one process. With ten servers, you make up to ten calls, which is usually good enough.
+
+## How a semantic cache works
+
+1. Turn the new question into a vector with an embedding model.
+2. Find the most similar question in the cache.
+3. If the similarity is above a threshold, return its answer. If not, ask the model and save the result.
+
+Everything depends on the threshold. If it is low, you get many hits and many wrong answers. If it is high, you get few of both.
+
+## Test 1: a public dataset
+
+I used Quora questions from the BEIR collection, where duplicates are marked by people. The cache held 20,000 questions. Then I sent 2,000 new ones, and half of them had a known duplicate in the cache. The embeddings came from bge-small-en-v1.5.
+
+| Threshold | Questions answered from the cache | Wrong among those | Duplicates found |
+|---|---|---|---|
+| 0.80 | 65% | 26% | 95% |
+| 0.85 | 53% | 15% | 91% |
+| 0.90 | 42% | 8% | 78% |
+| 0.95 | 24% | 3% | 47% |
+| 0.98 | 12% | 1% | 24% |
+
+This looks like a normal trade-off. At 0.95, you answer a quarter of the questions for free, and 3% of those are wrong.
+
+It is even better than it looks. I read all 15 hits at 0.95 that counted as wrong. Almost all of them were real paraphrases that nobody had marked, such as "What does String Theory say in laymen terms?" and "What is string theory in layman's terms?".
+
+So is a semantic cache safe at 0.95? On this dataset, yes. That is exactly the problem.
+
+## Test 2: questions that differ in one word
+
+People on Quora ask about life, books and travel. Your users ask about your product, and there one word changes the answer. I wrote ten pairs of that kind:
+
+| Similarity | Same answer? | Pair |
+|---|---|---|
+| 0.997 | **No** | transfer money from savings to checking / from checking to savings |
+| 0.987 | **No** | refund within 14 days / after 14 days |
+| 0.957 | **No** | cost of the Pro plan in 2025 / in 2026 |
+| 0.938 | **No** | enable two-factor authentication / disable it |
+| 0.909 | **No** | orders I placed in March / in May |
+| 0.888 | Yes | transfer money from savings to checking / move cash out of my savings account into checking |
+| 0.844 | **No** | safe for adults / safe for children |
+| 0.772 | Yes | enable two-factor authentication / where can I turn on 2FA? |
+| 0.762 | Yes | refund within 14 days / I bought it last week, can I have my money back? |
+| 0.751 | Yes | cost of the Pro plan in 2026 / current price of Pro? |
+
+**The order is almost completely the wrong way round.** Five of the six dangerous pairs are more similar than every pair that should match.
+
+The model is not broken. It measures whether two texts are about the same topic in similar words, and the dangerous pairs are. It does not measure whether they have the same answer.
+
+These are ten pairs that I chose to be difficult, and one small model. A larger model may separate some of them better. But do the same test with your own questions before you trust any threshold: take 20 pairs that must never be mixed up, and look at their scores. It takes ten minutes.
+
+Researchers have found the same limit. The authors of [vCache](https://arxiv.org/abs/2502.03771) argue that one threshold for all questions is not enough, and learn a separate one for each cached entry. [MeanCache](https://arxiv.org/abs/2403.02694) trains the similarity model for this task, to reduce false hits.
+
+## If you still want one
+
+A semantic cache can pay off when many people ask the same few things in their own words, and a slightly wrong answer does little harm. Then limit the damage:
+
+**Only cache general answers.** Never cache anything that depends on the user, their account, their permissions or the current time. "Where is my order?" must not reach the cache, whatever the similarity.
+
+**Compare the hard facts separately.** Before you accept a hit, check that both questions contain the same numbers, dates and product names. This stops the refund case only if you also list words such as "within" and "after", so it helps and does not solve the problem.
+
+**Keep separate caches** per customer, language and topic. A similar question from another customer is never a hit.
+
+**Let a small model decide.** Ask a cheap model: "Would the same answer be correct for both questions?" That costs one short call, and you still save the long one. Test it on your own dangerous pairs first.
+
+**Show the matched question.** "Answer to: Can I get a refund within 14 days?" lets the user notice the mistake. This is the cheapest protection of all.
+
+**Watch what goes in.** If anyone can fill the cache, someone can fill it with bad answers for others. There is already [research on attacks](https://arxiv.org/abs/2609.35908) of this kind.
+
+## Often better: cache the search, not the answer
+
+There is a middle way for systems that look things up. Cache the steps before the answer:
+
+- **Embeddings** of identical texts. The result never changes for the same model, so there is no risk.
+- **Search results** for identical questions, for a few minutes.
+- **The start of the prompt**, at the provider. Put the instructions and documents first, and the user's question last.
+
+The model then writes a new answer for each question. You save less, and "after 14 days" gets its own answer.
+
+You can also turn the idea around. If your logs show that 30 questions make up a large part of your traffic, write 30 good answers and show them as a FAQ. It is a semantic cache that a person has checked.
+
+## Measure whether it is worth it
+
+Before you build anything, take a week of real questions and count two things: how many are identical after simple cleaning, and how many are similar above 0.95. The first number is what an exact cache saves. The difference is the most that a semantic cache can add, and also where all the risk is.
+
+If you do build one, save the similarity and the matched question for each hit. Read 50 hits per week, starting with those just above the threshold. A user who gets a wrong answer from the cache usually does not complain. They just believe it.
+
+## The short version
+
+Use the provider's prompt cache first, then an exact cache with a complete key. A semantic cache reuses answers for questions that look alike, and "within" and "after" look very much alike. A good score on a public dataset says little about your product. Test 20 dangerous pairs of your own. If one of them scores higher than your real paraphrases, no threshold will save you.
+
+## References
+
+### Sources
+- [vCache: Verified Semantic Prompt Caching](https://arxiv.org/abs/2502.03771) - why one global threshold is not enough
+- [MeanCache](https://arxiv.org/abs/2403.02694) - a similarity model trained for caching
+- [Similarity Is Not Validity](https://arxiv.org/abs/2609.35908) - poisoning of semantic caches
+- [BEIR](https://arxiv.org/abs/2104.08663) - the collection with the Quora questions
+- [Claude API rate limits](https://platform.claude.com/docs/en/api/rate-limits) - what prompt caching does for your limits
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/rate-limits-and-cache) - both tests and the ten pairs
+
+### Further Reading
+- [HNSW vs IVFFlat in pgvector](/blog/hnsw-vs-ivfflat-pgvector-benchmark) - if the cache grows and needs an index
+- [RAG evaluation](/blog/rag-evaluation-dataset-size) - how many examples you need before you trust a number
+
+---
+
+~Seb 👊

@@ -1,0 +1,6 @@
+/** How far "characters / 4" is from the real token count (o200k_base). */
+import { encode } from "gpt-tokenizer/encoding/o200k_base"; import { readFileSync } from "node:fs";
+const [prose, code] = process.argv.slice(2).map(f => readFileSync(f, "utf8").slice(0, 60_000));
+const json = JSON.stringify(Array.from({ length: 300 }, (_, i) => ({ id: 10_000 + i * 37, status: i % 3 ? "paid" : "open", amount: (i * 19.99).toFixed(2), createdAt: new Date(1.79e12 + i * 86_400_000).toISOString() })), null, 2);
+const polish = "Dzień dobry, chciałbym zgłosić reklamację zamówienia, które otrzymałem w ubiegłym tygodniu. Przesyłka dotarła z trzydniowym opóźnieniem, a opakowanie było uszkodzone. Proszę o wymianę towaru lub zwrot pieniędzy na rachunek, z którego dokonałem płatności. Załączam zdjęcia oraz numer zamówienia. Będę wdzięczny za szybką odpowiedź, ponieważ potrzebuję tego urządzenia jeszcze przed świętami.";
+for (const [n, t] of Object.entries({ "English prose": prose, "C source code": code, "Formatted JSON": json, "Polish e-mail": polish })) { const real = encode(t).length; console.log(`${n.padEnd(16)} ${(t.length / real).toFixed(1)} characters per token, chars / 4 gives ${(t.length / 4 / real * 100).toFixed(0)}% of the real count`); }
