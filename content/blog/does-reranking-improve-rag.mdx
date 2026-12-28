@@ -1,0 +1,141 @@
+---
+title: 'Does Reranking Improve RAG? Two Models, Two Data Sets'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'reranking', 'vector-search', 'embeddings', 'ai-engineering']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Does reranking improve RAG? I tested two small open models on two data sets. None gave a clear gain, one made results worse, and 50 texts took 1.5 seconds.'
+---
+
+"Add a reranker" is on nearly every list of RAG tips. Search finds 50 candidates, a second model reads them carefully, and the best ones come first. It sounds like a safe improvement.
+
+I tested it with two small open models on two public data sets. In no case could I show a clear gain. In one, the results got **clearly worse**. And 50 candidates took 1.5 seconds on a laptop processor.
+
+That does not mean that reranking is useless. It means that you have to measure it with your own questions. This article shows how, and what you can learn before you start.
+
+This is part 1 of a two-part series. Part 2 is about [running a reranker in production](/blog/reranker-latency-timeout-fallback).
+
+## What a reranker does
+
+Vector search compares two finished lists of numbers. The numbers of each document were calculated long before anybody asked. That is fast, but the model has never seen the question and the document **together**.
+
+A reranker, also called a cross-encoder, reads both at the same time and gives one score. It can notice details, such as a "not" in the wrong place. The price is that nothing can be prepared. For each question, the model must read every candidate.
+
+So you use both: a fast search for candidates, and a slow model for their order.
+
+## The test
+
+- **Data:** SciFact, with 300 scientific claims, and NFCorpus, with 323 questions about food and health. People have marked the correct documents in both.
+- **First search:** bge-small, a small embedding model.
+- **Rerankers:** ms-marco-MiniLM-L6-v2, which is very popular, and mxbai-rerank-xsmall-v1.
+- **Measure:** nDCG@10. It is higher when good documents are further up. I explain it in [MRR and nDCG](/blog/mean-reciprocal-rank-vs-ndcg).
+
+The numbers in brackets show the range of the change that fits the data. If it contains zero, the test has not shown a difference.
+
+| SciFact | nDCG@10 | Change |
+|---|---|---|
+| Vector search only | **0.713** | |
+| MiniLM, best 10 | 0.709 | -0.004 (-0.025 to +0.017) |
+| MiniLM, best 20 | 0.707 | -0.005 (-0.030 to +0.020) |
+| MiniLM, best 50 | 0.696 | -0.017 (-0.044 to +0.010) |
+| mxbai, best 10 | 0.693 | -0.019 (-0.042 to +0.003) |
+| mxbai, best 20 | 0.671 | **-0.041 (-0.070 to -0.013)** |
+
+| NFCorpus | nDCG@10 | Change |
+|---|---|---|
+| Vector search only | 0.344 | |
+| MiniLM, best 10 | 0.353 | +0.009 (0.000 to +0.018) |
+| MiniLM, best 20 | 0.350 | +0.007 (-0.006 to +0.021) |
+| MiniLM, best 50 | 0.350 | +0.006 (-0.009 to +0.022) |
+| mxbai, best 10 | 0.350 | +0.007 (-0.003 to +0.016) |
+| mxbai, best 20 | 0.351 | +0.007 (-0.007 to +0.021) |
+
+The best case is MiniLM with 10 candidates on NFCorpus. Its gain of 0.009 is just at the border of what this test can show, and it is small.
+
+MiniLM read up to 512 tokens of each pair, and mxbai up to 256, because it is slower.
+
+## Why did it not help?
+
+**The first search is already good.** A reranker can only fix mistakes that are there. On SciFact, bge-small is strong, and both rerankers replaced some good decisions with worse ones.
+
+To check this, I put a weaker search in front, the keyword method BM25:
+
+| SciFact | nDCG@10 | Change |
+|---|---|---|
+| BM25 only | 0.662 | |
+| BM25 and MiniLM, best 20 | 0.677 | +0.016 (-0.014 to +0.044) |
+| Vector search only | **0.713** | |
+
+Now the reranker points in the right direction, but the test is too small to be sure. And simply using the better first search gave more than adding a second model.
+
+**The model has learned something else.** MiniLM was trained with short web questions and web pages. Scientific claims look different. Your contracts or support tickets will be different again.
+
+**The models are small.** I chose them because they run on a normal processor. Larger rerankers and paid services may do better. I did not test them, so I cannot say by how much.
+
+## More candidates are not always better
+
+You would expect that 50 candidates are better than 10, because more good documents are among them. That is true for the **possible** result:
+
+| SciFact, number of candidates | Best possible recall@10 | Reached by MiniLM |
+|---|---|---|
+| 10 | 0.836 | 0.836 |
+| 20 | 0.873 | 0.836 |
+| 50 | 0.925 | 0.823 |
+
+The room for improvement grows, and the reranker does not use it. With each additional candidate, there is also one more wrong text that may get a high score by accident.
+
+Other people have found the same with larger models. The paper "Drowning in Documents" describes that rerankers help at first, and that their quality falls when they get more and more documents.
+
+So do not take the highest number that your time allows. Test 10, 20 and 50, and choose the smallest one that is good enough.
+
+## Three checks before you add one
+
+**1. Are the right documents among the candidates at all?** Calculate [recall](/blog/recall-at-k-precision-at-k-rag) for the best 50 and for the best 5. If the document is missing in the 50, no reranker can help. Then improve the search, the [chunks](/blog/rag-chunk-context-parent-document) or the language.
+
+**2. Is there a gap between the two?** If recall for 50 is 0.9 and for 5 it is 0.6, the right documents are found but too far down. This is the situation for which rerankers were made.
+
+**3. Does the order matter for you?** If the model gets all 10 passages anyway, a better order inside these 10 changes little. A reranker is useful if you go from 50 candidates to 5 passages.
+
+On SciFact, the first search had 0.836 in the best 10 and 0.925 in the best 50. There was not much to win.
+
+## How to measure it
+
+You do not need a big project. Take 100 real questions, mark the correct passages, and compare the order with and without the reranker, **question by question**. How sure you can be with 100 is the topic of [how many questions a RAG test needs](/blog/rag-evaluation-dataset-size).
+
+Three things to watch:
+
+- Compare on the **same candidates**. Otherwise you test two changes at once.
+- Look at the questions that got **worse**. There are always some, and the average hides them.
+- Write down the time too. A gain of 0.01 for an extra second is a bad trade.
+
+## When I would use one
+
+- The search mixes sources with scores that cannot be compared, for example documents and tickets. A reranker gives them all one scale.
+- You must keep the first search for other reasons, and it is weak.
+- Your own test shows a gain that is larger than its uncertainty.
+
+I would not add it as a default. First, fix the things that cost nothing for each question, such as better chunks or [hybrid search](/blog/hybrid-search-postgres-pgvector).
+
+## The short version
+
+A reranker reads the question and each candidate together. It can improve the order, but it cannot find missing documents, and it can also make a good order worse. In my tests with two small models, there was no clear gain. Check if your right documents are found but too far down. If yes, test a reranker with 10 to 50 candidates and your own questions.
+
+If it helps you, the next problem is time: [how to run a reranker without slowing everything down](/blog/reranker-latency-timeout-fallback).
+
+## References
+
+### Sources
+- [Drowning in Documents](https://arxiv.org/abs/2411.11767) - rerankers with a growing number of documents
+- [BEIR](https://github.com/beir-cellar/beir) - the collection with SciFact and NFCorpus
+- [ms-marco-MiniLM-L6-v2](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2) and [mxbai-rerank-xsmall-v1](https://huggingface.co/mixedbread-ai/mxbai-rerank-xsmall-v1) - the models
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/reranking) - all tests
+
+### Further Reading
+- [Reciprocal rank fusion](/blog/reciprocal-rank-fusion-vs-weighted-scores) - combining two lists without another model
+- [Embedding dimensions](/blog/embedding-dimensions-matryoshka-pgvector) - a cheap second step with the same model
+
+---
+
+~Seb 👊

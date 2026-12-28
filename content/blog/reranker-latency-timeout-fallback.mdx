@@ -1,0 +1,163 @@
+---
+title: 'Reranker Latency: Time Limits, Fallbacks and Cut Texts'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'reranking', 'performance', 'nodejs', 'ai-engineering']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Reranker latency grows with every candidate: 340 ms for 10 texts, 2.9 s for 100. How to set a time limit with a fallback, and why long texts lose the answer.'
+---
+
+You have tested a reranker, and it improves your results. Now it goes to production, and three new questions appear. How long does the user wait? What happens when the reranker is down? And does it really read the whole text?
+
+The last one surprised me. In my test, the answer was at the end of a long passage, and the reranker gave **exactly the same score as without the answer**. It had never seen it, and there was no warning.
+
+This is part 2 of a two-part series. Part 1 asks if [a reranker improves the results at all](/blog/does-reranking-improve-rag).
+
+## Where the time goes
+
+The model reads the question together with each candidate. Twice as many candidates need twice as long. I measured one question on the processor of a laptop (M2 Pro, six threads):
+
+| Candidates | MiniLM, up to 512 tokens | MiniLM, up to 256 tokens | mxbai-xsmall, up to 256 tokens |
+|---|---|---|---|
+| 10 | 340 ms | 149 ms | 415 ms |
+| 20 | 674 ms | 302 ms | 821 ms |
+| 50 | 1,524 ms | 740 ms | not measured |
+| 100 | 2,862 ms | 1,410 ms | not measured |
+
+These are two of the smallest rerankers. A graphics card is much faster, and a paid service adds the way through the network. But the rule is the same everywhere: time is **candidates multiplied by length**.
+
+The user waits for all of this before the first word of the answer. The reranker cannot run in parallel with the model, because it decides what the model reads.
+
+So there are two numbers that you can change: how many candidates, and how much text of each.
+
+## How much text does it need?
+
+Half of the text means half of the time. What does it cost in quality? With the best 20 candidates on SciFact:
+
+| Length of question and text | nDCG@10 |
+|---|---|
+| Without a reranker | 0.713 |
+| Up to 512 tokens | 0.707 |
+| Up to 256 tokens | 0.704 |
+| Up to 128 tokens | **0.644** |
+
+Between 512 and 256, the difference is too small to be sure of. With 128, the results are clearly worse, also compared with no reranker at all.
+
+SciFact has short scientific summaries, and most of them fit into 512 tokens. With longer texts, the picture changes.
+
+## The answer that nobody read
+
+These models have a fixed limit, often 512 tokens for question and text together. What is longer is cut off. Usually, the library does this silently.
+
+I took 60 texts that are longer than the limit and added one sentence that answers the question "What is the return period for opened items?":
+
+| Where the answer is | Median score |
+|---|---|
+| At the start | 2.0 |
+| At the end | **-11.1** |
+| There is no answer | **-11.1** |
+
+At the end, it does not exist for the model. A perfect passage gets the lowest score and disappears from the list. The search had found it, and the reranker threw it away.
+
+Three rules follow from this:
+
+1. **Know the limit** of your model, in tokens and not in letters. Polish and German texts need more tokens than English ones.
+2. **Keep your chunks shorter than the limit.** 512 minus the question and a small reserve is a good maximum.
+3. **If a text is longer, split it** for the reranker and use the best score of its parts.
+
+Some newer models accept thousands of tokens. Then the problem is smaller, but the time grows with the text.
+
+You can find this in your own system with a small test. Take a passage, put the answer at the end, and compare the score with the same passage without the answer. If both are equal, the text was cut.
+
+## A time limit with a good plan B
+
+A reranker is unusual, because it is **optional**. If it fails, you still have the order from the search. That is not perfect, but it is good. So there is never a reason to show an error, and no reason to wait for long.
+
+```javascript
+export async function rerankOrKeep(question, results, { score, candidates = 20, keep = 5, limitMs = 400, onSkip = () => {} }) {
+  const first = results.slice(0, candidates);
+  if (first.length < 2) return first.slice(0, keep);
+  const signal = AbortSignal.timeout(limitMs);
+  const tooLate = new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+  try {
+    const scores = await Promise.race([score(question, first.map((r) => r.text), signal), tooLate]);
+    if (scores.length !== first.length || !scores.every(Number.isFinite)) throw new Error('Unexpected scores');
+    return first
+      .map((result, i) => ({ result, score: scores[i] }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, keep)
+      .map(({ result }) => result);
+  } catch (error) {
+    onSkip(error);
+    return first.slice(0, keep);
+  }
+}
+```
+
+`score` is the call to your model or service. It gets the `signal`, so that it can stop its own request.
+
+The race with `tooLate` is there because you cannot trust that every library reacts to the signal. The check of the scores catches a service that returns fewer results than you sent. Without it, passages would get the score of another one or disappear.
+
+I simulated 200 questions with a service that normally needs 200 ms, and 3 seconds for every 20th call:
+
+| Version | Median | 99th percentile | Answered without reranking |
+|---|---|---|---|
+| No limit | 201 ms | **3,001 ms** | 0 |
+| Limit of 400 ms | 203 ms | **402 ms** | 10 of 200 |
+
+5% of the questions get the simple order, and nobody waits for three seconds.
+
+### Count the skips
+
+A fallback that nobody sees is dangerous. If the reranker has been down for two weeks, your answers are a little worse, and no error tells you. So `onSkip` should count each case, and you should get an alert when the share goes above a few percent.
+
+If the service is down for longer, stop calling it for a while. Otherwise each question waits for the full limit. A [circuit breaker](/blog/circuit-breaker-pattern-nodejs) does exactly that.
+
+## Do not mix the scores
+
+The numbers from a reranker look like a probability, but usually they are not. For MiniLM, 2.0 was a good match and -11.1 a bad one. Another model uses other numbers.
+
+- **Do not compare them** with the similarity from the vector search, and do not add them.
+- **Do not copy a limit** such as "only above 0.5" from an article. If you want to remove bad passages, take 50 questions with known answers and find the limit for your model.
+- **If you change the model, find it again.**
+
+If the fallback was used, there are no scores at all. Code after this step must work without them.
+
+## A large model as a reranker
+
+You can also give the list to a normal language model and ask for the best five. This has advantages: it sees all candidates together, accepts long texts, and understands instructions such as "prefer the newer version".
+
+It also has costs. You pay for all candidates with every question, it is slower than a small special model, and it can return a number that is not in the list. Always check that each number exists and appears only once.
+
+I did not measure this version. If you already use a model to answer, there is a simpler option that you should test first: send it 10 passages, and not 5, and leave out the reranker.
+
+## Before you go live
+
+1. Choose the number of candidates and the length with a test, not by feeling.
+2. Set the time limit a little above the normal time of your reranker, for example at the 95th percentile.
+3. Turn the reranker off on purpose, and check that the product still works.
+4. Measure how often the first five passages change. If they are nearly always the same, you pay for nothing.
+5. Cache the scores only with the **version of the passage** in the key.
+
+## The short version
+
+A reranker needs time for each candidate and each token. Take as few as you need. Check the maximum length, because the end of a long text is cut off without a warning. And treat it as an optional step: a strict time limit, the search order as a plan B, and a counter that tells you how often that happens.
+
+## References
+
+### Sources
+- [ms-marco-MiniLM-L6-v2](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2) - the model and its limit
+- [AbortSignal.timeout](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/timeout_static) - time limits in JavaScript
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/reranking) - the time measurements, the cut texts and the tests for the fallback
+
+### Further Reading
+- [Chunks and their context](/blog/rag-chunk-context-parent-document) - how long a passage should be
+- [RAG permissions](/blog/rag-document-permissions-postgres) - filter before you rerank
+
+---
+
+~Seb 👊
