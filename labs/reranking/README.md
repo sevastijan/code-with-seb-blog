@@ -5,7 +5,7 @@ a MacBook with M2 Pro, 6 CPU threads, onnxruntime 1.32.0.
 
 Models: `cross-encoder/ms-marco-MiniLM-L6-v2` as `minilm`, `mixedbread-ai/mxbai-rerank-xsmall-v1` as
 `mxbai`, and bge-small-en-v1.5 for the first search. Put `model.onnx` and `tokenizer.json` of each into
-`$LAB_MODELS/<name>/`. Data and `LAB_DATA` are the same as in `labs/embeddings`.
+`$LAB_MODELS/<name>/`. Data and `LAB_DATA` are the same as in `labs/embeddings`. `05_keyword_first.py` also needs `LAB_MODEL`, the folder from `labs/retrieval-metrics`.
 
 - `01_quality.py` nDCG with 10, 20 and 50 candidates (slow, about half an hour on a CPU)
 - `02_latency.py` time for one question
