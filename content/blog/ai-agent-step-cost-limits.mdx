@@ -1,0 +1,155 @@
+---
+title: 'AI Agent Cost Limits: Ten Tool Calls, 3 Cents or $1.11'
+date: '2026-12-28'
+category: 'AI'
+tags: ['ai-agents', 'llm-cost', 'reliability', 'javascript', 'llm']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'A step limit does not cap what an AI agent costs. Ten tool calls cost 3 cents or $1.11, depending on the results. Four limits, and how to keep a budget.'
+---
+
+An AI agent needs four limits: on model calls, on money, on time, and on the size of what a tool returns. A step limit alone stops an endless loop, but it says nothing about the bill. In my test, a run with ten tool calls cost 3 cents with short results and $1.11 with long ones.
+
+A budget needs care too. The common way is to add up the spending and stop when it passes the limit. With a budget of 50 cents, that spent 73. The version that looks one call ahead stopped at 42.
+
+This is part 2 of a three-part series. Part 1 builds [the agent loop](/blog/agent-loop-from-scratch) that these limits plug into. Part 3 is about [detecting a loop](/blog/ai-agent-loop-detection) before a limit has to end it.
+
+## What your framework does by default
+
+Look this up before you write anything. The defaults are far apart:
+
+| Tool | Default limit |
+|---|---|
+| OpenAI Agents SDK for JavaScript | 10 turns |
+| Vercel AI SDK, agent class | 20 steps |
+| LangGraph 1.2 | 10,007 steps |
+| Claude Agent SDK | none, for turns and for budget |
+
+The LangGraph number is about [5,000 model calls in my earlier test](/blog/langchain-vs-langgraph). The Claude Agent SDK has both limits as options, `maxTurns` and `maxBudgetUsd`, and [neither is on by default](https://code.claude.com/docs/en/agent-sdk/agent-loop).
+
+## Why the number of steps isn't a price
+
+A model remembers nothing, so each call sends the whole conversation again. A tool result from step 1 is paid for in step 2, in step 3, and in every step until the end.
+
+I measured this with a scripted model that reads one page per call and then answers. The script makes the run exact. The prices are the list prices of Claude Sonnet 5.6 on the day of the test: $2 per million input tokens and $10 per million output tokens.
+
+| Tokens in one result | 5 pages | 10 pages | 20 pages |
+|---|---|---|---|
+| 200 | $0.01 | $0.03 | $0.11 |
+| 2,000 | $0.06 | $0.23 | $0.87 |
+| 10,000 | $0.30 | $1.11 | $4.23 |
+
+Read it both ways:
+
+- **Down:** the same number of steps costs up to 38 times more when the results are longer.
+- **Across:** four times as many pages cost about fourteen times as much. The cost grows with the square of the steps, because each new step carries all the earlier ones.
+
+A tool that returns a whole web page or a full database row "just in case" is therefore more expensive than it looks. Its author sees one result. You pay for it in every later call.
+
+## The cache helps and doesn't change the rule
+
+With a prompt cache, the part of the conversation that was sent before costs less. On Sonnet 5.6 a cached token costs $0.10 per million instead of $2, and writing it to the cache costs $2.50. If every call hits the cache, the most expensive run in the table drops from $4.23 to $0.70.
+
+Turn the cache on. Then set the limit anyway: the long run is still about 33 times more expensive than the one with short results, which drops to 2 cents.
+
+## A budget that isn't passed
+
+Most budget checks look at what has been spent. The next call then runs, whatever it costs. The documentation of the Claude Agent SDK is open about this: the spending is compared after a response arrives, so it can pass the cap by the price of that response.
+
+The later in a run, the bigger the calls, so this error is largest where it hurts most. I gave a run with pages of 10,000 tokens a budget of $0.50:
+
+| Check | Calls | Spent |
+|---|---|---|
+| Stop when the budget is spent | 9 | $0.73 |
+| Keep back the next call and the last answer | 7 | $0.42 |
+
+The second one is a small function that the loop asks before each call:
+
+```javascript
+const nextInput = Math.max(usage.lastInput, roughTokens(messages));
+const nextTwo = costOf({
+  input: nextInput * 2 + maxOutput + maxResult,
+  output: maxOutput * 2,
+});
+if (costOf(usage) + nextTwo >= maxDollars) return 'budget';
+```
+
+Why two calls? When a run is stopped, I still want one last answer from the model, and that answer has to be paid from the same budget. My first version kept back only the next call. It spent $0.56, because the last answer came on top.
+
+`maxResult` is the fourth limit. The estimate holds only if you know how much one round of tools can add. So cut long results in the tool, and tell the model that you did: "first 50 of 1,240 rows, use `offset` for more". A result that is cut without a word looks complete to the model.
+
+## Time, and the tool that never answers
+
+A limit on steps or money is checked between calls. If a tool hangs, the loop never gets to the check. So time needs two parts: a limit for the run, checked with the others, and a deadline for each tool.
+
+```javascript
+return await Promise.race([tool.run(input), late]);
+```
+
+`late` rejects after the deadline, and the error goes to the model as a tool result. The text matters: "No answer after 5000 ms. It is not known whether the action happened." The tool may still finish later. If it sends money, the model must not simply try again, and [the tool should survive it](/blog/idempotent-tools-ai-agents) if it does.
+
+There is one more hole. One reply of the model can ask for many tools. My test asked for 20 in every round, and a limit of 3 model calls let 60 tool calls through. If your tools are the expensive part, count them too.
+
+## Stop with an answer
+
+A run that hits a limit has usually found something. Throwing it away wastes what you paid for. The Claude and OpenAI SDKs end such a run without an answer by default, so the user sees an error.
+
+My loop makes one more call, with tools switched off, and adds a sentence: "Stop using tools now. Say what you found, what is missing, and do not guess." I tried it with a small local model that had been asked to export a report. The job never finished, and after ten calls the loop stopped it. The last answer was this:
+
+> I initiated the report export job, which was assigned the ID `j1`. I repeatedly checked the status of this job. However, despite multiple checks, the status remained "running" throughout the session. [...] I cannot provide the download link because the report export is still in progress.
+
+The status of the run is still "step limit". The program knows that the run didn't finish, and the user gets something useful.
+
+## Which numbers to pick
+
+Don't guess. Run the agent on tasks that you know are fine, and look at what they use.
+
+I gave an agent 40 support tickets with a refund to decide in many of them. This is how many model calls it needed:
+
+| Model calls | Tickets |
+|---|---|
+| 1 | 1 |
+| 2 | 16 |
+| 3 | 15 |
+| 4 | 7 |
+| 5 | 1 |
+
+The usual run takes two or three calls and the longest takes five. The tokens spread in the same way: the middle run used about 2,200, the largest 4,100.
+
+From there:
+
+1. **Steps:** about twice the largest normal run, so 10 for this agent. This limit is for runs that went wrong, so it should never end a good one.
+2. **Money:** what the task is worth to you. If a support answer is worth 20 cents, a run at 40 isn't a success.
+3. **Time:** what the person waits. In a chat that is seconds, in a nightly job it can be an hour.
+4. **Tool result:** as small as the task allows, with a way to ask for more.
+
+Then write every stop to your log with its reason. A limit that fires once a week is a safety net. One that fires every hour is a bug report, and [traces](/blog/ai-agent-observability-production-failure-modes) show what the agent was doing at the time.
+
+## What to remember
+
+- Check the default of your framework. It may be 10 steps, 10,007, or nothing.
+- Steps limit the loop. Only a budget limits the bill.
+- Keep back money for the next call and for the last answer.
+- Cap the size of tool results. It is the cheapest saving in the whole agent.
+- Give each tool its own deadline, or no other limit will be reached.
+
+---
+
+## References
+
+### Sources
+
+- [How the agent loop works (Claude Agent SDK)](https://code.claude.com/docs/en/agent-sdk/agent-loop) - turns, budget, and how the cap can be passed
+- [Running agents (OpenAI Agents SDK)](https://openai.github.io/openai-agents-js/guides/running-agents/) - `maxTurns` is 10, null turns it off
+- [Loop control (Vercel AI SDK)](https://ai-sdk.dev/docs/agents/loop-control) - 20 steps by default
+- [Pricing (Claude docs)](https://platform.claude.com/docs/en/about-claude/pricing) - prices used in the tables
+
+### Further Reading
+
+- [Code of the test](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/agent-loop) - the limits, the cost script and the tests
+- [LLM routing: cost vs accuracy](/blog/llm-routing-cost-vs-accuracy) - paying less per call instead of making fewer calls
+
+---
+
+~Seb 👊

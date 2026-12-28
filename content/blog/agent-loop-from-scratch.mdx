@@ -1,0 +1,159 @@
+---
+title: 'Agent Loop From Scratch: 40 Lines and Five Bad Moments'
+date: '2026-12-28'
+category: 'AI'
+tags: ['ai-agents', 'agent-loop', 'tool-use', 'javascript', 'llm']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'An agent loop is a while loop around a model call. Here it is without a framework, next to the tutorial version, which fails in five ordinary bad moments.'
+---
+
+An agent loop sends the conversation to a model, runs the tools the model asks for, adds the results, and repeats until the model gives an answer. That is the whole idea, and it fits in about 40 lines without a framework.
+
+The difficult part is everything that isn't an answer. I took the loop from a typical tutorial and put it through five ordinary bad moments: a tool that fails, a tool that doesn't exist, a reply that is cut, a refusal, and a model that never stops. It crashed three times, returned half a sentence as the answer once, and ran until I stopped it once.
+
+This is part 1 of a three-part series. Part 2 sets [limits for steps, money and time](/blog/ai-agent-step-cost-limits). Part 3 is about [detecting a loop](/blog/ai-agent-loop-detection) before a limit has to end it.
+
+## What happens in one round
+
+The model never runs anything. It returns a request, such as "call `get_part` with id A". Your code runs the function and sends the result back. The model also remembers nothing between calls, so each request carries the whole conversation again.
+
+One round has four parts:
+
+1. Send the system prompt, the tool definitions and all messages.
+2. Look at why the model stopped.
+3. If it asks for tools, run them and add two messages: what the model said, and the results.
+4. Go back to step 1.
+
+Here is a real run. The task was to list all parts that part A is built from. The model has to read A before it knows that B and C exist.
+
+| Call | Tokens in | The model asks for |
+|---|---|---|
+| 1 | 302 | A |
+| 2 | 360 | B and C |
+| 3 | 462 | D and E |
+| 4 | 560 | nothing, it answers |
+
+Nobody wrote "read A, then B and C". The model chose that path from the results. This is what separates an agent from a fixed chain of prompts.
+
+The model was a small one, Qwen3.5-4B, running on my processor behind a server that answers in the format of the Claude Messages API. The code below works the same with a hosted model. Smaller isn't always enough, though. With the 2B version of the same family, the run ended after the first tool call, and the model made up the prices of B and C. The loop was correct. The answer wasn't.
+
+## The tutorial version
+
+```javascript
+async function naiveAgent({ prompt, tools, model }) {
+  const messages = [{ role: 'user', content: prompt }];
+  while (true) {
+    const reply = await model({ messages });
+    if (reply.stop_reason !== 'tool_use') return reply.content[0].text;
+    messages.push({ role: 'assistant', content: reply.content });
+    const results = [];
+    for (const { id, name, input } of reply.content.filter(({ type }) => type === 'tool_use')) {
+      results.push({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(await tools[name].run(input)) });
+    }
+    messages.push({ role: 'user', content: results });
+  }
+}
+```
+
+It works in a demo. To test the bad moments I replaced the model with a script, so each case is exact and repeatable.
+
+| Moment | Tutorial version | The version below |
+|---|---|---|
+| A tool throws an error | Crash | The model hears about the error and answers |
+| The model asks for a tool that doesn't exist | Crash | The model gets the list of real tools |
+| The reply is cut at the token limit | Returns "The refund period is" | Reports `cut_off` |
+| The model refuses | Crash on an empty reply | Reports `refusal` |
+| The model never stops | Runs forever (I stopped it after 100 calls) | Stops at the limit and gives a partial answer |
+
+The third one worries me most. A crash is visible. Half a sentence that goes to a customer as a finished answer isn't.
+
+## The version I would keep
+
+First, one tool call. Whatever happens, the result is text for the model:
+
+```javascript
+async function runTool(tools, { id, name, input }) {
+  const result = (content, is_error = false) =>
+    ({ type: 'tool_result', tool_use_id: id, content, ...(is_error && { is_error }) });
+  if (!Object.hasOwn(tools, name)) return result(`Unknown tool "${name}". Available: ${Object.keys(tools).join(', ')}`, true);
+  try {
+    return result(JSON.stringify((await tools[name].run(input)) ?? null));
+  } catch (error) {
+    return result(`Error: ${error.message}`, true);
+  }
+}
+```
+
+Then the loop. `ask` calls the model and adds up the tokens. `guard` is a function that may return a reason to stop. `stop` ends the run with a last answer:
+
+```javascript
+while (true) {
+  const reason = guard(usage, messages);
+  if (reason) return stop(reason);
+
+  const reply = await ask();
+  if (reply.stop_reason === 'max_tokens') return end('cut_off', textOf(reply));
+  if (reply.stop_reason !== 'tool_use') {
+    return end(reply.stop_reason === 'end_turn' ? 'done' : reply.stop_reason, textOf(reply));
+  }
+
+  const calls = reply.content.filter(({ type }) => type === 'tool_use');
+  const results = await Promise.all(calls.map((call) => runTool(tools, call)));
+  messages.push({ role: 'assistant', content: reply.content }, { role: 'user', content: results });
+}
+```
+
+The full file, with the parts that later articles need, is in [the lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/agent-loop).
+
+## Five decisions in this code
+
+- **An error is information.** The model can try another way or tell the user what went wrong, if it knows. The text of the error decides how well that goes. I tested that in [what to tell the model when a tool fails](/blog/llm-tool-call-errors).
+- **Every stop reason has its own status.** The Claude API lists [more than `end_turn` and `tool_use`](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons): there is `max_tokens`, `refusal`, `pause_turn` and others. Only `end_turn` counts as done here. The caller decides about the rest.
+- **All results of a round go into one message.** The model may ask for several tools at once, as it did with B and C. Anthropic warns that sending each result in its own message [teaches the model to stop asking in parallel](https://platform.claude.com/docs/en/agents-and-tools/tool-use/parallel-tool-use).
+- **The status is separate from the text.** Code that uses the agent can check `status === 'done'` and doesn't have to guess from the wording.
+- **The guard sits before the call.** After the call the money is already spent.
+
+`Promise.all` runs the tools of one round at the same time. That is fine for reading. If two tools change the same thing, run them one after another, and make sure that [a repeated call does no harm](/blog/idempotent-tools-ai-agents).
+
+## Why the bill grows faster than the work
+
+Look at the first table again. The input grew from 302 to 560 tokens in four calls, because every call repeats everything before it. The four calls together sent 1,684 tokens, three times the size of the last one.
+
+With tiny results this doesn't matter. With long documents it does. If each of ten steps adds the same amount, the last step pays for all ten. Part 2 has the numbers, and shows why a limit on steps doesn't limit the cost.
+
+## Do you need a framework?
+
+For a loop like this one, no. It helps to have written it once, because every agent framework has the same `while` inside, and the bugs come from the same five moments.
+
+A framework starts to pay off when you need what is around the loop: saving the state of a run, continuing after a restart, waiting for a person, traces. I compared two of them in [LangChain vs LangGraph](/blog/langchain-vs-langgraph). If you want a finished agent with file and shell tools, see [the guide to the Claude Agent SDK](/blog/claude-agent-sdk-typescript-production-guide).
+
+And if you can write down the steps in advance, you may not need a loop at all. Anthropic's advice is to [find the simplest solution possible](https://www.anthropic.com/engineering/building-effective-agents) and add complexity only when needed.
+
+## What to remember
+
+- An agent loop is a `while` around a model call. The model asks, your code acts.
+- Turn every tool failure into a result. Never let it end the run.
+- Treat only `end_turn` as success. A cut reply looks like an answer.
+- Put a limit in the first version. A model that never stops isn't an error for the API.
+- A correct loop doesn't make a weak model correct. Test the pair.
+
+---
+
+## References
+
+### Sources
+
+- [Handling stop reasons (Claude docs)](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons) - the full list and what to do with each
+- [Parallel tool use (Claude docs)](https://platform.claude.com/docs/en/agents-and-tools/tool-use/parallel-tool-use) - why results belong in one message
+- [Building effective agents (Anthropic)](https://www.anthropic.com/engineering/building-effective-agents) - when an agent is worth it
+
+### Further Reading
+
+- [Code of the test](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/agent-loop) - the loop, the local model server and ten tests
+- [How the agent loop works (Claude Agent SDK)](https://code.claude.com/docs/en/agent-sdk/agent-loop) - the same loop in a finished product
+
+---
+
+~Seb 👊

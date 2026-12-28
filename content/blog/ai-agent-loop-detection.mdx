@@ -1,0 +1,147 @@
+---
+title: 'AI Agent Loop Detection: Compare Results, Not Calls'
+date: '2026-12-28'
+category: 'AI'
+tags: ['ai-agents', 'agent-loop', 'reliability', 'javascript', 'llm']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Loop detection for AI agents on 24 recorded runs. The same call three times is often fine. The same call with the same result is a loop. Code and false alarms.'
+---
+
+An AI agent is stuck when it makes the same call and gets the same result again and again. Detect it by comparing the call together with its result. A detector that looks only at the call also stops agents that are waiting for a job, which is normal work.
+
+I recorded a small model in seven situations: four where the tools never help, and three where a long run is fine. The result surprised me. Failing tools didn't cause a single loop. What did was a tool that politely answered "running".
+
+This is the last part of a three-part series. Part 1 builds [the agent loop](/blog/agent-loop-from-scratch), and part 2 sets [limits for steps, money and time](/blog/ai-agent-step-cost-limits). Limits end every loop sooner or later. Detection ends it sooner, and tells you why.
+
+## What the model did when it couldn't win
+
+The model is Qwen3.5-4B on my own processor, at its default randomness. The limit was ten model calls. I ran each of these at least four times:
+
+| Situation | What the model did |
+|---|---|
+| Every search fails with "503 Service Unavailable" | Tried 1 to 3 times, then told the user |
+| Every search returns an empty list | Tried 3 to 5 different phrases, then told the user |
+| Booking fails with "Invalid request" | Tried once, then told the user |
+| A job says "running" forever | Asked until the limit in 3 of 4 runs. In the other one it promised to check later, and ended |
+
+This is good news about errors. The model reads "503" or an empty list as an answer, and stops. It even changes the search phrase between tries, as a person would.
+
+"Running" isn't an answer. It is an invitation to ask again, and the model accepted it nine times in a row. Each of the three runs used about 6,000 input tokens to learn one word.
+
+Other models will behave differently, so record yours. Some do repeat a failing call, which is why the detectors below cover that too.
+
+## Four detectors
+
+Each one gets the list of tool calls so far and says yes or no. This is the one I would start with:
+
+```javascript
+/** The same call with the same result three times. */
+export const sameCallAndResult = (steps) => {
+  const key = ({ name, input, result }) => `${name} ${stable(input)} => ${result}`;
+  return steps.length > 0 && steps.filter((step) => key(step) === key(steps.at(-1))).length >= 3;
+};
+```
+
+`stable` writes the input with its fields in a fixed order. Without it, `{a, b}` and `{b, a}` look like two different calls.
+
+The others are just as short:
+
+| Detector | Says yes when | Made for |
+|---|---|---|
+| Same call | The same call was made three times | Simple repeats |
+| Same call and result | The call and its result were the same three times | Repeats without progress |
+| Nothing new | Four calls in a row brought a result that was seen before | New words, same empty answer |
+| Only errors | Four calls in a row failed | Different errors, no success |
+
+The second one doesn't need the repeats to be next to each other. So it also finds an agent that goes back and forth between two tools.
+
+## Real loops and false alarms
+
+I replayed all 24 recordings through the four detectors. The number is the tool call at which the detector spoke.
+
+| Recorded run | Same call | Same call and result | Nothing new | Only errors |
+|---|---|---|---|---|
+| Job never ends (3 runs) | 4 | 4 | 6 | - |
+| Job ends after five checks (3 runs, one gave up early) | 4 in two runs, wrong | - | - | - |
+| Five pages of a list (3 runs) | - | - | - | - |
+| Up to seven parts, read one by one (3 runs) | - | - | - | - |
+| Tool is down, empty search, booking error (12 runs) | - | - | - | - |
+
+The first two rows are the point. In both, the agent asks `get_job` with the same ID several times. In the first the answer never changes. In the second it says 20%, 40%, 60%, 80%, and then the link to the report.
+
+"Same call" can't tell them apart, and it would have stopped a run two calls before the link arrived. "Same call and result" can, because the percentage moved.
+
+This works only if your tool shows progress. A job that says "running" five times and then "done" looks like a loop until the last moment. Put something that changes into the answer: a percentage, a number of rows, a time. The best fix is to take the waiting away from the model. Let the tool wait up to a minute and return when the state changes. Then one call replaces ten.
+
+## Stop it or give it a hint?
+
+When the detector says yes, you can end the run or add a sentence for the model. I tried the sentence:
+
+> Your last calls brought nothing new. Do not repeat them. Try something different, or tell the user what you could not do and why.
+
+Eight more runs with the hint switched on gave only two alarms, so this is a first look and not a statistic:
+
+| Situation | Alarm at call | What followed |
+|---|---|---|
+| Fifth search with new words, still empty | 5 | It told the user that it couldn't find the refund period |
+| Job says "running" | 4 | It stopped asking, and wrote "I will continue to check the status periodically" |
+
+The first one is what I hoped for. The second one saved money: five model calls instead of eleven (ten and the last answer), and 2,326 input tokens instead of about 6,000. The answer is still false. The run is over, and nobody will check anything.
+
+A hint is a request, like everything in a prompt. So use both, in this order. The first alarm adds the hint, once. The second alarm stops the run. In code, the loop passes every round to a `watch` function, which can answer with a hint or a stop:
+
+```javascript
+let hinted = false;
+const watch = (steps) => {
+  if (!sameCallAndResult(steps) && !nothingNew(steps) && !onlyErrors(steps)) return undefined;
+  if (hinted) return { stop: 'no progress' };
+  hinted = true;
+  return { hint: HINT };
+};
+```
+
+The hint goes into the same message as the tool results, after them.
+
+## What ready tools do
+
+You may not have to write this. Check first if it is there, and if it is on:
+
+- **OpenHands** has a [stuck detector that is on by default](https://docs.openhands.dev/sdk/guides/agent-stuck-detector). It knows five patterns, among them the same action with the same result four times, and the same action with an error three times.
+- **The OpenRouter agent SDK** has [doom-loop detection that is off by default](https://openrouter.ai/docs/agent-sdk/call-model/doom-loop-detection). With its recommended settings it notes the second repeat, blocks the third, and stops the run at the sixth.
+
+The documentation of the second one has a detail that my version lacks. If the model asks for five identical calls in one reply, that counts as one, because it hasn't seen a result yet.
+
+## What detection doesn't find
+
+- **An agent that gives up too early.** In one of my runs, the model saw a job at 20%, wrote that it would keep monitoring, and ended. Nobody was monitoring anything. This happened more quietly than any loop.
+- **Slow wandering.** Every call is new, every result is new, and none of it helps with the task. Only a limit ends this.
+- **A loop across runs.** A scheduler starts the same failing task every hour, and each run looks fine by itself. Count failed attempts per task, and [hand it to a person](/blog/ai-agent-observability-production-failure-modes) after a few.
+
+Log every alarm with the last few calls. In most cases the fix isn't in the agent. A tool returned something that the model couldn't use, and [a better message](/blog/llm-tool-call-errors) ends the loop for good.
+
+## What to remember
+
+- Compare the call and its result. The call alone gives false alarms.
+- Look for polite answers such as "running" or "try later". They cause more trouble than errors.
+- Let the tool wait, not the model.
+- Hint once, then stop.
+- Keep the limits. Detection finds repetition, not failure.
+
+---
+
+## References
+
+### Sources
+
+- [Stuck detector (OpenHands docs)](https://docs.openhands.dev/sdk/guides/agent-stuck-detector) - five patterns, on by default
+- [Doom-loop detection (OpenRouter docs)](https://openrouter.ai/docs/agent-sdk/call-model/doom-loop-detection) - observe, block and stop, off by default
+
+### Further Reading
+
+- [Code of the test](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/agent-loop) - the detectors, the recorded runs and the replay script
+
+---
+
+~Seb 👊
