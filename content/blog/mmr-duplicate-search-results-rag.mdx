@@ -1,0 +1,157 @@
+---
+title: 'MMR or Deduplication? Five Copies of One Document in RAG'
+date: '2026-12-28'
+category: 'AI'
+tags: ['rag', 'search', 'embeddings', 'ai-engineering', 'data']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Copies took a third of the places in my top ten. MMR repaired part of it and cost relevance. Keeping one result per document repaired nearly all of it.'
+---
+
+You ask your RAG system a question, and it sends the five best passages to the model. All five say the same: the PDF, the Word file it was made from, the version from last year, the copy in the archive, and the page in the wiki.
+
+The search did nothing wrong. All five really are the best matches. But the model has received one piece of information five times, and the passage with the exception to the rule was number six.
+
+The usual advice is MMR, an algorithm for more variety. I tested it against two simpler methods, and **the simplest one won clearly**.
+
+This is part 1 of a two-part series. Part 2 is about [variety in personalised lists](/blog/recommendation-filter-bubble-exploration).
+
+## The test
+
+I used NFCorpus, a public collection with 3,633 medical texts and 323 test questions, for which people marked the relevant texts. For a quarter of the texts, I added three copies with small changes:
+
+- the words "Archive copy" at the beginning
+- the last sentence removed
+- one word in twenty replaced
+
+Then I looked at the first ten results for each question.
+
+| | Without copies | With copies |
+|---|---|---|
+| Different texts in the top ten | 10 | **6.7** |
+| Relevant texts found | 0.321 | **0.269** |
+
+The copies took a third of the places. "Relevant texts found" is the share of the known relevant texts that appear in the top ten. It fell by 16%, although no document had disappeared and the model was the same.
+
+## Three ways to repair it
+
+**One result per document.** Each passage knows from which document it comes. Copies share the same `document_id`. You take the best passage of each.
+
+**A similarity threshold.** Go through the results from the best to the worst. Skip a result if it is too similar to one that you already have.
+
+**MMR,** short for maximal marginal relevance. For each place in the list, it calculates: how well does this text match the question, minus how similar is it to what I have already chosen? A number called lambda decides how much each part counts. With 1, only the match matters. With lower values, variety becomes more important.
+
+All of them chose ten results from the best 50:
+
+| Method | Different texts | Relevant texts found |
+|---|---|---|
+| Nothing | 6.7 | 0.269 |
+| **One per document** | **10.0** | **0.319** |
+| Threshold 0.98 | 9.9 | 0.316 |
+| Threshold 0.95 | 10.0 | 0.316 |
+| Threshold 0.90 | 10.0 | 0.288 |
+| MMR, lambda 0.9 | 8.4 | 0.284 |
+| MMR, lambda 0.7 | 9.7 | 0.269 |
+| MMR, lambda 0.5 | 10.0 | 0.229 |
+
+One result per document brings back nearly everything. The threshold is almost as good. MMR removes copies too, but by the time they are gone, it has also removed good results.
+
+## Why MMR loses here
+
+MMR does not know what a copy is. For MMR, everything that is similar is a little bit bad. And relevant texts **are** similar to each other, because they are about the same subject.
+
+You can see this better in the collection without copies, where there is nothing to repair:
+
+| Method | Relevant texts found |
+|---|---|
+| Nothing | 0.321 |
+| MMR, lambda 0.9 | 0.312 |
+| MMR, lambda 0.7 | 0.272 |
+| MMR, lambda 0.5 | 0.208 |
+
+With 0.5, a value that appears in many examples, a third of the relevant results is lost.
+
+To be fair: this test rewards only relevance. It does not notice if a list covers more sides of a question. For "What should I know about this city?", ten similar texts about the same museum are worse than the numbers say. MMR was made for such questions.
+
+So the choice depends on the problem:
+
+| Your problem | Use |
+|---|---|
+| Copies and versions of the same document | One result per document |
+| The same text from different sources | A high threshold |
+| Broad questions with several sides | MMR with a high lambda, tested |
+| One long document fills all places | At most two or three passages for each document |
+
+## The best place is before the search
+
+All three methods clean up at the end. It is better if the copies never enter the index.
+
+1. **Exact copies:** calculate a hash of the cleaned text, without extra spaces and page numbers. The same hash means the same text. Save it once, with a list of all places where it was found.
+2. **Versions:** only the current version belongs in the search. How to do that is in [outdated documents in RAG](/blog/rag-outdated-documents-versions).
+3. **Nearly the same text:** find pairs with a high similarity, and give them the same group number. A person should look at a sample.
+
+Then the query is simple. First take the best 50, then keep the best of each group:
+
+```sql
+WITH best AS (
+  SELECT id, group_id, body, embedding <=> $1 AS distance
+  FROM passages
+  ORDER BY embedding <=> $1
+  LIMIT 50
+), one_each AS (
+  SELECT DISTINCT ON (group_id) *
+  FROM best
+  ORDER BY group_id, distance
+)
+SELECT * FROM one_each ORDER BY distance LIMIT 10;
+```
+
+Take enough candidates in the first step. If one document has 40 copies, 50 candidates are only a few different texts.
+
+## The dangerous threshold
+
+A threshold needs one number, and it looks safe: "0.98 is practically the same text." I compared pairs of short texts that differ in only **one important word**:
+
+| Difference | Similarity |
+|---|---|
+| Return within 14 days, or 30 days | **0.997** |
+| Orders from Poland, or from Spain | 0.941 |
+| Can be returned, or cannot be returned | **0.991** |
+| Model X200, or model X300 | 0.906 |
+| The same rule in other words | 0.903 |
+
+The last row is the only one with the same meaning, and it has the lowest similarity.
+
+A threshold of 0.98 would treat "14 days" and "30 days" as the same text, and "can" and "cannot" as well. The pairs share a long ending, as texts from a template do, and one word changes the vector very little.
+
+So never delete automatically because of similarity. Use the threshold to choose what goes into the prompt, and only if a mistake there is acceptable. If two texts are nearly the same and disagree in a number, you do not have a copy. You have a **contradiction**, and somebody should decide which text is right.
+
+In my collection, 7% of the texts had another text above 0.95, before I added any copies. Look at such pairs in your own data. It takes ten minutes, and you will find things that nobody knew.
+
+## Do you have this problem?
+
+Measure it before you repair it. For 50 real questions, take the results that go to the model, and count how many different documents they come from. Also read ten complete prompts. Copies are obvious to a person, and invisible in all average numbers.
+
+Then repair it in this order: hash, versions, one result per document. Stop when the numbers are good. You may never need the elegant algorithm.
+
+## The short version
+
+Copies push useful passages out of the list. If you know which passages belong together, keep the best of each group. It is simple, fast, and in my test it lost almost nothing. MMR is for variety, and it costs relevance, so do not use it to clean up copies.
+
+Next: [variety in lists that learn what you like](/blog/recommendation-filter-bubble-exploration).
+
+## References
+
+### Sources
+- [The use of MMR](https://www.cs.cmu.edu/~jgc/publication/The_Use_MMR_Diversity_Based_LTMIR_1998.pdf) - the original paper by Carbonell and Goldstein
+- [NFCorpus](https://www.cl.uni-heidelberg.de/statnlpgroup/nfcorpus/) - the medical collection in the test
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/result-diversity) - copies, methods and all numbers
+
+### Further Reading
+- [Does reranking improve RAG?](/blog/does-reranking-improve-rag) - another step after the search that has to prove itself
+- [Recall@k and precision@k](/blog/recall-at-k-precision-at-k-rag) - the measure in this article
+
+---
+
+~Seb 👊

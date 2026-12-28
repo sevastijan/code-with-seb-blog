@@ -1,0 +1,146 @@
+---
+title: 'Filter Bubble in Recommendations: One Random Place Helps'
+date: '2026-12-28'
+category: 'AI'
+tags: ['recommendations', 'personalization', 'algorithms', 'data', 'ai-engineering']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'In a simulation with 500 readers, a feed without surprises won for 30 visits, then lost 30% of its clicks. What one random place in ten costs and saves.'
+---
+
+A list that learns what you like has a simple problem: it can only learn about things that it has shown you.
+
+You click on an article about cooking. So you see more about cooking, and click again. The system becomes very sure that you love cooking. You also love astronomy, but it will never find out, because it has not shown you a single article about it.
+
+This is the filter bubble, seen from the technical side. I built a small simulation to see what it costs, and what it costs to leave it.
+
+This is part 2 of a two-part series. Part 1 is about [copies in search results and MMR](/blog/mmr-duplicate-search-results-rag).
+
+## The simulation
+
+There are no real people in this test, and no AI model. It is a program with clear rules:
+
+- 500 readers, 20 topics, 60 visits, ten articles for each visit.
+- Each reader likes three topics. They click on an article from a liked topic with a probability of 50%, and on another one with 5%.
+- The system knows nothing about this. It sees only what it has shown, and what was clicked.
+- After visit 30, each reader **changes one of their three topics**. People do that.
+
+The best possible result is five clicks in each visit. Real people are more complicated, so do not copy the numbers. The mechanism is the point.
+
+## Only the best, or a little chance?
+
+The simple version always shows the topic with the best click rate. The others give one, two or four of the ten places to random topics.
+
+| Random places | Clicks, visits 21-30 | Clicks, visits 51-60 | Liked topics known at the end |
+|---|---|---|---|
+| **0 of 10** | **4.95** | 3.45 | 0.95 of 3 |
+| **1 of 10** | 4.54 | **4.53** | 1.95 of 3 |
+| 2 of 10 | 4.20 | 4.22 | 2.20 of 3 |
+| 4 of 10 | 3.44 | 3.45 | 2.49 of 3 |
+
+"Known" means that the topic is among the three with the best estimate.
+
+Look at the first row. For 30 visits, the version without any chance is the best. If you test your two versions for two weeks and look at clicks, **it wins, and you release it**.
+
+Then the readers change, and it loses 30% of its clicks. It does not recover until the end. For many readers, the favourite topic is gone, and the system has no idea what else they like.
+
+With one random place in ten, the readers get 8% fewer clicks at first. After the change, the system finds something new and is back at the old level.
+
+## More is not better
+
+Four random places find more topics, but the list is worse all the time. The reader pays for the curiosity of the system on each visit.
+
+I would start with one place in ten. It is enough to notice a change, and small enough that nobody is annoyed. The right number depends on how fast the interests of your users change and how expensive a bad place is. In a music app, a wrong song costs a click. In an emergency manual, use zero.
+
+## A limit does something similar
+
+There is a second method, without any chance: **at most four articles from one topic**. Then the list must also take the second and third best topic.
+
+| | Clicks, 21-30 | Clicks, 51-60 | Topics in one visit |
+|---|---|---|---|
+| No limit, no random places | 4.95 | 3.45 | 1.0 |
+| At most 4 per topic | 4.51 | 4.07 | 3.0 |
+| At most 2 per topic | 3.05 | 2.92 | 5.0 |
+
+The limit of four works well, too. And look at the last column: without a limit, all ten articles come from **one** topic. My simulated readers do not get bored. Yours do.
+
+With a limit of two, the list must show topics that nobody likes, because each reader has only three. A limit that is too strict is as bad as too much chance.
+
+In practice, I would combine them: a limit so that the list looks good today, and a random place so that it can still learn tomorrow.
+
+## Build it so that you can explain it
+
+Before you train a model, write down a formula:
+
+```js
+const score =
+  0.5 * matchesTheQuestion +
+  0.3 * matchesTheTaste +
+  0.2 * quality -
+  0.4 * seenRecently
+```
+
+The weights are guesses, and that is fine as long as you say so. A formula has three advantages:
+
+- **You can explain each place.** "This is here because you read two similar articles."
+- **You can test it.** If somebody has seen an article yesterday, it must go down.
+- **You collect data.** When you have enough, you can learn the weights, and compare the result with the formula. If the model does not win, keep the formula.
+
+After the score come the rules for the list: the limit for each topic or author, and the random places.
+
+### Randomness that you can test
+
+Do not call `Math.random()` in the middle of the function. Give the source of randomness from outside:
+
+```js
+export function buildList(items, { random = Math.random, explore = 1, size = 10 }) {
+  const best = [...items].sort((a, b) => b.score - a.score)
+  const list = best.slice(0, size - explore)
+  const rest = best.slice(size - explore)
+  for (let i = 0; i < explore && rest.length > 0; i++) {
+    const [pick] = rest.splice(Math.floor(random() * rest.length), 1)
+    list.push({ ...pick, reason: 'explore' })
+  }
+  return list
+}
+```
+
+In a test, you pass `() => 0` and always get the same list. In production, you can use a generator with the user and the date as a seed. Then the page does not change at each reload.
+
+Note the field `reason`. **Save for each place why it was there.** Without it, you cannot see later if the random places bring anything, and the clicks on them have a different meaning from the others.
+
+## Three traps
+
+**The position.** People click on the first place more often, whatever is there. If you put the random article always at the end, it looks worse than it is. Change its position, or compare only clicks from the same place.
+
+**New articles.** Something without clicks has no chance against something with a thousand. The random places solve this too, if you prefer new things for them.
+
+**The wrong goal.** All tables here count clicks, because they are easy to count. A list that is optimised for clicks finds exaggerated headlines. Also measure if people read to the end, come back, or hide something.
+
+## How to see a bubble in your data
+
+- **Topics per visit.** If it falls month by month, the bubble is growing.
+- **Share of articles that nobody ever saw.** In many systems, it is surprisingly high.
+- **Clicks on random places,** compared with the best ones. If they are close, your personalisation does not know much.
+- **Long tests.** Compare versions for weeks and not days, and keep a small group that stays in the old version for months.
+
+The last point is the most important one. The damage in my simulation was invisible for the first 30 visits. A short test does not only miss it. It gives you a prize for it.
+
+## The short version
+
+A system that shows only what worked before stops learning. One random place in ten cost a few clicks at first and saved the list when the interests changed. Add a limit for each topic, write down why each place was filled, and test for longer than you would like to.
+
+## References
+
+### Sources
+- [Reinforcement Learning, chapter 2](https://mitpress.mit.edu/9780262039246/reinforcement-learning/) - Sutton and Barto, the theory behind the random place
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/result-diversity) - the simulation, about 25 lines
+
+### Further Reading
+- [Hybrid search](/blog/hybrid-search-postgres-pgvector) - weights that should also be measured and not guessed
+- [Flaky LLM tests](/blog/flaky-llm-tests-ci) - why chance in a test needs rules
+
+---
+
+~Seb 👊
