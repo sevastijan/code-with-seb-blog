@@ -1,0 +1,154 @@
+---
+title: 'Plan and Execute Agents: Fewer Tokens, but One Blind Spot'
+date: '2026-12-28'
+category: 'AI'
+tags: ['ai-agents', 'llm', 'architecture', 'ai-engineering', 'cost-optimization']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'A plan and execute agent answered 54 of 54 questions with a quarter of the tokens. Then came a question with two linked steps: 0 of 18. One tool repaired it.'
+---
+
+An agent in a loop decides after each step what to do next. A planning agent writes down all steps first, and then carries them out. People argue about which one is better.
+
+In my test, the planner answered 54 of 54 simple questions and read a quarter of the tokens. The loop answered 46. Then I asked a question in which the second step depends on the first. **Both** got 0 of 18.
+
+The repair was not a better planner. It was a better tool.
+
+This is part 3 of a three-part series. Part 1 is an [overview of agent patterns](/blog/ai-agent-design-patterns-cost), and part 2 covers [models that correct themselves](/blog/llm-self-correction-reflection).
+
+## The two agents
+
+Both work for an invented shop and have the same four tools: the price of an item, its stock, its supplier, and the delivery time of a supplier. The model is Qwen3 with 1.7 billion parameters, on my laptop.
+
+**The loop** gets the question and the tools. It may call tools, sees the results, and repeats until it answers.
+
+**The planner** makes exactly two calls to the model. The first writes a plan with one tool call on each line:
+
+```text
+get_price(lamp)
+get_stock(lamp)
+```
+
+Then normal code reads the lines, calls the tools and collects the results. The second call gets only the facts and writes the answer. `$1` in a plan means "the result of line 1", so that a step can use an earlier one.
+
+## Independent facts: the planner wins
+
+| Question needs | Loop, right | Plan, right | Loop, tokens read | Plan, tokens read |
+|---|---|---|---|---|
+| One fact | 15 of 18 | 18 of 18 | 741 | 160 |
+| Two facts | 18 of 18 | 18 of 18 | 858 | 190 |
+| Three items | 13 of 18 | 18 of 18 | 743 | 192 |
+
+Why was the loop worse? In some runs, it did not call any tool and answered immediately: "The shelf costs €2.50." The number was invented. The planner cannot do that so easily. Its first call can only write a plan, and its second one sees the real facts.
+
+This is the most useful property of the pattern: **thinking about what is needed and writing the answer are separate steps**. Between them is code that you control.
+
+The difference in tokens has a simple reason. In the loop, each call contains the full technical description of all tools. My planner gets a list with four short lines. With 40 tools, this difference would be larger. On the other side, the format with descriptions is what models are trained on, and providers can cache it, so the price can differ less than the numbers.
+
+## Dependent facts: both fail
+
+Then this question: "How many days does the supplier of the lamp need for a delivery?"
+
+You need two steps. First find the supplier, then ask for the delivery time of this supplier.
+
+| | Loop | Plan |
+|---|---|---|
+| Only the chain | 0 of 18 | 0 of 18 |
+| The chain and another fact | 0 of 18 | 0 of 18 |
+
+The loop called the second tool immediately and invented a name: `get_delivery_days("Lamp Supplier")`. The planner wrote `get_delivery_days(lamp)`. In its instruction, there was an example with exactly this kind of chain, and it did not help.
+
+A larger model handles two linked steps without a problem. But each model has a length at which this begins, and with real tools, the chains are longer than two.
+
+There is one good thing in the failure: both agents said that the delivery time was unknown. The tool had returned "unknown supplier", and they repeated it. A tool that returns an empty result would have been more dangerous.
+
+## The repair: one tool
+
+I changed `get_delivery_days`. It now takes the **item** and looks up the supplier itself. This is one line of code.
+
+| | Loop | Plan |
+|---|---|---|
+| Only the chain | 18 of 18 | 18 of 18 |
+| The chain and another fact | 18 of 18 | 18 of 18 |
+
+From 0 to 100%, with the same model and the same pattern.
+
+The first version of my tools followed the tables of the database: items here, suppliers there. The second follows the question of the user. **If two tools are nearly always called one after the other, they are one tool.** The join belongs in the database, which has been good at it for fifty years.
+
+I would do this before each discussion about patterns.
+
+## When a plan is worth it
+
+**A person should approve.** "I will cancel two orders and send one email. Go ahead?" You can only show that if the steps exist before the work. In a loop, you would have to ask at each step.
+
+**Rules can be checked before anything happens.** Code can read a plan: at most ten steps, only allowed tools, no payment without a check before it. A plan that breaks a rule is never started.
+
+**Steps can run at the same time.** Lines without `$1` do not depend on anything, so code can start them together.
+
+**Long tasks.** The list shows what is done and what is missing. After a crash, you can continue at step 7.
+
+## When a loop is better
+
+**The next step depends on what you find.** Looking for a bug is the typical example. Nobody can write the plan before reading the log.
+
+**The user changes the direction** in the middle of the task.
+
+**The tools often bring surprises,** such as missing data or several matches.
+
+## The mixture
+
+In practice, I would combine both:
+
+1. Write a plan.
+2. Check it with code.
+3. Carry out the steps.
+4. If a step fails or brings something unexpected, **stop** and make a new plan with the facts so far.
+5. After two new plans, give up and ask a person.
+
+Step 4 is the important one. My simple planner continued after an error, with `?` in place of the missing value. That is bad: it used a tool with a value that nobody knew. In the code of a real planner, a step with a missing input must not run.
+
+```js
+async function runPlan(steps, tools, { maxSteps = 10 } = {}) {
+  if (steps.length > maxSteps) return { ok: false, reason: 'plan is too long' }
+  const results = []
+  for (const [index, step] of steps.entries()) {
+    if (!Object.hasOwn(tools, step.tool)) {
+      return { ok: false, reason: `unknown tool ${step.tool}`, results }
+    }
+    const input = step.from === undefined ? step.input : results[step.from]
+    if (input === undefined) {
+      return { ok: false, reason: `step ${index} has no input`, results }
+    }
+    const result = await tools[step.tool](input)
+    if (result?.error) return { ok: false, reason: result.error, results }
+    results.push(result)
+  }
+  return { ok: true, results }
+}
+```
+
+The returned `results` are what the new plan needs. Tools that change something need more care: after a stop, the earlier changes have already happened. How to handle that is described in [saga and compensation](/blog/saga-pattern-compensating-transactions).
+
+## Test both with your questions
+
+Make four groups of questions: one fact, several independent facts, linked facts, and questions with a surprise. Ten of each are enough for a first look. Then compare the success **for each group**. The average of my test would have said "the planner is better", and it would have hidden that both fail completely in one group.
+
+## The short version
+
+A plan separates deciding from answering. This makes simple tasks cheaper and safer, and lets people and code check the steps first. A loop is better when each step depends on the last. But look at your tools before you change the pattern. In my test, one better tool did more than both.
+
+## References
+
+### Sources
+- [Plan-and-Solve prompting](https://arxiv.org/abs/2305.04091) - the idea of a plan before the work
+- [ReAct](https://arxiv.org/abs/2210.03629) - the loop
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/agent-patterns) - both agents and the questions
+
+### Further Reading
+- [Tool descriptions for LLMs](/blog/llm-tool-calling-descriptions) - the other half of a good tool
+- [Agent evaluation](/blog/ai-agent-evaluation-same-score) - why to compare groups and not averages
+
+---
+
+~Seb 👊

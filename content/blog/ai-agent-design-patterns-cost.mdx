@@ -1,0 +1,147 @@
+---
+title: 'AI Agent Design Patterns: What Each One Costs'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['ai-agents', 'architecture', 'llm', 'ai-engineering', 'cost-optimization']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'Five AI agent design patterns explained: loop, planner, reviewer, supervisor and parallel work. What two of them cost in calls and tokens, and when to add one.'
+---
+
+Agent patterns have impressive names: ReAct, planner-executor, evaluator-optimizer, supervisor. On a diagram, they all look better than one lonely model with a few tools.
+
+But each box in the diagram is at least one more call to a model. It costs time and money, and it can fail. So the question is not which pattern is the most modern one. It is: **which problem do you have, and is the pattern cheaper than the problem?**
+
+I measured two of these patterns against simpler solutions. In both cases, a small change in the design helped more than the pattern.
+
+This is part 1 of a three-part series. Part 2 tests [a model that corrects itself](/blog/llm-self-correction-reflection), and part 3 [plans before the work](/blog/plan-and-execute-agent).
+
+## The five patterns in simple words
+
+| Pattern | In simple words | Good for |
+|---|---|---|
+| Loop (ReAct) | Think, use a tool, look, repeat | Most tasks, open questions |
+| Planner and executor | First the plan, then the work | Several known steps, plans that a person approves |
+| Writer and reviewer | One writes, one criticises, repeat | Results with clear rules |
+| Supervisor | A boss gives work to specialists | Different tools, rights or knowledge |
+| Parallel | Several at the same time | Parts that do not depend on each other |
+
+### Loop
+
+The model gets a question and a list of tools. It calls one, sees the result, and decides what to do next. This is the base of nearly all agents, and it is where I would always begin.
+
+Its weakness: with each step, the **whole** history is sent again. Ten steps do not cost ten times one step, but much more.
+
+### Planner and executor
+
+One call writes the complete plan. Then code or other calls carry it out. You can show the plan to a person, count the steps, and refuse a dangerous one before anything has happened.
+
+Its weakness: the plan is made before anybody has seen the data. If step two brings a surprise, the rest is wrong.
+
+### Writer and reviewer
+
+The first call writes a text or code. The second one looks for mistakes. The first one repairs them. It sounds like a good team, and it is, if the reviewer can really see the mistakes.
+
+### Supervisor
+
+One agent talks to the user and gives tasks to others: one for invoices, one for deliveries. Each has its own instruction and tools.
+
+Its weakness is the handover. The specialist knows only what the boss has written down. Everything else is lost, and mistakes are harder to find, because you must read several conversations.
+
+### Parallel
+
+Three calls check a contract for three different risks at the same time. The user waits only for the slowest one. The total cost stays the same, or is higher, because all calls read the same contract.
+
+## Two measurements
+
+I used a very small model, Qwen3 with 1.7 billion parameters, on my laptop. Large models make fewer mistakes. The structure of the costs is the same.
+
+**Planning.** Questions that need one, two or three facts from tools, 18 runs each:
+
+| | Right | Calls | Tokens read, average |
+|---|---|---|---|
+| Loop | 46 of 54 | 1.8 | 781 |
+| Plan first | 54 of 54 | 2.0 | 181 |
+
+Here, the plan was better **and** cheaper. The reason for the cost is a detail: the loop sends the full description of all tools with every call, and the planner only a short list. But both failed at the same question, in 18 of 18 runs, until I changed one tool. That is part 3.
+
+**Review.** Short texts with four rules, 60 each:
+
+| | All rules followed | Calls | Tokens read |
+|---|---|---|---|
+| One attempt | 18 | 1.0 | 75 |
+| Review by the same model | 24 | 3.0 | 343 |
+| Check in code, better instruction | **53** | 2.0 | 182 |
+
+The classic pattern, a model that criticises itself, cost more than four times as many tokens and helped a little. A check of a few lines in code, together with a clear instruction, nearly solved the problem. That is part 2.
+
+I did not measure the supervisor and the parallel version here. For those, see [multi-agent systems in production](/blog/multi-agent-systems-production-three-patterns-guide).
+
+## What to try before you add a pattern
+
+In this order, because the first ones are cheap:
+
+1. **Better tools.** Two tools that are always used together should be one. A tool with a clear name and a helpful error message replaces a lot of thinking.
+2. **A better instruction.** Often, the model fails because the instruction leaves something open.
+3. **A check in code.** Is the date valid? Does the order exist? Are there exactly three sentences? No model is needed for that.
+4. **A larger model.** One call to a better model can be cheaper than four calls to a small one, and you have less to maintain.
+5. **A pattern.** If a known problem is still there.
+
+## Which problem leads to which pattern?
+
+| You observe | Try |
+|---|---|
+| The agent chooses the wrong tool among 30 | Fewer tools first, then specialists |
+| It forgets half of a long task | Plan first, with a list that code checks off |
+| A person must approve before something happens | Plan first |
+| Results break clear rules | Check in code, then repair |
+| Results need judgement | Reviewer with a different instruction, tested |
+| Everything is right but slow | Parallel calls |
+| Two parts need different rights | Separate agents |
+
+The last row is the best reason for several agents that I know. If the agent that reads emails from strangers has no tool to send money, a hidden instruction in an email cannot make it do so. That is not a question of quality. It is a wall.
+
+## Count before you decide
+
+Before you build a pattern, write three numbers down: calls, tokens and seconds for each task. Then do a simple calculation, for example for a reviewer:
+
+- Without it, 100 tasks cost 100 calls, and 10 results are wrong.
+- With it, they cost 300 calls, and 6 are wrong.
+- So 200 additional calls repaired 4 results: 50 calls for each.
+
+The numbers are invented, and the calculation is the point. Is a repaired result worth 50 calls to you? For a contract, certainly. For a product text, probably not.
+
+You need a set of test cases for this. Without one, each new box in the diagram feels like progress. How to build it is described in [test cases for agents](/blog/ai-agent-test-cases).
+
+## Limits belong to each pattern
+
+Every pattern that repeats something needs an end. Set these limits in code, and not in the prompt:
+
+- a maximum number of steps or rounds
+- a maximum of tokens or money for the **whole** task, including all helpers
+- a time limit
+- a rule for what happens then: a partial result, a person, or an honest "I could not do it"
+
+A reviewer who always finds something, and a writer who always repairs something, are a very expensive perfect circle.
+
+## The short version
+
+Start with one agent in a loop, with few and good tools. Measure where it fails. Repair the tools, the instruction and the checks first. Add a planner if steps are forgotten or must be approved, a reviewer if it can really see the mistakes, and more agents if they need different rights. For each pattern, know what it costs for each result that it saves.
+
+Next: [does a model find its own mistakes?](/blog/llm-self-correction-reflection)
+
+## References
+
+### Sources
+- [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents) - the patterns, and the advice to begin with the simplest solution
+- [ReAct](https://arxiv.org/abs/2210.03629) - the paper behind the loop
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/agent-patterns) - both measurements
+
+### Further Reading
+- [LangChain vs LangGraph](/blog/langchain-vs-langgraph) - tools for building such flows
+- [Least privilege for agent tools](/blog/least-privilege-ai-agent-tools) - the wall between rights
+
+---
+
+~Seb 👊

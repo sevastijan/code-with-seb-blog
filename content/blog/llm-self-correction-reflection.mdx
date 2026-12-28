@@ -1,0 +1,166 @@
+---
+title: 'LLM Self-Correction: The Reviewer Rejected 14 of 16 Good Texts'
+date: '2026-12-28'
+category: 'AI'
+tags: ['ai-agents', 'llm', 'prompt-engineering', 'evaluation', 'ai-engineering']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'I told a model that its text broke a rule, and it sent the same text again. When LLM self-correction works, when it wastes tokens, and what got 53 of 60 right.'
+---
+
+I asked a model for a short product text. One rule was: do not use the word "perfect". It wrote:
+
+```text
+An aluminium desk lamp with a dimmer for adjustable brightness.
+Designed for modern interiors. Perfect for reading or working.
+```
+
+My program found the mistake and sent it back: the words "perfect" and "ideal" are not allowed, write the text again. The answer:
+
+```text
+An aluminium desk lamp with a dimmer for adjustable brightness.
+Designed for modern interiors. Perfect for reading or working.
+```
+
+The same text, word for word. This happened in 19 of 53 repairs.
+
+"Let the model check its own work" is one of the most popular pieces of advice for agents. I tested when it helps.
+
+This is part 2 of a three-part series. Part 1 is an [overview of agent patterns and their costs](/blog/ai-agent-design-patterns-cost), and part 3 covers [planning](/blog/plan-and-execute-agent).
+
+## The test
+
+The model had to write texts about 15 products, four times each. There were four rules: exactly three sentences, at most 35 words, two given words must appear, and "perfect" and "ideal" must not. Code can check all of them, so I know for each text if it is right.
+
+The model was Qwen3 with 1.7 billion parameters. This is a small model, and a large one would break fewer rules at the first attempt. But then you use the pattern for harder rules, and the same questions come back.
+
+| Method | All rules followed, of 60 | Calls | Tokens read |
+|---|---|---|---|
+| One attempt | 18 | 1.0 | 75 |
+| The model reviews itself, then repairs | 24 | 3.0 | 343 |
+| Code finds the error, the model repairs, up to twice | 15 | 2.7 | 304 |
+| Code finds the error, **new attempt** from the start, up to three attempts | 30 | 2.3 | 170 |
+| New attempt **with a concrete instruction** | **53** | 2.0 | 182 |
+
+With 60 texts, small differences such as 15, 18 and 24 can be chance. The step to 53 is not.
+
+## Problem 1: the reviewer cannot see
+
+I looked at the reviewer alone. It got a text and the rules, and should reply "OK" or list the problems.
+
+| The text was | Number | The reviewer said OK |
+|---|---|---|
+| Right | 16 | 2 |
+| Wrong | 44 | 1 |
+
+It found the wrong texts, that is true. But it also criticised 14 of 16 **good** ones. It criticises everything. Such a reviewer does not know anything about the text, and it sends good results into a repair that can break them.
+
+So before you build a loop with a reviewer, **test the reviewer alone**. Give it 20 good and 20 bad results, and count both kinds of errors. If it cannot separate them, no loop around it will work. This is the same test as for [a model as a judge](/blog/llm-judge-bias-position-length).
+
+## Problem 2: the repair copies the mistake
+
+In the third row of the table, the reviewer was perfect, because it was code. It named the exact error. And still, the result was not better than one attempt.
+
+I looked at 53 rejected texts and their first repair:
+
+- 3 were right afterwards.
+- 19 were identical to the old text.
+- The others were changed, but nearly all of them still broke the same rule. "Perfect for work" became "ideal for work".
+
+Why? The old text was in the conversation. A language model continues what it sees, and the strongest pattern in front of it was its own text, with the forbidden word at the end. My message also repeated the word "perfect", which did not make it less likely.
+
+## What helped: forget the old text
+
+In the fourth method, the model did not get any criticism. It simply started again, without knowing about the first attempt. That was better than each repair: 30 of 60.
+
+In the last one, I kept the information and dropped the text:
+
+```text
+An earlier text was rejected: The words 'perfect' and 'ideal' are not allowed.
+Do not say what the product is good for.
+Describe only material, size and functions.
+```
+
+53 of 60 followed all rules.
+
+I changed two things at once here, so I cannot say how much each of them did. But the second one is important. "Do not use the word perfect" says what is wrong. "Describe only material, size and functions" says **what to do**. The model used the forbidden word because it wanted to end with a sentence about the use of the product. The new instruction removes that sentence.
+
+And you will have noticed: I found this instruction by reading the errors, once. It belongs in the **first** prompt. Then most repairs are not necessary at all.
+
+## When a second look works
+
+Self-correction is not useless. It needs something new that the first attempt did not have:
+
+| New information | Example |
+|---|---|
+| A result of a tool | The test failed in line 12: expected 3, got 4 |
+| A source | The document says 30 days, the answer says 14 |
+| A different task | "List each number and where it comes from" |
+| A better model | A small one writes, a larger one checks |
+
+This is why the pattern works well for code. The tests are the reviewer, and they are always right. Without a new piece of information, the model looks at the same text with the same knowledge, and only has another chance to be wrong.
+
+## A repair step that I would build
+
+```js
+async function writeWithChecks(task, { write, check, maxAttempts = 3 }) {
+  let hints = []
+  let best = null
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const text = await write(task, hints)
+    const errors = check(text)
+    if (!best || errors.length < best.errors.length) best = { text, errors, attempt }
+    if (errors.length === 0) break
+    hints = errors.map((error) => error.instruction)
+  }
+  return best
+}
+```
+
+Four details matter:
+
+- `check` is normal code, and each error brings an **instruction** for the next attempt, not only a complaint.
+- `write` gets the task and the hints, and **not** the old text.
+- It keeps the **best** attempt. The last one is not always the best.
+- The caller sees the remaining errors in the result, and must decide what to do with them.
+
+For long documents, you do not want to write everything again. Then repair only the paragraph with the error, and leave the rest untouched.
+
+## Some errors need no model
+
+If a word is forbidden, you can also remove the sentence with code. If a text is too long, cut the last sentence and check the rest. If JSON is not valid, use [structured output](/blog/llm-structured-output).
+
+A model that repairs a comma is the most expensive way to repair a comma.
+
+## Measure the loop
+
+For each loop with a reviewer, save four numbers:
+
+1. How many results were right **before** the review?
+2. How many after it?
+3. How many **good** ones did it break?
+4. How many rounds and tokens did it need?
+
+If you see only the second number, the loop always looks useful. And if nearly all repairs concern the same rule, as in my test, stop repairing and change the first prompt.
+
+## The short version
+
+A model that looks at its own work without new information mostly confirms it, or criticises everything. Let code or tools find the errors. Start again without the old text, and say what to do and not only what was wrong. And test the reviewer alone, before you trust the loop.
+
+Next: [does a plan make an agent better?](/blog/plan-and-execute-agent)
+
+## References
+
+### Sources
+- [Large Language Models Cannot Self-Correct Reasoning Yet](https://arxiv.org/abs/2310.01798) - the same question with larger models and other tasks
+- [Self-Refine](https://arxiv.org/abs/2303.17651) - a paper in which the pattern helps
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/agent-patterns) - rules, repairs and all numbers
+
+### Further Reading
+- [Prompt chaining](/blog/prompt-chaining-vs-single-prompt) - replacing a step with code
+- [Test cases for agents](/blog/ai-agent-test-cases) - checking results without a model
+
+---
+
+~Seb 👊
