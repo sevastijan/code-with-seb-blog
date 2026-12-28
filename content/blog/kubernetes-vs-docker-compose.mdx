@@ -1,0 +1,179 @@
+---
+title: 'Kubernetes vs Docker Compose: Do You Need the Cluster?'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['kubernetes', 'docker', 'docker-compose', 'devops', 'deployment']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Kubernetes vs Docker Compose, tested with the same app: what fails during an update, after a crash and when a process hangs, and what the cluster costs.'
+---
+
+In the choice of Kubernetes vs Docker Compose, the deciding question is simple: **may the application stop when one machine stops?** If yes, Compose on a single server is enough for most products, and it can update without downtime. If no, or if the number of copies must follow the load, you need an orchestrator.
+
+I ran the same service on both under 100 requests per second, updated it, crashed it and made it hang. Compose lost in two of these tests, and one of the losses is easy to fix.
+
+This is part 1 of a two-part series on Kubernetes. Part 2 covers [Kubernetes for AI workloads](/blog/kubernetes-ai-workloads).
+
+## The results
+
+The service needs two seconds to start, like most real applications. Kubernetes is k3s 1.37 with two copies of the service. Compose runs one copy.
+
+| Event | Docker Compose | Kubernetes |
+|---|---|---|
+| Update, simplest configuration | 237 failed requests, 2.4 s gap | 206 failed requests, 1.6 s gap |
+| Update, configured well | **0 failed** | **0 failed** |
+| Process crashes | Restarts, 2.4 s gap | Not measured, the second copy answers |
+| Process hangs | **Never recovers** | 174 of 2,500 failed, then restarted |
+| Machine fails | Everything stops | Pods move, if you have more machines |
+| Idle memory of the tool | About 170 MB | About 720 MB |
+
+Two rows are surprising. Kubernetes is not safe by default, and Compose can update without losing a request. The [lab](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/kubernetes) has everything you need to repeat this.
+
+## Updating without downtime on Compose
+
+`docker compose up -d` stops the old container and starts the new one. In between, nobody answers. For an internal tool, two seconds do not matter.
+
+To close the gap, start the new container **before** you stop the old one. You need a proxy that finds containers by itself, such as Traefik, and a short script:
+
+```bash
+export TAG=$1
+old=$(docker compose ps -q app)
+docker compose up -d --no-deps --no-recreate --scale app=2 app
+new=$(docker compose ps -q app | grep -v "$old")
+
+until [ "$(docker inspect -f '{{.State.Health.Status}}' "$new")" = healthy ]; do sleep 0.5; done
+sleep 2 # let the proxy notice the new container
+docker stop "$old" && docker rm "$old"
+```
+
+With this script, 1,400 requests passed during an update and none failed. Four conditions make it work:
+
+- the service has a `healthcheck`, so the script knows when it is ready,
+- the service has no fixed `ports` or `container_name`, or two copies cannot run together,
+- the application finishes open requests on `SIGTERM`,
+- the proxy tries another copy when a connection is refused. In Traefik this is the `retry` middleware.
+
+Both versions run side by side for a moment. The database must accept both, which is true for every update without downtime, on any platform.
+
+## Kubernetes is not safe by default
+
+A Deployment replaces Pods one by one, so people expect no errors. I updated it with three configurations:
+
+| Configuration | Failed of 2,200 | Longest gap |
+|---|---|---|
+| No probes | 206 | 1.6 s |
+| Readiness and liveness probes | 72 | 0.1 s |
+| Probes and a 5 second `preStop` pause | **0** | none |
+
+**Without a readiness probe**, a Pod counts as ready when its process starts. My service needs two more seconds, and requests sent there fail.
+
+**With the probe, some requests still fail** when the old Pod leaves. Kubernetes stops the Pod and removes it from the Service [at the same time](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/). For a moment, new requests go to a process that has already closed its door.
+
+The cure is to wait a little before closing:
+
+```yaml
+readinessProbe:
+  httpGet: { path: /, port: 3000 }
+  periodSeconds: 1
+lifecycle:
+  preStop: { sleep: { seconds: 5 } }
+```
+
+The tools are there, and you have to know them. This is a fair summary of Kubernetes in general.
+
+## When the process hangs
+
+A crash is the easy case. Compose brings the container back with `restart: unless-stopped`, and a Deployment always restarts its containers.
+
+A hanging process is harder: it is alive and answers nothing. I sent both services into an endless loop.
+
+**Compose marked the container as `unhealthy` and did nothing.** After 28 seconds it was still in that state. The health check informs, and the restart policy reacts only when the process ends. Many people assume that these two work together.
+
+**Kubernetes stopped sending requests** to the hanging Pod when the readiness probe failed. The other copy answered. The liveness probe then restarted the container. That took a while, because a hanging process ignores `SIGTERM` and Kubernetes waits for the grace period of 30 seconds first.
+
+On Compose you have three ways out:
+
+- let the application watch itself and exit when its event loop is stuck,
+- run a small service that restarts unhealthy containers,
+- at least send an alert when a container becomes unhealthy.
+
+## What Compose cannot do
+
+- **Survive the loss of the machine.** You can restore a server from a script and a backup, and the question is how long it takes. Write that number down and ask whether the business accepts it.
+- **Follow the load.** You can start more copies by hand, up to the size of the machine.
+- **Spread over several machines.** Compose works with one host.
+- **Separate teams.** There are no permissions, quotas or namespaces.
+
+Notice what is not on the list: size. A single server with 32 cores carries far more traffic than most products will ever see.
+
+## What Kubernetes costs
+
+The memory is the small part. In my test, k3s with its system Pods took about 720 MB before any application started. The [k3s requirements](https://docs.k3s.io/installation/requirements) ask for 2 cores and 2 GB for a server.
+
+The larger cost is knowledge and time:
+
+- **Updates.** Each minor version of Kubernetes gets [about one year of patches](https://kubernetes.io/releases/). You update at least once a year, whether you need anything new or not.
+- **More parts.** Ingress, certificates, storage, secrets, monitoring and network rules are separate choices.
+- **More ways to fail.** "The site is down" has more possible reasons, and somebody has to know them at night.
+
+A managed cluster removes the control plane from this list. The rest stays yours.
+
+## The options between them
+
+| Option | Good for | Watch out for |
+|---|---|---|
+| Compose with a proxy | One server, a small team | No failover |
+| Docker Swarm | Compose files on a few machines | Small ecosystem |
+| Managed containers, such as Cloud Run, Fargate or Azure Container Apps | Web services and jobs without servers | Price at constant load, limits of the platform |
+| k3s | Kubernetes on small hardware | You run the control plane |
+| Managed Kubernetes | Several teams, many services | Everything above the control plane is yours |
+
+If you feel that Compose is too small, look at managed containers before you look at a cluster. They give you failover, scaling and updates without downtime, and nobody has to learn about `preStop`.
+
+## A decision in five questions
+
+1. Must it survive the loss of a machine within minutes?
+2. Does the load change so much that a fixed size is wasteful or not enough?
+3. Do several teams deploy to the same platform?
+4. Do you need software that expects Kubernetes, such as an operator for GPUs?
+5. Is there somebody who will own the cluster, with time for it?
+
+If the first four are "no", use Compose. If one of them is "yes" and the fifth is "no", use managed containers. If the fifth is "yes" as well, Kubernetes will pay off.
+
+Write the answers into [a decision record](/blog/architecture-decision-record-example), with the condition that would change them. "Review when a second team deploys here" is better than a debate every spring.
+
+## Prepare for the move without making it
+
+These habits cost little on Compose and make a later move easy:
+
+- One process in each container, with settings from environment variables.
+- Logs to standard output.
+- State only in the database and in object storage, never in the container.
+- A health endpoint, and a clean exit on `SIGTERM`.
+- Images tagged with the commit, never `latest`.
+
+With these in place, moving to a cluster mostly means writing manifests. Without them, no platform will help.
+
+## The short version
+
+Compose on one server is a serious choice if you add a proxy, a health check and the update script, and if the business accepts the time to restore a machine. Kubernetes solves the loss of machines, changing load and many teams. It needs probes, a `preStop` pause and an owner before it is better.
+
+If your workload is a queue of slow calls to language models, the rules change a little: see [Kubernetes for AI workloads](/blog/kubernetes-ai-workloads).
+
+## References
+
+### Sources
+- [Kubernetes: termination of Pods](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/) - the order of steps when a Pod stops
+- [Kubernetes: probes](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/) - readiness, liveness and startup
+- [Compose: services](https://docs.docker.com/reference/compose-file/services/) - `restart` reacts to the end of the container
+- [k3s requirements](https://docs.k3s.io/installation/requirements) - minimum hardware
+- [Kubernetes releases](https://kubernetes.io/releases/) - how long a version is supported
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/kubernetes) - the service, the load and all configurations
+
+### Further Reading
+- [Compose in production](https://docs.docker.com/compose/how-tos/production/) - Docker's own advice
+
+---
+
+~Seb 👊

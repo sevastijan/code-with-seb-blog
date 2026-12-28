@@ -1,0 +1,214 @@
+---
+title: 'Kubernetes for AI Workloads: What the Defaults Get Wrong'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['kubernetes', 'llm', 'keda', 'autoscaling', 'devops']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'Kubernetes for AI workloads: scaling by CPU left 40 waiting jobs to one worker, and an update killed jobs halfway. Tests of KEDA, grace periods and GPUs.'
+---
+
+Kubernetes was designed for web services with short requests that use the CPU. AI workloads are different: a worker waits 10 seconds or 10 minutes for a model and uses almost no CPU. With the default settings, Kubernetes does not add workers when the queue grows, and it kills long jobs halfway through an update.
+
+I tested both on a small cluster with a worker that waits like a call to a language model. Two changes fix it: **scale by the length of the queue, and give a job time to finish.**
+
+This is part 2 of a two-part series. Part 1 asks [whether you need Kubernetes at all](/blog/kubernetes-vs-docker-compose).
+
+## Three kinds of AI workload
+
+| Workload | Uses | Typical problem on Kubernetes |
+|---|---|---|
+| Calls to a model through an API: agents, summaries, document processing | Network and waiting | Scaling and shutdown |
+| Your own model on a GPU | GPU, much memory, long start | Scheduling, slow start, price |
+| Batch jobs: embeddings, evaluation, training | CPU or GPU for a limited time | Restarts, order, quotas |
+
+Most products have only the first one. It needs no GPU and no special operator, so most of this article is about it.
+
+## CPU scaling does not see a queue
+
+I put 40 jobs into a Redis queue. Each job waits 10 seconds, as if a model were answering. Two identical Deployments worked on them, each allowed up to 20 workers:
+
+| Time | Scaled by CPU | Scaled by queue length |
+|---|---|---|
+| 10 s | 1 worker | 4 workers |
+| 20 s | 1 worker, 2 jobs done | 8 workers, 5 jobs done |
+| 40 s | 1 worker, 4 jobs done | 16 workers, 21 jobs done |
+| 60 s | 1 worker, 6 jobs done | 20 workers, **40 jobs done** |
+| 120 s | 1 worker, **12 jobs done** | Finished a minute ago |
+
+The standard autoscaler saw 1% CPU with a target of 50%. From its point of view, the worker was bored. The queue could have held a million jobs.
+
+At that speed, the first Deployment would need almost seven minutes for 40 jobs. No alert would fire, because nothing is broken.
+
+## Scale by queue length with KEDA
+
+[KEDA](https://keda.sh/) connects the autoscaler to outside signals: Redis, RabbitMQ, Kafka, SQS, a PostgreSQL query and many others. This is the configuration from my test:
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: { name: by-queue }
+spec:
+  scaleTargetRef: { name: by-queue }
+  minReplicaCount: 1
+  maxReplicaCount: 20
+  triggers:
+    - type: redis
+      metadata:
+        address: redis.default.svc.cluster.local:6379
+        listName: jobs
+        listLength: "2"
+```
+
+`listLength` is the number of waiting jobs for each worker, not a limit for the queue. To choose it, divide the wait you accept by the length of a job. If a job takes 10 seconds and may wait 20, the answer is 2.
+
+Set `maxReplicaCount` by the weakest part behind the worker, and usually that is the provider. If your account allows 50 parallel requests, 200 workers only produce [errors 429](/blog/llm-rate-limiting-tokens-per-minute). Database connections are the second candidate.
+
+With `minReplicaCount: 0`, idle workers cost nothing. The first job then waits until a Pod starts.
+
+### First check whether you need more Pods
+
+A worker that only waits can handle many jobs at once. In Node.js or with Python's asyncio, 20 parallel calls fit into one process. That is often enough, and simpler than 20 Pods. The limit is memory, and the number of jobs you lose when a process dies.
+
+## Long jobs die during an update
+
+When Kubernetes stops a Pod, it sends `SIGTERM`, waits for the grace period and then kills the process. The [default is 30 seconds](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/). It happens with every deployment, every scale-down and every node upgrade.
+
+I updated four variants with 5 workers each, in the middle of their work:
+
+| Worker | Job length | Grace period | Jobs started | Jobs finished | Lost |
+|---|---|---|---|---|---|
+| Ignores `SIGTERM` | 10 s | 30 s | 50 | 45 | **5** |
+| Finishes its job, takes no new one | 10 s | 30 s | 35 | 35 | 0 |
+| Finishes its job, takes no new one | 40 s | 30 s | 15 | 11 | **4** |
+| Finishes its job, takes no new one | 40 s | 90 s | 15 | 15 | 0 |
+
+The first row is the most common one. The jobs were far shorter than the grace period, and every worker still lost one. A process that does nothing about `SIGTERM` keeps taking new jobs for 30 seconds and is then killed in the middle of one.
+
+In a container this is worse than on your laptop. The main process has number 1, and Linux ignores `SIGTERM` for it unless the program handles the signal. The Pod seems to stop slowly, and nobody asks why.
+
+The fix has two parts. In the worker:
+
+```javascript
+let stopping = false;
+process.on('SIGTERM', () => { stopping = true; });
+
+while (!stopping) {
+  const job = await takeJob({ waitSeconds: 1 });
+  if (job) await run(job);
+}
+```
+
+And in the Pod:
+
+```yaml
+spec:
+  terminationGracePeriodSeconds: 90 # longer than the longest job
+```
+
+Start your program directly, as in `CMD ["node", "worker.mjs"]`. A shell or `npm start` in between may not pass the signal on.
+
+### A grace period is not a guarantee
+
+A machine can fail, and a process can run out of memory. Then no signal arrives. In my test, a lost job was gone, because the worker removed it from the list first and worked on it later.
+
+So a job must stay somewhere until it is finished: [consumer groups in Redis Streams](/blog/redis-streams-practical-guide-vs-kafka), visibility timeouts in SQS or acknowledgements in RabbitMQ. A job can then run twice, so it needs an idempotency key. For a call to a model, that also avoids paying twice.
+
+## Jobs that take minutes or hours
+
+With a grace period of an hour, an update can take an hour. For long work, KEDA has a [`ScaledJob`](https://keda.sh/docs/latest/concepts/scaling-jobs/): it starts one Kubernetes Job for each message, and the Job ends when the work is done. Scaling down no longer kills anything, because there is nothing to scale down.
+
+| | Worker (`ScaledObject`) | Job for each message (`ScaledJob`) |
+|---|---|---|
+| Job length | Seconds to a few minutes | Minutes to hours |
+| Start cost | Once | For every message |
+| Update | Waits for the current job | Running jobs keep the old version |
+
+For an agent with many steps, there is a third way: save the state after each step. Then a restart costs one step and not the whole run. [LangGraph's checkpointers](/blog/langgraph-checkpointer-durability-postgres) work this way.
+
+## Streaming answers have the same problem
+
+A chat answer that streams for 60 seconds is a long job too. During an update, the server gets 30 seconds, and then the sentence stops in the middle.
+
+- Set the grace period above your longest answer.
+- Keep the [`preStop` pause from part 1](/blog/kubernetes-vs-docker-compose), and count it in: it uses the same grace period.
+- Check the timeouts of the proxy and the load balancer. Many close a connection after 60 seconds without data, and a model that thinks for a long time sends none. An empty comment line every 15 seconds keeps the connection open.
+
+## GPUs: whole numbers and Pending Pods
+
+Kubernetes knows nothing about GPUs until you install the vendor's device plugin. Then a Pod can ask for one:
+
+```yaml
+resources:
+  limits:
+    nvidia.com/gpu: 1
+```
+
+I sent this to a cluster without a GPU. The Pod did not fail. It stayed in `Pending`, with this event:
+
+```text
+0/1 nodes are available: 1 Insufficient nvidia.com/gpu
+```
+
+You will see the same when all GPUs are taken, so alert on Pods that stay `Pending` for more than a few minutes.
+
+Half a GPU is not possible this way. The API answers `Invalid value: "500m": must be an integer`. A small model that needs 4 GB blocks a whole card. There are three ways around it:
+
+- **Time slicing or MIG**, configured in the NVIDIA plugin. MIG separates the memory, and time slicing does not.
+- **[Dynamic Resource Allocation](https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/)**, stable since Kubernetes 1.34. Pods can ask for a device with certain properties and share it. The vendor needs to provide a driver.
+- **One model server for many clients**, such as vLLM. It combines requests itself, and it is usually the best use of a card.
+
+Also keep other work away from the expensive machines. Give the GPU nodes a taint, so that only Pods with a matching toleration land there.
+
+### Models start slowly
+
+A model server downloads and loads many gigabytes before it answers. The liveness probe must not run during that time, or it will restart the Pod again and again. A startup probe holds the others back:
+
+```yaml
+startupProbe:
+  httpGet: { path: /health, port: 8000 }
+  periodSeconds: 10
+  failureThreshold: 60 # up to 10 minutes
+```
+
+A slow start also makes automatic scaling less useful. If a new Pod needs five minutes, it arrives after the peak. Keep one more than you need, or accept a queue.
+
+## Do you need a GPU at all?
+
+Your own GPU costs the same at night as at noon. An API costs nothing when nobody asks. Before you plan GPU nodes, calculate with your real number of requests, and include the hours in which the card does nothing.
+
+Good reasons for your own model exist: data that must not leave your network, a small model with constant heavy use, or a fine-tuned model that nobody hosts. "We already have Kubernetes" is not one of them.
+
+## A checklist for AI workers
+
+1. Scale by queue length or by running requests, never by CPU.
+2. Set the maximum by the limits of the provider and the database.
+3. Stop taking jobs on `SIGTERM`, and finish the current one.
+4. Set the grace period above the longest job.
+5. Keep a job in the queue until it is done, and make it safe to run twice.
+6. Alert on the age of the oldest job. It is the only number that shows what a user feels.
+
+## The short version
+
+For AI work on Kubernetes, the waiting is the workload. CPU says nothing about it, and 30 seconds are too short for it. KEDA solves the first problem, and a signal handler with a longer grace period solves the second. The GPU questions come later, and for many products never.
+
+Not sure that you need a cluster for this? A queue and a few workers run well on [Docker Compose](/blog/kubernetes-vs-docker-compose) too.
+
+## References
+
+### Sources
+- [KEDA: scaling Deployments](https://keda.sh/docs/latest/concepts/scaling-deployments/) - long-running work and scale-down
+- [KEDA: Redis lists](https://keda.sh/docs/latest/scalers/redis-lists/) - parameters of the trigger
+- [KEDA: scaling Jobs](https://keda.sh/docs/latest/concepts/scaling-jobs/) - one Job for each message
+- [Kubernetes: termination of Pods](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/) - signals and the grace period
+- [Kubernetes: schedule GPUs](https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/) - limits and device plugins
+- [Kubernetes: dynamic resource allocation](https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/) - sharing and selecting devices
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/kubernetes) - the worker, both autoscalers and the shutdown test
+
+### Further Reading
+- [Kueue](https://kueue.sigs.k8s.io/) - queues and quotas for batch jobs on Kubernetes
+
+---
+
+~Seb 👊
