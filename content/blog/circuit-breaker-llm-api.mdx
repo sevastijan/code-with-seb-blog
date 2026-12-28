@@ -1,0 +1,182 @@
+---
+title: 'Circuit Breaker for LLM APIs: Why Defaults Fail'
+date: '2026-12-28'
+category: 'AI'
+tags: ['llm', 'resilience', 'nodejs', 'architecture', 'ai-development']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'A circuit breaker around whole LLM answers opened after 121 s and 1,200 calls. Watching the first event cut that to 16 s. What to count and where to fall back.'
+---
+
+Put a standard circuit breaker around a language model API, and it will probably do one of two things. It opens while everything is fine, because an answer took longer than 10 seconds. Or it stays closed for two minutes of a complete outage.
+
+The reason is simple. Most settings were made for calls that take milliseconds. An answer from a model can take 30 seconds and be perfectly healthy.
+
+This article shows how to notice an outage early, which errors to count, and what to check before you fall back to another model.
+
+This is part 2 of a two-part series. Part 1 builds the [circuit breaker in Node.js](/blog/circuit-breaker-pattern-nodejs) that I use here.
+
+## A breaker sees failures late
+
+A breaker counts calls that have **ended**. If the provider hangs, a call ends only when your time limit is reached. Until then, there is nothing to count.
+
+I simulated an app with 10 calls per second and a provider that stops answering completely. The breaker opens when half of the calls in the window have failed, with at least 10 calls:
+
+| What the breaker watches | Opens after | Calls sent into the outage |
+|---|---|---|
+| Whole answer, limit 120 s | 121 s | about 1,200 |
+| Whole answer, limit 60 s | 72 s | about 700 |
+| First event, limit 10 s, window 60 s | 36 s | about 360 |
+| First event, limit 10 s, window 20 s | **16 s** | about 160 |
+
+You cannot fix the first row with a shorter limit on the whole answer. At 20 seconds, you would cut off long answers that are fine.
+
+The solution is to ask a different question. Not "is the answer complete?", but "**has the model started to answer?**" With streaming, you can see that within a few seconds.
+
+## Watch the first event
+
+This function starts a stream and waits for its first event. If nothing arrives within 10 seconds, it cancels the call:
+
+```javascript
+export class FirstEventTimeout extends Error { name = 'FirstEventTimeout'; }
+
+export async function startStream(client, request, limitMs = 10_000) {
+  const control = new AbortController();
+  const timer = setTimeout(() => control.abort(new FirstEventTimeout()), limitMs);
+  try {
+    const stream = await client.messages.create({ ...request, stream: true }, { signal: control.signal });
+    const events = stream[Symbol.asyncIterator]();
+    const first = await events.next();
+    return (async function* () {
+      if (!first.done) yield first.value;
+      yield* { [Symbol.asyncIterator]: () => events };
+    })();
+  } catch (error) {
+    throw control.signal.aborted ? control.signal.reason : error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+```
+
+The breaker goes around the start only:
+
+```javascript
+const breaker = new CircuitBreaker({ windowMs: 20_000, minCalls: 10, openMs: 15_000, isFailure });
+
+const stream = await breaker.run(() => startStream(client, request));
+for await (const event of stream) handle(event);
+```
+
+I tested this with a fake client, not against a live outage. Measure your own normal time to the first event before you choose the limit. Very long prompts and models that think before they answer need more than a short chat. Take the 99th percentile and add some room.
+
+A stream can still break in the middle. That needs its own time limit between two events, and a decision about the half-finished answer. According to the [Claude documentation](https://platform.claude.com/docs/en/api/errors), an error can arrive after the API has already returned status 200, and the SDK does not retry it.
+
+## Which errors to count
+
+| Response | Count it as a failure? | What to do |
+|---|---|---|
+| 400, 413 | No | Fix the request. The provider is fine |
+| 401, 402, 403 | No, but alert someone | It will not get better by waiting |
+| 429 with `retry-after` | No | Slow down, and wait as long as it says |
+| 429 without `retry-after` | No, but alert someone | On Claude, this can mean that a spend cap is reached |
+| 500, 504, 529 | Yes | The provider has a problem |
+| No first event in time, connection lost | Yes | The same |
+
+The code for the table is one line. An error without a status is a network problem or a timeout:
+
+```javascript
+export const isFailure = (error) => error.status === undefined || error.status >= 500;
+```
+
+**Why 400 matters so much here:** one user with a document that is too long gets a 400 every time. If you count those, that user can switch off the model for everyone. In part 1, a single 400 was enough to open the circuit with the default settings of a popular library.
+
+**Why 429 is different:** it means that the provider works and you are too fast. If the breaker opens, you stop all requests, when it would be enough to send fewer. That is a job for a [limiter that counts tokens](/blog/llm-rate-limiting-tokens-per-minute).
+
+If your user closes the page and you cancel the call, that is not a failure of the provider either. Handle it before the error reaches the breaker.
+
+## Check the default time limit
+
+opossum, the best-known library for Node.js, has a default `timeout` of 10 seconds and counts each one as a failure. For a database call, that is generous. For a model that writes a long answer, it means that healthy calls fail, and that the circuit opens on a good day.
+
+There is a second trap. When a library gives up on a call, it does not always cancel it. The model may keep writing, and you may pay for an answer that nobody reads. Pass an abort signal to the client, as in the code above.
+
+And look at the retries that you already have. Many SDKs try again on their own. If the breaker is around the SDK, it sees one failure after several attempts, and so it reacts later. Set the number of retries on purpose, and put it in one place.
+
+## One breaker per model, not per provider
+
+Providers have problems with single models more often than with everything at once. With one breaker for the whole provider, a problem with the large model also switches off the small one, which might have been your fallback.
+
+Use a key that names what can fail on its own: provider, model and region. For example `anthropic:claude-sonnet:eu`.
+
+Do not go further than that. A breaker per customer or per feature gets too few calls to decide anything.
+
+### Many servers, few calls each
+
+The same problem appears when you spread your traffic. I took the 10 calls per second from above and divided them among several servers, each with its own breaker:
+
+| Servers | A typical server opens after |
+|---|---|
+| 1 | 16 s |
+| 10 | 16 s |
+| 50 | **466 s** |
+
+With 50 servers, each one makes four calls in 20 seconds, and the breaker wants to see ten. Serverless functions are the extreme case, because each instance may handle only a few calls in its life.
+
+You have two options. Make the window longer and the minimum smaller, for example 5 calls in 60 seconds. Or share the counts, for example in Redis, and accept that your breaker now depends on Redis. I would start with the first.
+
+## Before you fall back to another model
+
+"If model A is down, use model B" sounds like one line of code. It is a second product that you have to test:
+
+- **Prompt.** A prompt that was tuned for one model can give worse results with another. Run your test cases against both, regularly.
+- **Features.** Tools, structured output, context length and image input differ. A conversation of 300,000 tokens may not fit.
+- **Limits.** If you suddenly move all your traffic to another provider, you may hit its limits at once. Some providers also limit how fast your usage may grow, as described in the [Claude rate limits](https://platform.claude.com/docs/en/api/rate-limits).
+- **Data.** Check whether your contract allows you to send this customer's data to the second provider.
+- **Cost.** Set a maximum for the fallback, so that an outage does not become an invoice.
+
+Three rules keep it manageable:
+
+1. **Send a small part of your traffic to the fallback every day**, for example 1%. A fallback that is used only in an emergency is an untested one.
+2. **Never change the model in the middle of a task** that has already done something, such as an agent that has sent an email. Finish or stop the task.
+3. **Show it in your data.** Save which model wrote each answer. Otherwise, you will look for a quality problem that was an outage.
+
+Sometimes the best fallback is no model at all: search results without a summary, a form in place of a chat, or a message that the answer will come by email.
+
+## What to set first
+
+If you want a starting point for a chat with streaming:
+
+| Setting | Start with | Then adjust it to |
+|---|---|---|
+| Limit for the first event | 10 s | Your 99th percentile and some room |
+| Window | 20 to 60 s | Two or three times the minimum number of calls |
+| Minimum calls | 10, or 5 with little traffic | The traffic of one server |
+| Share of failures | 50% | Leave it |
+| Time until the test call | 15 s | `retry-after`, if the provider sends one |
+
+These are my starting values, based on the simulation above. They are not a rule from a provider.
+
+One setting is missing in most guides: a maximum number of calls in progress. 16 seconds at 10 calls per second still means 160 calls that hang. A limit of 50 parallel calls to a model would stop that before the breaker even has data.
+
+## The short version
+
+A circuit breaker for a language model must watch the start of the answer, not the end. Count server errors and silence, and leave out 400 and 429. Use one breaker per model, and check that a single server sees enough calls for it to work. Test the fallback every day. And limit the number of parallel calls, because it protects you in the seconds before any breaker can react.
+
+## References
+
+### Sources
+- [Claude API errors](https://platform.claude.com/docs/en/api/errors) - what 429, 500, 504 and 529 mean, and errors inside a stream
+- [Claude API rate limits](https://platform.claude.com/docs/en/api/rate-limits) - `retry-after`, spend caps and ramp limits
+- [opossum](https://github.com/nodeshift/opossum) - defaults and `errorFilter`
+- [Circuit Breaker pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/circuit-breaker) - Microsoft's guide
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/circuit-breaker) - the simulation, the stream function and its tests
+
+### Further Reading
+- [Fallback models and safe mode in Claude Code](/blog/claude-code-fallback-model-safe-mode-resilience-guide) - the same idea in a coding tool
+- [LLM rate limiting](/blog/llm-rate-limiting-tokens-per-minute) - what to do about 429 before it happens
+
+---
+
+~Seb 👊

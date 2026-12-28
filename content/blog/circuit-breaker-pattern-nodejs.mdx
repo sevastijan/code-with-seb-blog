@@ -1,0 +1,222 @@
+---
+title: 'Circuit Breaker Pattern in Node.js: Built and Tested'
+date: '2026-12-28'
+category: 'Architecture'
+tags: ['nodejs', 'resilience', 'backend', 'architecture', 'typescript']
+draft: true
+featured: false
+author: 'Sebastian'
+excerpt: 'One hanging service slowed unrelated requests from 11 ms to 2.5 s. The circuit breaker pattern in 50 lines of Node.js, with tested rules for when to open it.'
+---
+
+A service that is down is easy to handle. It answers with an error, and you move on. A service that **hangs** is much worse, because every request to it keeps something of yours busy while it waits.
+
+I tested this with a small app in which half of the requests need another service. When that service started to hang, the other half, which had nothing to do with it, went from 11 ms to 2.5 seconds. With a circuit breaker, the median stayed at 11 ms.
+
+This article explains the pattern, builds it in about 50 lines, and tests the part that most examples skip: when it should open.
+
+This is part 1 of a two-part series. Part 2 covers [circuit breakers for language model APIs](/blog/circuit-breaker-llm-api), where the usual settings fail.
+
+## How it works
+
+A circuit breaker sits between your code and another service. Like the one in your home, it cuts the connection when something is wrong. It has three states:
+
+| State | What happens to a call | It changes when |
+|---|---|---|
+| Closed | It goes through, and the result is recorded | Too many calls fail: it opens |
+| Open | It fails at once, without reaching the service | The waiting time ends: it becomes half-open |
+| Half-open | One test call goes through | The call works: it closes. It fails: it opens again |
+
+This protects both sides. Your app stops wasting time on calls that will fail, and the other service gets a chance to recover without your traffic.
+
+## What it saves you from
+
+My test app has 50 worker slots, which could be database connections, threads or a limit on parallel requests. About 200 requests per second need the external service, and about as many do not. From second 2 to second 8, the service hangs, and each call fails after a time limit of 1 second.
+
+| During the outage | No breaker | With a breaker |
+|---|---|---|
+| Unrelated requests, median | 2,488 ms | 11 ms |
+| Unrelated requests, 99th percentile | 4,429 ms | 1,447 ms |
+| Requests that need the service, median | 2,732 ms | 0 ms, refused at once |
+
+Without a breaker, all 50 slots were soon waiting for the broken service. Everything else had to queue behind them.
+
+The breaker does not make this perfect. The 99th percentile shows the first moments, before it opened. And it does not fix the broken feature. It keeps the failure in one place.
+
+Notice also what would not have helped: a time limit alone. Both versions had one. A limit of one second is short, and it was still far too long at 200 calls per second.
+
+## The code
+
+```javascript
+export class CircuitOpenError extends Error {
+  constructor(retryInMs) {
+    super(`Circuit open, next try in ${retryInMs} ms`);
+    this.retryInMs = retryInMs;
+  }
+}
+
+export class CircuitBreaker {
+  #calls = []; #openUntil = 0; #probing = false;
+
+  constructor({ windowMs = 10_000, minCalls = 10, failureRate = 0.5,
+                openMs = 10_000, isFailure = () => true, now = Date.now } = {}) {
+    Object.assign(this, { windowMs, minCalls, failureRate, openMs, isFailure, now });
+  }
+
+  get state() {
+    if (!this.#openUntil) return 'closed';
+    return this.now() < this.#openUntil || this.#probing ? 'open' : 'half-open';
+  }
+
+  async run(call) {
+    const state = this.state;
+    if (state === 'open') throw new CircuitOpenError(Math.max(0, this.#openUntil - this.now()));
+    if (state === 'half-open') this.#probing = true;
+    try {
+      const result = await call();
+      this.#record(true, state);
+      return result;
+    } catch (error) {
+      this.#record(!this.isFailure(error), state);
+      throw error;
+    }
+  }
+
+  #record(ok, state) {
+    const now = this.now();
+    if (state === 'half-open') {
+      this.#probing = false;
+      this.#calls = [];
+      this.#openUntil = ok ? 0 : now + this.openMs;
+      return;
+    }
+    if (this.#openUntil) return;
+    this.#calls = this.#calls.filter((c) => c.at > now - this.windowMs);
+    this.#calls.push({ at: now, ok });
+    const failed = this.#calls.filter((c) => !c.ok).length;
+    const enough = this.#calls.length >= this.minCalls;
+    if (enough && failed / this.#calls.length >= this.failureRate) this.#openUntil = now + this.openMs;
+  }
+}
+```
+
+Use one breaker per service, created once, and give every call its own time limit:
+
+```javascript
+const payments = new CircuitBreaker({ isFailure: (e) => !(e.status < 500) });
+
+export const charge = (body) =>
+  payments.run(async () => {
+    const res = await fetch(PAYMENTS_URL, {
+      method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(2000),
+    });
+    if (!res.ok) throw Object.assign(new Error('Payment failed'), { status: res.status });
+    return res.json();
+  });
+```
+
+The time limit is not optional. A breaker counts calls that ended. If calls never end, it sees nothing and stays closed.
+
+The code keeps a list of recent calls. That is fine for hundreds of calls per window. For many thousands, count successes and failures per second instead.
+
+## Two mistakes to test for
+
+### One user opens the circuit for everyone
+
+Not every error means that the service is broken. If a user sends an invalid form, the service answers with 400. It is working perfectly.
+
+I tried this with opossum 10, the best-known library for Node.js, with default settings. I sent one request that got a 400, and then a good one. **The good request was refused, because the circuit was already open.** By default, every error counts, and there is no minimum number of calls. One failure out of one is 100%.
+
+Two options fix it:
+
+```javascript
+import CircuitBreaker from 'opossum';
+
+const breaker = new CircuitBreaker(callService, {
+  timeout: 2000,
+  volumeThreshold: 10,
+  errorFilter: (error) => error.status < 500, // true means: do not count this
+});
+```
+
+Ten bad requests in a row then left the circuit closed, and real 500 errors opened it.
+
+### Everyone returns at the same time
+
+When the waiting time is over, there may be hundreds of requests ready to go. If all of them count as "the test call", you hit a service that has just recovered with your full load.
+
+I sent 100 requests at the moment the circuit became half-open. My version and opossum both let exactly one through and refused the other 99. If you write your own, test this case with parallel calls. With one call at a time, the mistake is invisible.
+
+## When should it open?
+
+There are two common rules: open after N failures in a row, or open when a share of recent calls failed. I simulated both, with random errors on a healthy service, and then with a complete outage.
+
+At 10 requests per second:
+
+| Rule | False alarms per day, 1% errors | False alarms per day, 5% errors | Outage found after |
+|---|---|---|---|
+| 3 failures in a row | 2 | **100** | 0.3 s |
+| 5 failures in a row | 0 | 0 | 0.5 s |
+| 50% of the last 10 s | 0 | 0 | 5 s |
+| 50% of the last 60 s | 0 | 0 | 30 s |
+
+At one request every 10 seconds:
+
+| Rule | False alarms per day, 1% errors | False alarms per day, 5% errors | Outage found after |
+|---|---|---|---|
+| 3 failures in a row | 0 | 1 | 28 s |
+| 5 failures in a row | 0 | 0 | 50 s |
+| 50% of the last 10 s, no minimum | **68** | **344** | 8 s |
+| 50% of the last 10 s, at least 5 calls | 0 | 0.1 | **596 s** |
+| 50% of the last 10 s, at least 20 calls | 0 | 0 | **never** |
+| 50% of the last 60 s, at least 5 calls | 0 | 3 | 37 s |
+
+The lesson is in the second table. **The same settings that work for a busy service are useless for a quiet one.** Without a minimum, one random error opens the circuit. With a minimum of 20 calls in 10 seconds, a service that gets one call in that time can be down for days, and the breaker will never notice.
+
+So choose the window from your traffic. It should normally contain at least two or three times the minimum number of calls. If that makes the window longer than a few minutes, a breaker is the wrong tool. Use a time limit and a good error message.
+
+"5 in a row" did well in all of these tests. Its weakness is a partial failure. If half of the calls fail at random, it takes about 44 calls until five fail in a row. With 30%, it takes about 455. That is when the share of failures is the better rule.
+
+These are simulated errors that do not depend on each other. Real ones come in groups, so expect more false alarms than here.
+
+## What to do when it is open
+
+The breaker only gives you a fast error. The useful part is what your app does with it:
+
+- **Show older data** and say how old it is.
+- **Leave the feature out.** A shop without recommendations can still sell.
+- **Save the work for later**, if the user does not need the result now.
+- **Say it clearly.** "Payments are not available right now, we have saved your cart" is better than a spinner.
+
+Decide this per feature, before the outage. And test it, because this code runs only when something else is broken.
+
+Also write a log entry and a metric on every change of state. An open circuit is one of the best alerts you can have: it says which service failed, and when.
+
+## When you do not need one
+
+A breaker adds a state that is hard to test and can be wrong. Amazon's engineers [point out](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/) that it makes a system behave in two different ways, and they prefer to limit retries with a token bucket.
+
+Skip it if a call is rare, if your app cannot do anything useful without the service, or if a time limit and a limit on parallel calls are enough. It pays off when you make many calls to something that can hang, and when part of your app still works without it.
+
+## The short version
+
+A circuit breaker stops one hanging service from taking your whole app with it. Always combine it with a time limit. Count only errors that mean the service is broken, require a minimum number of calls, and let one test call through at a time. Then choose the window from your real traffic, because a breaker that never opens looks the same as one that is not needed.
+
+Next: [circuit breakers for language model APIs](/blog/circuit-breaker-llm-api), where a call takes 30 seconds even when everything is fine.
+
+## References
+
+### Sources
+- [CircuitBreaker](https://martinfowler.com/bliki/CircuitBreaker.html) - Martin Fowler's description of the pattern
+- [Circuit Breaker pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/circuit-breaker) - Microsoft's guide, with when not to use it
+- [Timeouts, retries, and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/) - Amazon's view and the alternative
+- [opossum](https://github.com/nodeshift/opossum) - the library for Node.js
+- [Lab code for this series](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/circuit-breaker) - the breaker, the outage test and the simulation
+
+### Further Reading
+- [LangGraph in production](/blog/langgraph-production-in-flight-threads) - keeping work safe when a process stops in the middle
+- [Feature flags and progressive rollouts](/blog/feature-flags-progressive-rollouts-nextjs-guide) - switching a feature off on purpose
+
+---
+
+~Seb 👊
