@@ -262,8 +262,14 @@ export function parseMarkdown(content: string): string {
     return placeholder;
   });
 
-  // Inline code
-  html = html.replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>');
+  // Inline code. Tags in it are text, and entities that the author wrote stay as they are.
+  html = html.replace(/`([^`]+)`/g, (_, code: string) => {
+    const text = code
+      .replace(/&(?!#?\w+;)/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+    return `<code class="inline-code">${text}</code>`;
+  });
 
   // Headers with IDs for anchor links
   html = html.replace(/^#### (.+)$/gm, (_, text) => {
@@ -371,14 +377,14 @@ export function parseMarkdown(content: string): string {
     })
     .join('\n');
 
-  // Restore code blocks from placeholders
+  // Restore code blocks from placeholders. A function, because "$'" in a plain replacement has a special meaning.
   codeBlocks.forEach((codeBlock, index) => {
-    html = html.replace(`%%%CODEBLOCK_${index}%%%`, codeBlock);
+    html = html.replace(`%%%CODEBLOCK_${index}%%%`, () => codeBlock);
   });
 
   // Restore table blocks from placeholders
   tableBlocks.forEach((tableBlock, index) => {
-    html = html.replace(`%%%TABLEBLOCK_${index}%%%`, tableBlock);
+    html = html.replace(`%%%TABLEBLOCK_${index}%%%`, () => tableBlock);
   });
 
   return html;

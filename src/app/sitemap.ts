@@ -25,7 +25,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
   const enDir = path.join(process.cwd(), 'content/blog');
   const enPosts = readPosts(enDir).filter(p => p.slug !== 'pl');
 
-  const staticPaths = ['', '/about', '/blog', '/contact', '/work', '/services', '/services/ai', '/services/development', '/services/consulting'];
+  const staticPaths = ['', '/about', '/blog', '/blog/long-reads', '/contact', '/work', '/services', '/services/ai', '/services/development', '/services/consulting'];
   const staticPages: MetadataRoute.Sitemap = staticPaths.map((p) => ({
     url: `${BASE_URL}${p || '/'}`,
     lastModified: new Date(),

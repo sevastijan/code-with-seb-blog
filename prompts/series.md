@@ -62,6 +62,9 @@ Save to `topics/series/<series-slug>.json`:
 This repository is public. The plan holds titles, keywords and public sources.
 Private notes about where an idea came from stay out of it.
 
+Add `"name"` next to the subject: the subject in one to four words. The blog
+shows a series as one long article with chapters, and lists it under this name.
+
 ## Linking inside a series
 
 - Every part has one line after the introduction that names its place in the
