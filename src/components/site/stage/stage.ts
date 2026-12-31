@@ -42,6 +42,8 @@ interface Half extends Solid {
 
 interface StageOptions {
   canvas: HTMLCanvasElement;
+  /** Graphics context of the canvas. */
+  context: WebGL2RenderingContext;
   /** Sections in page order. The halves fly between their places. */
   sections: HTMLElement[];
   /** Called when the page should turn dark or light. */
@@ -78,9 +80,8 @@ export class ChromeStage {
   constructor(private readonly options: StageOptions) {
     this.renderer = new THREE.WebGLRenderer({
       canvas: options.canvas,
-      antialias: true,
+      context: options.context,
       alpha: true,
-      powerPreference: 'high-performance',
     });
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;

@@ -62,7 +62,8 @@ export default function TechnologyPage({ params }: Props) {
           <h1>{name}</h1>
           <p className="lead">{articles.length} articles, newest first.</p>
         </header>
-        <section className="list" aria-label="Articles">
+        <section className="list">
+          <h2 className="visually-hidden">Articles</h2>
           {articles.map((article) => (
             <ArticleRow key={article.slug} article={article} />
           ))}
