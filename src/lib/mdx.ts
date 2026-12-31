@@ -1,16 +1,10 @@
 import fs from 'fs';
 import path from 'path';
 import matter from 'gray-matter';
-import { Locale, defaultLocale, localeToBCP47 } from './i18n';
 
-const rootPostsDirectory = path.join(process.cwd(), 'content/blog');
-
-// Content lives in content/blog for English and content/blog/<locale> for others.
-function postsDirectoryFor(locale: Locale): string {
-  return locale === defaultLocale
-    ? rootPostsDirectory
-    : path.join(rootPostsDirectory, locale);
-}
+/** English articles. The Polish translations in `content/blog/pl` are kept as files and are not published. */
+const postsDirectory = path.join(process.cwd(), 'content/blog');
+const WORDS_PER_MINUTE = 200;
 
 export interface PostMeta {
   slug: string;
@@ -24,207 +18,60 @@ export interface PostMeta {
   tags?: string[];
   featured?: boolean;
   draft?: boolean;
-  locale: Locale;
-  // For non-default locales, the slug of the corresponding English article.
-  enSlug?: string;
 }
 
 export interface Post extends PostMeta {
   content: string;
 }
 
-export interface TableOfContentsItem {
-  id: string;
-  title: string;
-  level: number;
+/** Lists the slugs of all articles, drafts included. */
+export function getPostSlugs(): string[] {
+  return fs
+    .readdirSync(postsDirectory)
+    .filter((file) => /\.mdx?$/.test(file))
+    .map((file) => file.replace(/\.mdx?$/, ''));
 }
 
-// Ensure content directory exists
-function ensureContentDirectory(locale: Locale = defaultLocale) {
-  const dir = postsDirectoryFor(locale);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-}
+/** Reads one article, or returns null when there is no file for the slug. */
+export function getPostBySlug(slug: string): Post | null {
+  const fullPath = ['.mdx', '.md']
+    .map((extension) => path.join(postsDirectory, `${slug}${extension}`))
+    .find((candidate) => fs.existsSync(candidate));
+  if (!fullPath) return null;
 
-// Get all post slugs for a locale
-export function getPostSlugs(locale: Locale = defaultLocale): string[] {
-  ensureContentDirectory(locale);
-  try {
-    return fs.readdirSync(postsDirectoryFor(locale))
-      .filter(file => file.endsWith('.md') || file.endsWith('.mdx'))
-      .map(file => file.replace(/\.(md|mdx)$/, ''));
-  } catch {
-    return [];
-  }
-}
-
-// Get post by slug within a locale
-export function getPostBySlug(slug: string, locale: Locale = defaultLocale): Post | null {
-  ensureContentDirectory(locale);
-  const realSlug = slug.replace(/\.(md|mdx)$/, '');
-  const dir = postsDirectoryFor(locale);
-
-  // Try .mdx first, then .md
-  let fullPath = path.join(dir, `${realSlug}.mdx`);
-  if (!fs.existsSync(fullPath)) {
-    fullPath = path.join(dir, `${realSlug}.md`);
-  }
-
-  if (!fs.existsSync(fullPath)) {
-    return null;
-  }
-
-  const fileContents = fs.readFileSync(fullPath, 'utf8');
-  const { data, content } = matter(fileContents);
-
-  // Calculate read time
-  const wordsPerMinute = 200;
-  const wordCount = content.split(/\s+/g).length;
-  const readTime = Math.ceil(wordCount / wordsPerMinute);
-  const readTimeUnit = locale === 'pl' ? 'min czytania' : 'min read';
+  const { data, content } = matter(fs.readFileSync(fullPath, 'utf8'));
+  const readTime = Math.ceil(content.split(/\s+/g).length / WORDS_PER_MINUTE);
 
   return {
-    slug: realSlug,
+    slug,
     title: data.title || 'Untitled',
     excerpt: data.excerpt || data.description || '',
-    date: data.date ? new Date(data.date).toLocaleDateString(localeToBCP47[locale], {
-      year: 'numeric',
-      month: 'long',
-      day: 'numeric'
-    }) : '',
+    date: data.date
+      ? new Date(data.date).toLocaleDateString('en-US', {
+          year: 'numeric',
+          month: 'long',
+          day: 'numeric',
+        })
+      : '',
     category: data.category || 'Uncategorized',
-    readTime: `${readTime} ${readTimeUnit}`,
+    readTime: `${readTime} min read`,
     author: data.author || 'Sebastian',
     coverImage: data.coverImage || data.cover || null,
     tags: data.tags || [],
     featured: data.featured || false,
     draft: data.draft || false,
-    locale,
-    enSlug: data.enSlug || (locale === defaultLocale ? realSlug : undefined),
     content,
   };
 }
 
-// Get all posts for a locale sorted by date
-export function getAllPosts(locale: Locale = defaultLocale): PostMeta[] {
-  const slugs = getPostSlugs(locale);
-  const posts = slugs
-    .map(slug => getPostBySlug(slug, locale))
+/** Lists published articles without their text, newest first. Drafts show only in development. */
+export function getAllPosts(): PostMeta[] {
+  return getPostSlugs()
+    .map((slug) => getPostBySlug(slug))
     .filter((post): post is Post => post !== null)
-    .filter(post => process.env.NODE_ENV === 'development' || !post.draft)
+    .filter((post) => process.env.NODE_ENV === 'development' || !post.draft)
     .map(({ content, ...meta }) => meta)
-    .sort((a, b) => {
-      const dateA = new Date(a.date);
-      const dateB = new Date(b.date);
-      return dateB.getTime() - dateA.getTime();
-    });
-
-  return posts;
-}
-
-// Get featured posts
-export function getFeaturedPosts(locale: Locale = defaultLocale): PostMeta[] {
-  return getAllPosts(locale).filter(post => post.featured);
-}
-
-// Get posts by category
-export function getPostsByCategory(category: string, locale: Locale = defaultLocale): PostMeta[] {
-  return getAllPosts(locale).filter(
-    post => post.category.toLowerCase() === category.toLowerCase()
-  );
-}
-
-// Get all categories
-export function getAllCategories(locale: Locale = defaultLocale): string[] {
-  const posts = getAllPosts(locale);
-  const categories = new Set(posts.map(post => post.category));
-  return Array.from(categories);
-}
-
-// Get related posts (same category, excluding current)
-export function getRelatedPosts(slug: string, limit = 3, locale: Locale = defaultLocale): PostMeta[] {
-  const currentPost = getPostBySlug(slug, locale);
-  if (!currentPost) return [];
-
-  return getAllPosts(locale)
-    .filter(post => post.slug !== slug && post.category === currentPost.category)
-    .slice(0, limit);
-}
-
-// Build a bidirectional blog slug map between English and Polish articles,
-// so the client-side language switcher can resolve the exact translated URL.
-export function getBlogSlugMap(): { enToPl: Record<string, string>; plToEn: Record<string, string> } {
-  const enToPl: Record<string, string> = {};
-  const plToEn: Record<string, string> = {};
-  for (const plSlug of getPostSlugs('pl')) {
-    const post = getPostBySlug(plSlug, 'pl');
-    const en = post?.enSlug;
-    if (en) {
-      enToPl[en] = plSlug;
-      plToEn[plSlug] = en;
-    }
-  }
-  return { enToPl, plToEn };
-}
-
-// Given a post slug in `fromLocale`, find the equivalent slug in `toLocale`.
-// Uses the `enSlug` frontmatter that Polish posts carry to link translations.
-export function getCounterpartSlug(
-  slug: string,
-  fromLocale: Locale,
-  toLocale: Locale
-): string | null {
-  if (fromLocale === toLocale) return slug;
-
-  // Resolve the English "anchor" slug for the source post.
-  let enSlug: string | null = null;
-  if (fromLocale === defaultLocale) {
-    enSlug = slug;
-  } else {
-    const post = getPostBySlug(slug, fromLocale);
-    enSlug = post?.enSlug ?? null;
-  }
-  if (!enSlug) return null;
-
-  if (toLocale === defaultLocale) {
-    // Confirm the English article actually exists.
-    return getPostBySlug(enSlug, defaultLocale) ? enSlug : null;
-  }
-
-  // Find the target-locale post whose enSlug matches our anchor.
-  const match = getAllPosts(toLocale).find(p => p.enSlug === enSlug);
-  return match ? match.slug : null;
-}
-
-// Extract table of contents from markdown
-export function extractTableOfContents(content: string): TableOfContentsItem[] {
-  // Normalize line endings
-  const normalizedContent = content.replace(/\r\n/g, '\n');
-
-  // Remove code blocks first to avoid matching headings inside them
-  const contentWithoutCode = normalizedContent.replace(/```[\s\S]*?```/g, '');
-
-  const toc: TableOfContentsItem[] = [];
-
-  // Split by lines and find headings manually for more reliability
-  const lines = contentWithoutCode.split('\n');
-
-  for (const line of lines) {
-    const match = line.match(/^(#{2,4})\s+(.+)$/);
-    if (match) {
-      const level = match[1].length;
-      const title = match[2].trim();
-      const id = title
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/(^-|-$)/g, '');
-
-      toc.push({ id, title, level });
-    }
-  }
-
-  return toc;
+    .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 }
 
 /**
@@ -262,8 +109,14 @@ export function parseMarkdown(content: string): string {
     return placeholder;
   });
 
-  // Inline code
-  html = html.replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>');
+  // Inline code. Tags in it are text, and entities that the author wrote stay as they are.
+  html = html.replace(/`([^`]+)`/g, (_, code: string) => {
+    const text = code
+      .replace(/&(?!#?\w+;)/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+    return `<code class="inline-code">${text}</code>`;
+  });
 
   // Headers with IDs for anchor links
   html = html.replace(/^#### (.+)$/gm, (_, text) => {
@@ -371,14 +224,14 @@ export function parseMarkdown(content: string): string {
     })
     .join('\n');
 
-  // Restore code blocks from placeholders
+  // Restore code blocks from placeholders. A function, because "$'" in a plain replacement has a special meaning.
   codeBlocks.forEach((codeBlock, index) => {
-    html = html.replace(`%%%CODEBLOCK_${index}%%%`, codeBlock);
+    html = html.replace(`%%%CODEBLOCK_${index}%%%`, () => codeBlock);
   });
 
   // Restore table blocks from placeholders
   tableBlocks.forEach((tableBlock, index) => {
-    html = html.replace(`%%%TABLEBLOCK_${index}%%%`, tableBlock);
+    html = html.replace(`%%%TABLEBLOCK_${index}%%%`, () => tableBlock);
   });
 
   return html;

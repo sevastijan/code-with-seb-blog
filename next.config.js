@@ -1,10 +1,10 @@
 const fs = require('fs');
 const path = require('path');
 
-// Polish locale is temporarily disabled (translations need rework).
-// Every /pl URL redirects (307) to its English counterpart so nothing
-// serves the Polish content while it's being fixed. Remove this block
-// (and restore the language switcher + sitemap entries) to re-enable.
+/**
+ * Sends every /pl address (307) to its English counterpart. The site has no Polish pages;
+ * the translated articles stay in content/blog/pl and only supply the slugs for these redirects.
+ */
 function polishRedirects() {
   const redirects = [];
 
