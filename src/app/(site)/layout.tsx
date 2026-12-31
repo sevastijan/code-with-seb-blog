@@ -33,7 +33,7 @@ const code = JetBrains_Mono({
 
 export const metadata: Metadata = siteMetadata;
 
-/** Root layout of the redesigned pages: the home page and the blog. */
+/** Root layout of the site. */
 export default function SiteLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en" className={`${text.variable} ${notch.variable} ${code.variable}`}>

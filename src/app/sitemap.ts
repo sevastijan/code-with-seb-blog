@@ -5,7 +5,7 @@ import matter from 'gray-matter';
 
 const BASE_URL = 'https://www.codewithseb.com';
 
-type Frontmatter = { draft?: boolean; date?: string; enSlug?: string };
+type Frontmatter = { draft?: boolean; date?: string };
 
 function readPosts(dir: string) {
   const posts: { slug: string; data: Frontmatter }[] = [];
@@ -20,8 +20,7 @@ function readPosts(dir: string) {
 }
 
 export default function sitemap(): MetadataRoute.Sitemap {
-  // Polish locale is temporarily disabled — /pl URLs redirect to English
-  // (see next.config.js), so the sitemap lists English pages only.
+  // The site is English only. /pl addresses redirect (see next.config.js).
   const enDir = path.join(process.cwd(), 'content/blog');
   const enPosts = readPosts(enDir).filter(p => p.slug !== 'pl');
 
