@@ -3,15 +3,9 @@ import type { ServicePage } from './types';
 /** Copy of /services/development. */
 export const development: ServicePage = {
   meta: {
-    title: 'Development — AI-Accelerated Web Applications',
+    title: 'Web Development with Next.js & React',
     description:
       'Production-grade web applications built with Next.js, React, and TypeScript. AI-accelerated development means MVPs in days and full apps in weeks, not months.',
-    openGraph: {
-      images: ['/og'],
-      title: 'Development — AI-Accelerated Web Applications',
-      description:
-        'Production-grade web applications with AI-accelerated development. MVPs in days, full apps in weeks.',
-    },
   },
   title: 'Ship the product your roadmap keeps promising.',
   lead: 'I design and build production web apps and AI features end to end, from an empty repo to live, scalable, and handed to your team. 10+ years, senior-only, no agency overhead.',

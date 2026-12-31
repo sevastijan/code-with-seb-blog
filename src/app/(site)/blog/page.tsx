@@ -3,21 +3,14 @@ import { ArticleList } from '@/components/site/blog/ArticleList';
 import { Cover } from '@/components/site/blog/Cover';
 import { SiteHeader } from '@/components/site/SiteHeader';
 import { getArticles } from '@/lib/articles';
+import { pageMetadata } from '@/lib/metadata';
 
-const title = 'Blog: AI, Development & Technical Leadership';
-
-export const metadata: Metadata = {
-  title,
+export const metadata: Metadata = pageMetadata({
+  title: 'Blog: AI, Development & Architecture',
   description:
-    'Practical insights on AI automation, web development, and technical leadership. Code examples, architecture patterns, and lessons from real projects.',
-  alternates: { canonical: 'https://www.codewithseb.com/blog' },
-  openGraph: {
-    images: ['/og'],
-    title,
-    description:
-      'Practical insights on AI automation, web development, and technical leadership from real projects.',
-  },
-};
+    'Practical articles on AI engineering, web development and software architecture. Tested in real code, with the numbers and the failures.',
+  path: '/blog',
+});
 
 /** Index of the blog: the newest article and all the others by month. */
 export default function BlogPage() {

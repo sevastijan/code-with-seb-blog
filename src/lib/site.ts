@@ -3,7 +3,10 @@ import type { Metadata } from 'next';
 /** Address of the live site, without a trailing slash. */
 export const siteUrl = 'https://www.codewithseb.com';
 
-/** Metadata shared by both root layouts. Pages override what differs. */
+/** Name of the site in titles and shared links. */
+export const siteName = 'Code With Seb';
+
+/** Metadata of the root layout. Pages override what differs. */
 export const siteMetadata: Metadata = {
   metadataBase: new URL(siteUrl),
   title: {
@@ -29,7 +32,7 @@ export const siteMetadata: Metadata = {
   publisher: 'Code With Seb',
   icons: {
     icon: { url: '/icon.svg', type: 'image/svg+xml' },
-    apple: { url: '/icon.svg', type: 'image/svg+xml' },
+    apple: { url: '/apple-touch-icon.png', sizes: '180x180', type: 'image/png' },
   },
   openGraph: {
     type: 'website',

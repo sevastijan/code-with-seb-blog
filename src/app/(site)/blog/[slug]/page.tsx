@@ -2,10 +2,15 @@ import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { ArticleEnd } from '@/components/site/blog/ArticleEnd';
 import { ArticleView } from '@/components/site/blog/ArticleView';
+import { StructuredData } from '@/components/site/StructuredData';
 import { renderChapters } from '@/lib/article-html';
 import { findLab, getArticleOf, getArticles, getNextArticle } from '@/lib/articles';
+import { isoDay } from '@/lib/format';
 import { getPostBySlug, type Post } from '@/lib/mdx';
+import { pageMetadata } from '@/lib/metadata';
+import { articleSchema, breadcrumbSchema } from '@/lib/schema';
 import { siteUrl } from '@/lib/site';
+import { getTechnologiesOf } from '@/lib/technologies';
 
 interface Props {
   params: Promise<{ slug: string }>;
@@ -18,6 +23,11 @@ export function generateStaticParams() {
   return getArticles().flatMap(({ chapters }) => chapters.map(({ slug }) => ({ slug })));
 }
 
+/** Address of the picture that social networks show for a post. */
+function pictureOf({ title, category, date, readTime }: Post): string {
+  return `/og?${new URLSearchParams({ title, category, date, readTime })}`;
+}
+
 /** Title, description and sharing picture of a post. */
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const slug = decodeURIComponent((await params).slug);
@@ -27,68 +37,22 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     return { title: 'Post Not Found' };
   }
 
-  const url = `${siteUrl}/blog/${slug}`;
+  const { title, excerpt: description } = post;
+  const path = `/blog/${slug}`;
+  const base = pageMetadata({ title, description, path, bare: true });
+  const images = [{ url: pictureOf(post), width: 1200, height: 630, alt: title }];
 
   return {
-    title: post.title,
-    description: post.excerpt,
-    alternates: {
-      canonical: url,
-    },
+    ...base,
     openGraph: {
-      title: post.title,
-      description: post.excerpt,
+      ...base.openGraph,
       type: 'article',
-      url,
-      publishedTime: post.date,
-      authors: [post.author || 'Sebastian Sleczka'],
+      publishedTime: isoDay(post.date),
+      authors: [`${siteUrl}/about`],
       tags: post.tags,
-      siteName: 'Code With Seb',
-      images: [
-        {
-          url: `/og?title=${encodeURIComponent(post.title)}&category=${encodeURIComponent(post.category || '')}&date=${encodeURIComponent(post.date || '')}&readTime=${encodeURIComponent(post.readTime || '')}`,
-          width: 1200,
-          height: 630,
-          alt: post.title,
-        },
-      ],
+      images,
     },
-    twitter: {
-      card: 'summary_large_image',
-      title: post.title,
-      description: post.excerpt,
-      images: [
-        `/og?title=${encodeURIComponent(post.title)}&category=${encodeURIComponent(post.category || '')}&date=${encodeURIComponent(post.date || '')}&readTime=${encodeURIComponent(post.readTime || '')}`,
-      ],
-    },
-  };
-}
-
-/** Describes the article for search engines. */
-function articleSchema(post: Post, wordCount: number) {
-  return {
-    '@context': 'https://schema.org',
-    '@type': 'Article',
-    headline: post.title,
-    description: post.excerpt,
-    datePublished: post.date,
-    author: {
-      '@type': 'Person',
-      name: post.author || 'Sebastian Sleczka',
-      url: siteUrl,
-    },
-    publisher: {
-      '@type': 'Person',
-      name: 'Sebastian Sleczka',
-      url: siteUrl,
-    },
-    mainEntityOfPage: {
-      '@type': 'WebPage',
-      '@id': `${siteUrl}/blog/${post.slug}`,
-    },
-    keywords: post.tags?.join(', '),
-    articleSection: post.category,
-    wordCount,
+    twitter: { ...base.twitter, images },
   };
 }
 
@@ -110,9 +74,14 @@ export default async function BlogPostPage({ params }: Props) {
 
   return (
     <>
-      <script
-        type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(articleSchema(post, wordCount)) }}
+      <StructuredData
+        data={[
+          articleSchema(post, pictureOf(post), wordCount),
+          breadcrumbSchema([
+            { name: 'Blog', path: '/blog' },
+            { name: post.title, path: `/blog/${slug}` },
+          ]),
+        ]}
       />
       <main id="main" tabIndex={-1}>
         <ArticleView
@@ -120,7 +89,7 @@ export default async function BlogPostPage({ params }: Props) {
           partOf={isWhole ? undefined : article}
           lab={findLab(slug)}
         />
-        <ArticleEnd next={getNextArticle(article)} />
+        <ArticleEnd next={getNextArticle(article)} technologies={getTechnologiesOf(article)} />
       </main>
     </>
   );

@@ -4,6 +4,7 @@ import localFont from 'next/font/local';
 import type { ReactNode } from 'react';
 import { Analytics } from '@vercel/analytics/react';
 import { SpeedInsights } from '@vercel/speed-insights/next';
+import { StructuredData } from '@/components/site/StructuredData';
 import { siteMetadata, siteSchemas } from '@/lib/site';
 import '@/styles/base.css';
 import '@/styles/button.css';
@@ -38,10 +39,7 @@ export default function SiteLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en" className={`${text.variable} ${notch.variable} ${code.variable}`}>
       <head>
-        <script
-          type="application/ld+json"
-          dangerouslySetInnerHTML={{ __html: JSON.stringify(siteSchemas) }}
-        />
+        <StructuredData data={siteSchemas} />
       </head>
       <body>
         <a href="#main" className="skip">

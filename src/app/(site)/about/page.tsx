@@ -8,19 +8,14 @@ import { StagePage } from '@/components/site/page/StagePage';
 import { Toolbox } from '@/components/site/page/Toolbox';
 import { Place } from '@/components/site/stage/Place';
 import { principles, tools } from '@/content/about';
+import { pageMetadata } from '@/lib/metadata';
 
-export const metadata: Metadata = {
-  title: 'About — Sebastian Sleczka',
+export const metadata: Metadata = pageMetadata({
+  title: 'About Sebastian Sleczka, Software Developer',
   description:
-    'Senior software developer and AI specialist with 10+ years of experience. I help startups ship faster with AI-powered development, custom agents, and hands-on engineering.',
-  alternates: { canonical: 'https://www.codewithseb.com/about' },
-  openGraph: {
-    images: ['/og'],
-    title: 'About — Sebastian Sleczka',
-    description:
-      'Senior software developer and AI specialist with 10+ years of experience building products that matter.',
-  },
-};
+    'Senior software developer and AI specialist, 10+ years in. How I work, what you can hold me to, and the tools I use in production.',
+  path: '/about',
+});
 
 /** What it is like to work with Seb: the principles, the tools and no biography. */
 export default function AboutPage() {

@@ -16,12 +16,14 @@ export interface Article extends Chapter {
   /** Short name of the subject. Only articles with chapters have one. */
   name?: string;
   chapters: Chapter[];
+  /** Tags of all its posts, in lower case. */
+  tags: string[];
 }
 
 const LAB_LINK = /https:\/\/github\.com\/sevastijan\/code-with-seb-blog\/tree\/[^\s)"']+/;
 
 /** Wraps a getter so that a build reads the content once. In development every call reads it again. */
-function once<T>(read: () => T): () => T {
+export function once<T>(read: () => T): () => T {
   let value: T | undefined;
   return () => (process.env.NODE_ENV === 'production' ? (value ??= read()) : read());
 }
@@ -49,9 +51,20 @@ export const getArticles = once((): Article[] => {
     .filter((post) => !laterChapters.has(post.slug))
     .map((post) => {
       const series = seriesByFirst.get(post.slug);
-      const chapters = (series?.posts ?? [post]).map(toChapter);
+      const parts = series?.posts ?? [post];
+      const chapters = parts.map(toChapter);
+      const tags = [...new Set(parts.flatMap((part) => part.tags ?? []))].map((tag) =>
+        tag.toLowerCase(),
+      );
       const minutes = chapters.reduce((sum, chapter) => sum + chapter.minutes, 0);
-      return { ...toChapter(post), minutes, category: post.category, name: series?.name, chapters };
+      return {
+        ...toChapter(post),
+        minutes,
+        category: post.category,
+        name: series?.name,
+        chapters,
+        tags,
+      };
     });
 });
 

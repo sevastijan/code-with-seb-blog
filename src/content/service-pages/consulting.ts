@@ -3,15 +3,9 @@ import type { ServicePage } from './types';
 /** Copy of /services/consulting. */
 export const consulting: ServicePage = {
   meta: {
-    title: 'Technical Consulting — Senior Engineering Judgment On Demand',
+    title: 'Technical Consulting & Code Review',
     description:
-      'Technical consulting for startups and scale-ups. Architecture review, AI strategy, code review, and senior engineering judgment — from someone who ships production code.',
-    openGraph: {
-      images: ['/og'],
-      title: 'Technical Consulting — Senior Engineering Judgment On Demand',
-      description:
-        'Technical consulting: architecture review, AI strategy, and code review from a senior software developer who ships production code.',
-    },
+      'Technical consulting for startups and scale-ups: architecture review, AI strategy, and code review from someone who ships production code.',
   },
   title: 'The hard technical calls, made with you.',
   lead: 'Architecture and code review, technology strategy, and a senior pair of hands in your codebase. From an engineer who still ships production code every week, 10+ years in.',

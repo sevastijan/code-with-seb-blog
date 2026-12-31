@@ -3,15 +3,9 @@ import type { ServicePage } from './types';
 /** Copy of /services/ai. */
 export const ai: ServicePage = {
   meta: {
-    title: 'AI Engineering — Agents, Automation & LLM Integration',
+    title: 'AI Engineering: Agents & LLM Integration',
     description:
-      'Practical AI that ships to production: custom agents, workflow automation, LLM integration, and retrieval on your own data. Proof of concept in days, production in weeks.',
-    openGraph: {
-      images: ['/og'],
-      title: 'AI Engineering — Agents, Automation & LLM Integration',
-      description:
-        'Practical AI that ships to production, not demos. Proof of concept in days, production in weeks.',
-    },
+      'Practical AI that ships to production: custom agents, workflow automation, LLM integration, and search over your own data. Proof of concept in days.',
   },
   title: 'Ship AI that earns its keep.',
   lead: 'I find where AI actually pays off in your business, prove it on your real data, and ship it to production. No hype, no demo-ware. 10+ years of engineering behind every call.',

@@ -1,5 +1,3 @@
-import type { Metadata } from 'next';
-
 /** A titled paragraph. */
 export interface Note {
   title: string;
@@ -31,7 +29,8 @@ export interface Question {
 
 /** Everything that a page of a service says. */
 export interface ServicePage {
-  meta: Metadata;
+  /** Title and description for search engines. */
+  meta: { title: string; description: string };
   title: string;
   lead: string;
   offers: OfferGroup;
