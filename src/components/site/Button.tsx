@@ -59,3 +59,20 @@ export function Button({ onClick, ...look }: ButtonLook & { onClick: () => void 
     </button>
   );
 }
+
+/** The button that sends a form. Its tile moves while the form is being sent. */
+export function SubmitButton({
+  state,
+  ...look
+}: ButtonLook & { state: 'idle' | 'busy' | 'done' | 'error' | 'off' }) {
+  return (
+    <button
+      type="submit"
+      className={classes(look)}
+      data-state={state === 'idle' ? undefined : state}
+      aria-disabled={state === 'busy' || state === 'off'}
+    >
+      <Face {...look} />
+    </button>
+  );
+}

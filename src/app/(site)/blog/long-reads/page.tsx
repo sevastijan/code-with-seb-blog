@@ -12,7 +12,7 @@ export const metadata: Metadata = {
   title,
   description,
   alternates: { canonical: 'https://www.codewithseb.com/blog/long-reads' },
-  openGraph: { title, description },
+  openGraph: { images: ['/og'], title, description },
 };
 
 /** The long articles with links to their chapters. */

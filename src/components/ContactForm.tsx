@@ -9,16 +9,6 @@ type FormStatus = 'idle' | 'sending' | 'success' | 'error';
 // Cloudflare Turnstile. The widget only appears when the site key is set.
 const TURNSTILE_SITE_KEY = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY;
 
-declare global {
-  interface Window {
-    turnstile?: {
-      render: (el: HTMLElement, options: Record<string, unknown>) => string;
-      reset: (widgetId?: string) => void;
-      remove: (widgetId: string) => void;
-    };
-  }
-}
-
 const budgetOptions = [
   { value: '$5,000 - $10,000', label: '$5k–10k' },
   { value: '$10,000 - $25,000', label: '$10k–25k' },

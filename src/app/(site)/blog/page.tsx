@@ -12,6 +12,7 @@ export const metadata: Metadata = {
     'Practical insights on AI automation, web development, and technical leadership. Code examples, architecture patterns, and lessons from real projects.',
   alternates: { canonical: 'https://www.codewithseb.com/blog' },
   openGraph: {
+    images: ['/og'],
     title,
     description:
       'Practical insights on AI automation, web development, and technical leadership from real projects.',

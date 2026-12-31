@@ -1,7 +1,7 @@
 import Link from 'next/link';
 import type { Article } from '@/lib/articles';
 import { ButtonLink } from '../Button';
-import { Place } from './Place';
+import { Place } from '../stage/Place';
 
 /** The newest articles on a dark page, beside the chrome mark. */
 export function LatestArticles({ articles, total }: { articles: Article[]; total: number }) {
@@ -9,7 +9,7 @@ export function LatestArticles({ articles, total }: { articles: Article[]; total
   const note = ({ category, minutes }: Article) => `${category}, ${minutes} min read`;
 
   return (
-    <section id="blog" data-dark="1">
+    <section className="split" data-dark="1">
       <div className="beside">
         <Place half="s" turn={0.35} />
       </div>

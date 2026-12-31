@@ -2,17 +2,21 @@
 
 import { useEffect, useRef } from 'react';
 
-/** Marks the service nearest to the reading line; the chrome bracket flies to it. */
-function followServices(root: HTMLElement): () => void {
-  const places = [...root.querySelectorAll<HTMLElement>('#services [data-half="b"]')];
+/** Marks the entry nearest to the reading line in each list, because the chrome bracket flies to it. */
+function followRows(root: HTMLElement): () => void {
+  const lists = [...root.querySelectorAll('.rows')].map((list) => [
+    ...list.querySelectorAll<HTMLElement>('[data-half="b"]'),
+  ]);
   const update = () => {
     const line = innerHeight * 0.42;
-    const distances = places.map((place) => {
-      const { top, bottom } = place.parentElement!.getBoundingClientRect();
-      return top > line ? top - line : Math.max(0, line - bottom);
-    });
-    const nearest = distances.indexOf(Math.min(...distances));
-    places.forEach((place, i) => place.classList.toggle('on', i === nearest));
+    for (const places of lists) {
+      const distances = places.map((place) => {
+        const { top, bottom } = place.parentElement!.getBoundingClientRect();
+        return top > line ? top - line : Math.max(0, line - bottom);
+      });
+      const nearest = distances.indexOf(Math.min(...distances));
+      places.forEach((place, i) => place.classList.toggle('on', i === nearest));
+    }
   };
   update();
   addEventListener('scroll', update, { passive: true });
@@ -23,18 +27,18 @@ function followServices(root: HTMLElement): () => void {
   };
 }
 
-/** The chrome mark behind the home page. The page works without it when the browser has no WebGL. */
+/** The chrome mark behind a page. The page works without it when the browser has no WebGL. */
 export function ChromeMark() {
   const canvas = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
     const element = canvas.current!;
-    const root = element.closest<HTMLElement>('.home-page')!;
-    const stopFollowing = followServices(root);
+    const root = element.closest<HTMLElement>('.stage-page')!;
+    const stopFollowing = followRows(root);
     let dispose = () => {};
     let gone = false;
 
-    import('../stage/stage')
+    import('./stage')
       .then(({ ChromeStage }) => {
         if (gone) return;
         const stage = new ChromeStage({
@@ -43,7 +47,7 @@ export function ChromeMark() {
           onNight: (night) => root.classList.toggle('dark', night),
         });
         dispose = () => stage.dispose();
-        const hero = root.querySelector<HTMLElement>('#hero [data-half="s"]');
+        const hero = root.querySelector<HTMLElement>('main > section:first-child [data-half="s"]');
         if (hero) stage.grab(hero);
       })
       .catch((error) => {
