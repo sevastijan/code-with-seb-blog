@@ -5,12 +5,14 @@ import { Entries, Entry } from '@/components/site/page/Entries';
 import { PageHero } from '@/components/site/page/PageHero';
 import { StagePage } from '@/components/site/page/StagePage';
 import { projects } from '@/content/projects';
+import { pageMetadata } from '@/lib/metadata';
 
-export const metadata: Metadata = {
-  title: 'Work',
-  description: 'Selected projects showcasing AI automation and web development.',
-  alternates: { canonical: 'https://www.codewithseb.com/work' },
-};
+export const metadata: Metadata = pageMetadata({
+  title: 'Work: AI Automation & Web Projects',
+  description:
+    'Selected projects in AI automation and web development: the problem, how it was solved and what it was built with.',
+  path: '/work',
+});
 
 /** Selected projects, told without numbers that nobody confirmed. */
 export default function WorkPage() {

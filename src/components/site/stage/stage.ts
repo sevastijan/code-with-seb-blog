@@ -26,6 +26,9 @@ const smooth = (value: number) => {
 /** Share of a distance to cover in `dt` seconds, the same at every frame rate. */
 const chase = (dt: number, speed: number) => 1 - Math.exp(-dt * speed);
 
+/** Lets the browser handle taps and scrolling between two heavy steps. */
+const pause = () => new Promise((resolve) => setTimeout(resolve));
+
 interface Solid {
   mesh: THREE.Mesh;
   uniforms: ChromeUniforms;
@@ -85,7 +88,6 @@ export class ChromeStage {
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
     this.camera.position.z = DISTANCE;
-    this.scene.environment = createStudio(this.renderer);
     this.addWallAndSun();
     this.halves = [this.createHalf(1), this.createHalf(-1)];
     this.whole = this.createSolid(wholeCorners());
@@ -96,6 +98,19 @@ export class ChromeStage {
       passive: true,
       signal: this.listeners.signal,
     });
+    this.start();
+  }
+
+  /** Prepares light and shaders in separate steps before the first frame, so that the page stays responsive. */
+  private async start(): Promise<void> {
+    const { signal } = this.listeners;
+    await pause();
+    if (signal.aborted) return;
+    this.scene.environment = createStudio(this.renderer);
+    await pause();
+    if (signal.aborted) return;
+    await this.renderer.compileAsync(this.scene, this.camera);
+    if (signal.aborted) return;
     this.frame = requestAnimationFrame(this.tick);
   }
 
@@ -171,7 +186,7 @@ export class ChromeStage {
 
     this.sun.position.set(-4, 7, 12);
     this.sun.castShadow = true;
-    this.sun.shadow.mapSize.set(2048, 2048);
+    this.sun.shadow.mapSize.setScalar(innerWidth < 800 ? 1024 : 2048);
     this.sun.shadow.radius = 8;
     this.sun.shadow.normalBias = 0.04;
     this.scene.add(wall, this.sun);

@@ -5,19 +5,14 @@ import { Entries, Entry, Steps } from '@/components/site/page/Entries';
 import { PageHero } from '@/components/site/page/PageHero';
 import { StagePage } from '@/components/site/page/StagePage';
 import { services, steps } from '@/content/services';
+import { pageMetadata } from '@/lib/metadata';
 
-export const metadata: Metadata = {
-  title: 'Services — AI Automation, Development & Technical Consulting',
+export const metadata: Metadata = pageMetadata({
+  title: 'AI, Web Development & Consulting Services',
   description:
-    'AI automation, production-grade web development, and technical consulting. From custom AI agents to full-stack applications — shipped in days, not months.',
-  alternates: { canonical: 'https://www.codewithseb.com/services' },
-  openGraph: {
-    images: ['/og'],
-    title: 'Services — AI Automation, Development & Technical Consulting',
-    description:
-      'AI automation, production-grade web development, and technical consulting. Shipped in days, not months.',
-  },
-};
+    'AI automation, production-grade web development, and technical consulting. From custom AI agents to full-stack applications, by the person who writes the code.',
+  path: '/services',
+});
 
 /** Points of a service under a small heading. */
 function Points({ title, items }: { title: string; items: string[] }) {

@@ -7,8 +7,10 @@ import { PageHero } from '@/components/site/page/PageHero';
 import { Questions } from '@/components/site/page/Questions';
 import { StagePage } from '@/components/site/page/StagePage';
 import { Toolbox } from '@/components/site/page/Toolbox';
+import { StructuredData } from '@/components/site/StructuredData';
 import { servicePages } from '@/content/service-pages';
-import { siteUrl } from '@/lib/site';
+import { pageMetadata } from '@/lib/metadata';
+import { breadcrumbSchema, serviceSchema } from '@/lib/schema';
 
 interface Props {
   params: { slug: string };
@@ -23,19 +25,26 @@ export function generateStaticParams() {
 
 /** Title and description of a service. */
 export function generateMetadata({ params }: Props): Metadata {
-  return {
-    ...servicePages[params.slug].meta,
-    alternates: { canonical: `${siteUrl}/services/${params.slug}` },
-  };
+  return pageMetadata({ ...servicePages[params.slug].meta, path: `/services/${params.slug}` });
 }
 
 /** Everything about one service, ending with the contact form. */
 export default function ServicePage({ params }: Props) {
-  const { title, lead, offers, engagements, promises, stack, steps, questions, contact } =
+  const path = `/services/${params.slug}`;
+  const { meta, title, lead, offers, engagements, promises, stack, steps, questions, contact } =
     servicePages[params.slug];
 
   return (
     <StagePage>
+      <StructuredData
+        data={[
+          serviceSchema(meta.title, meta.description, path),
+          breadcrumbSchema([
+            { name: 'Services', path: '/services' },
+            { name: meta.title, path },
+          ]),
+        ]}
+      />
       <PageHero title={title} lead={lead}>
         <ButtonLink href="#contact" size="l">
           Start a project

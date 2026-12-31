@@ -3,17 +3,13 @@ import { Cover } from '@/components/site/blog/Cover';
 import { LongReads } from '@/components/site/blog/LongReads';
 import { SiteHeader } from '@/components/site/SiteHeader';
 import { getArticles } from '@/lib/articles';
+import { pageMetadata } from '@/lib/metadata';
 
 const title = 'Long reads with chapters';
 const description =
   'Long articles that cover one subject from start to finish, with chapters, tests and code you can run yourself.';
 
-export const metadata: Metadata = {
-  title,
-  description,
-  alternates: { canonical: 'https://www.codewithseb.com/blog/long-reads' },
-  openGraph: { images: ['/og'], title, description },
-};
+export const metadata: Metadata = pageMetadata({ title, description, path: '/blog/long-reads' });
 
 /** The long articles with links to their chapters. */
 export default function LongReadsPage() {

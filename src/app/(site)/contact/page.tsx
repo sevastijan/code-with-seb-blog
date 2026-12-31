@@ -5,19 +5,14 @@ import { Questions } from '@/components/site/page/Questions';
 import { StagePage } from '@/components/site/page/StagePage';
 import { Place } from '@/components/site/stage/Place';
 import { contactQuestions } from '@/content/contact';
+import { pageMetadata } from '@/lib/metadata';
 
-export const metadata: Metadata = {
-  title: "Contact — Let's Talk About Your Project",
+export const metadata: Metadata = pageMetadata({
+  title: 'Contact: Tell Me Where It Is Stuck',
   description:
     "Have a project in mind? Let's discuss AI automation, web development, or a technical consulting engagement. I respond within 24 hours.",
-  alternates: { canonical: 'https://www.codewithseb.com/contact' },
-  openGraph: {
-    images: ['/og'],
-    title: "Contact — Let's Talk About Your Project",
-    description:
-      "Have a project in mind? Let's discuss AI automation, web development, or a technical consulting engagement.",
-  },
-};
+  path: '/contact',
+});
 
 const EMAIL = 'hello@codewithseb.com';
 

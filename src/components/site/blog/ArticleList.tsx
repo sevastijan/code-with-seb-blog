@@ -1,17 +1,10 @@
 'use client';
 
-import Link from 'next/link';
 import { useState } from 'react';
-import type { Article } from '@/lib/articles';
 import { formatMonth } from '@/lib/format';
 import { Button } from '../Button';
+import { ArticleRow, type ListedArticle } from './ArticleRow';
 import { ListTabs } from './ListTabs';
-
-/** What the list shows about an article. */
-export type ListedArticle = Pick<
-  Article,
-  'slug' | 'title' | 'excerpt' | 'date' | 'category' | 'minutes'
->;
 
 const PAGE = 24;
 const ALL = 'All';
@@ -40,6 +33,8 @@ function countTopics(articles: ListedArticle[]): [topic: string, count: number][
 export function ArticleList({ articles }: { articles: ListedArticle[] }) {
   const [view, setView] = useState(remembered);
   const found = articles.filter(({ category }) => view.topic === ALL || category === view.topic);
+  // Every article stays in the page, so that search engines find links to the older ones too.
+  const shown = new Set(found.slice(0, view.limit));
   const left = found.length - view.limit;
 
   /** Changes the view and remembers it. */
@@ -67,23 +62,11 @@ export function ArticleList({ articles }: { articles: ListedArticle[] }) {
         </div>
       </div>
 
-      {byMonth(found.slice(0, view.limit)).map(([month, list]) => (
-        <section className="month" key={month}>
+      {byMonth(found).map(([month, list]) => (
+        <section className="month" key={month} hidden={!shown.has(list[0])}>
           <h2>{month}</h2>
-          {list.map(({ slug, title, excerpt, category, minutes }) => (
-            <article className="row" key={slug}>
-              <h3>
-                <Link href={`/blog/${slug}`} prefetch={false}>
-                  {title}
-                </Link>
-              </h3>
-              <div>
-                <p>{excerpt}</p>
-                <p className="note">
-                  {category}, {minutes} min
-                </p>
-              </div>
-            </article>
+          {list.map((article) => (
+            <ArticleRow key={article.slug} article={article} hidden={!shown.has(article)} />
           ))}
         </section>
       ))}
