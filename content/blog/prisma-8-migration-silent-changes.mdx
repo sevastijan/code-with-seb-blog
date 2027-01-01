@@ -1,0 +1,295 @@
+---
+title: 'Prisma 8 Migration: 7 Bugs TypeScript Does Not Catch'
+date: '2027-01-01'
+category: 'Development'
+tags: ['prisma', 'postgresql', 'typescript', 'nodejs', 'migration']
+draft: false
+featured: false
+author: 'Sebastian'
+excerpt: 'I ran Prisma 7 and 8 on one database. Seven ported functions passed strict TypeScript and all seven misbehaved. See each Prisma 8 migration bug and its fix.'
+---
+
+The loud part of a Prisma 8 migration is harmless. `prisma generate` stops with an error, your build turns red, and you know where you stand. The expensive part comes later, when every query is rewritten, `tsc` is green, and your API answers 200 to an update of a row that does not exist.
+
+I ran the same operations through Prisma 7.10.1 and Prisma 8.0.1 on one PostgreSQL 18 database. Then I ported seven functions the obvious way, almost word for word. All seven passed `tsc` in strict mode. All seven behaved differently than before.
+
+Prisma documents these changes, but spread over several pages. Here they are in one place, each with the measured difference and the fix.
+
+## Should you migrate to Prisma 8 now?
+
+You have time. Prisma 8.0.1 came out on December 22, 2026 as the [first stable release](https://www.prisma.io/docs/orm/release-status), and Prisma 7 gets fixes until June 22, 2028.
+
+| Your project | My advice |
+| --- | --- |
+| Prisma 7 on PostgreSQL 15 or newer | Pin version 7 today, then move one route at a time |
+| Prisma 7 on SQL Server or CockroachDB | Stay. Prisma 8 does not support them |
+| Prisma 7 on MySQL, MariaDB or SQLite | Wait. Support is in Early Access |
+| Prisma 7 with JSON path filters or nested `upsert` | Check the [list of missing features](https://www.prisma.io/docs/orm/coming-from-prisma-orm-7) first |
+| Prisma 6 | Move now, to 7 or 8. Its support ended on November 19, 2026 |
+
+Most projects have not moved yet. In the last week of December, Prisma 8 made up 3% of the [weekly downloads on npm](https://api.npmjs.org/versions/prisma/last-week), Prisma 7 had 49% and Prisma 6 had 32%.
+
+One thing cannot wait. `npm install prisma` and `npx prisma` now give you version 8, also in a CI job or a Dockerfile that never asked for it. Pin it:
+
+```bash
+npm install --save-dev prisma@7
+npx prisma@7 migrate deploy
+```
+
+## What fails loudly
+
+These problems report themselves, so I keep them short:
+
+- **Old commands.** `generate`, `migrate dev`, `migrate deploy` and `db push` stop with `CLI.V7_COMMAND` and exit code 2. The message names the replacement.
+- **Old versions.** You need PostgreSQL 15, TypeScript 5.9 and Node.js 22.18, 24.11 or 26.
+- **Filters with `undefined`.** Prisma 7 dropped such a filter and matched every row. Prisma 8 throws `ORM.ARGUMENT_INVALID`.
+- **Delete without a filter.** It throws `ORM.WHERE_MISSING`.
+
+The last two are good news. They turn old silent bugs into visible ones. For this group, [the walkthrough by Thanush BD](https://www.thanush.co.in/blog/prisma-8-upgrade-what-breaks) prints the error messages.
+
+## Seven Prisma 8 changes that compile
+
+Every line below is measured, with the same rows for both versions.
+
+| Operation | Prisma 7 | Prisma 8 |
+| --- | --- | --- |
+| Update or delete a missing row | Throws `P2025` | Returns `null` |
+| Insert a duplicate | Error with code `P2002` | Error with `sqlState` `23505`, no `code` |
+| Page after row 2, one row skipped by hand | 3, 4 | 4, 5 |
+| Read a `@db.Date` field | `Date` object | String `2027-01-15` |
+| 50 lookups by ID in parallel | 1 SQL statement | 50 SQL statements |
+| Transaction that takes 6 seconds | Fails after 5 seconds | Commits |
+| Sum over a `BigInt` column | `bigint` | `number`, throws above 2^53 - 1 |
+
+### 1. A missing row is not an error anymore
+
+In Prisma 7, `update()` and `delete()` threw `P2025` when nothing matched. Many APIs build their 404 answer on that. In Prisma 8, `updateFirst()` and `deleteFirst()` return `null`.
+
+```typescript
+// Compiles, and answers 200 for an author that does not exist
+export async function renameAuthor(id: number, name: string) {
+  try {
+    await Author.where({ id }).updateFirst({ name });
+    return { status: 200 };
+  } catch (error: any) {
+    if (error.code === 'P2025') return { status: 404 };
+    throw error;
+  }
+}
+```
+
+The fix is shorter than the original:
+
+```typescript
+export async function renameAuthor(id: number, name: string) {
+  const author = await Author.where({ id }).updateFirst({ name });
+  return author ? { status: 200 } : { status: 404 };
+}
+```
+
+I would look for this bug first, because it leaves no trace: no exception, no log line, no failed request. Search for every `updateFirst` and `deleteFirst` whose result nobody reads.
+
+### 2. P2002 is gone
+
+There are no `P` codes in Prisma 8. An error from the database carries the standard SQL state in `sqlState`: `23505` for a unique violation, `23503` for a foreign key.
+
+If you check `error.code === 'P2002'` on an `any`, the code compiles and the branch never runs. A friendly "this email is taken" becomes a 500. The same happens with `instanceof Prisma.PrismaClientKnownRequestError` while both versions are installed, because Prisma 8 throws a different class.
+
+```typescript
+/** True when PostgreSQL refused a write because of a unique constraint. */
+export function isUniqueViolation(error: unknown): boolean {
+  return error instanceof Error && 'sqlState' in error && error.sqlState === '23505';
+}
+```
+
+Check retry logic too. Code that retries a transaction on `P2034` needs the SQL states `40001` and `40P01` now. And if a unique constraint protects you from [double charges on a retried request](/blog/idempotency-key-postgres), this branch is the one that matters most.
+
+### 3. Cursor pagination skips a row
+
+In Prisma 7, a page that starts at `cursor` includes the cursor row, so the usual code adds `skip: 1`. In Prisma 8, `cursor()` already leaves that row out.
+
+Port `skip: 1` as `offset(1)` and every page after the first loses a row. My test data had rows 1 to 6. The page after row 2 returned 4 and 5, and row 3 never appeared on any page.
+
+```typescript
+// Right: no offset
+Post.orderBy((p) => p.id.asc()).cursor({ id: lastId }).limit(20).all();
+```
+
+The opposite mistake exists as well. If your old query had no `skip: 1` on purpose, its pages now start one row later.
+
+### 4. Date fields change your API
+
+A field with `@db.Date` now reads as a string. `tsc` catches `post.eventDay.toISOString()`, but not code that only passes the value on:
+
+```typescript
+// Prisma 7: {"eventDay":"2027-01-15T00:00:00.000Z"}
+// Prisma 8: {"eventDay":"2027-01-15"}
+return JSON.stringify({ eventDay: post.eventDay });
+```
+
+The new format is better. A day has no time, and `T00:00:00.000Z` has always produced off-by-one days in browsers west of UTC. But it is a change of your public contract, and a mobile app that parses the long form finds out first. Decide whether you [version the change](/blog/api-versioning-breaking-changes) or convert the value at the edge.
+
+`@db.Time` and `@db.Timetz` read as strings too. Plain `DateTime` stays a `Date`.
+
+### 5. Parallel lookups are not batched
+
+This one costs performance, not correctness. Prisma 7 collected all `findUnique()` calls of one tick and [sent them as one query](https://www.prisma.io/docs/orm/v7/prisma-client/queries/advanced/query-optimization-performance). A GraphQL API can avoid the N+1 problem this way without anybody noticing.
+
+Prisma 8 has no such batching. I ran 50 lookups in a `Promise.all`:
+
+| Code | SQL statements |
+| --- | --- |
+| Prisma 7, `findUnique()` | 1 |
+| Prisma 8, `whereUnique().first()` | 50 |
+| Prisma 8, one query with `in()` | 1 |
+
+If you have resolvers, put a [DataLoader](/blog/graphql-vs-rest-vs-trpc-data-layer-guide) in front of them with this function:
+
+```typescript
+/** One query for all ids, returned in the order of the input. */
+export async function loadAuthors(ids: number[]) {
+  const rows = await Author.where((a) => a.id.in(ids)).all();
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return ids.map((id) => byId.get(id) ?? null);
+}
+```
+
+Relations went the other way. Loading authors with their posts took two statements on Prisma 7 and one on Prisma 8. So `include()` is usually the better fix when you know in advance what you need.
+
+### 6. Transactions have no time limit
+
+Prisma 7 stopped an interactive transaction [after 5 seconds by default](https://www.prisma.io/docs/orm/v7/prisma-client/queries/transactions). Prisma 8 has [no limit unless you set one](https://www.prisma.io/docs/orm/fundamentals/transactions). My transaction with a pause of 6 seconds failed on 7 and was committed on 8.
+
+That sounds friendlier. But a slow HTTP call inside a transaction now holds its connection and its row locks for as long as the call takes. Before, the limit protected your pool from that code. Put it back for the whole client:
+
+```typescript
+export const db = postgres({
+  contract,
+  url: process.env['DATABASE_URL']!,
+  transactionOptions: { timeout: 5000 },
+});
+```
+
+A transaction that runs out of time now fails with `RUNTIME.TRANSACTION_TIMEOUT`, and its writes are rolled back. In my test, the changed row had its old value again. `maxWait` has no replacement.
+
+### 7. Sums of BigInt return a number
+
+`sum()` over a `BigInt` column returned a `bigint`. Now it returns a `number`, and a total above 9,007,199,254,740,991 throws `RUNTIME.DECODE_FAILED`. Throwing is better than rounding. But the error waits until your data is large enough.
+
+Use `sumBigInt()` for totals that can grow that far, such as bytes or amounts in very small units:
+
+```typescript
+const { total } = await Post.aggregate((agg) => ({ total: agg.sumBigInt('reads') }));
+```
+
+Single values are safe. Reading the field and `max()` still return a `bigint`.
+
+## Two database traps in a Prisma 8 migration
+
+### Hand-written SQL is missing from the baseline
+
+When Prisma 8 takes over your migrations, it writes a baseline from your schema and you delete `prisma/migrations`. Everything you once added there by hand is not in the schema: views, triggers, checks, partial indexes. Your production database keeps these objects. Every new database, in CI or for a preview, [starts without them](https://atlasgo.io/blog/2026/12/23/prisma-8-migrations).
+
+I added a view, a `CHECK` and a partial unique index to the old database, then created a new one from the baseline. None of the three arrived. `prisma db verify` called both databases correct:
+
+```text
+✔ The database's contract signature and schema match the contract
+```
+
+The flag that helps is `--strict`. Run it on the old database after you signed it, and before you delete anything:
+
+```bash
+npx prisma db verify --strict
+```
+
+```text
+├─ ✘ extra: database/public/Post/index:one_title_per_author
+└─ ✘ extra: database/public/Post/check:price_positive
+```
+
+It found the index and the check. It did not report the view. So search your old migration files for `CREATE VIEW`, `CREATE FUNCTION` and `CREATE TRIGGER` as well, and copy what you find into the baseline as a `rawSql` step. The Atlas article above shows a complete one.
+
+A missing partial unique index is the worst of these. Your tests pass on the new database because nothing stops the duplicate.
+
+### Your application role needs new rights
+
+Prisma 8 keeps its records in a new schema called `prisma`, and the client reads a signature from it. If your app connects with a [role that only has rights on its own tables](/blog/postgres-row-level-security), that read is refused.
+
+On 8.0.1, my client logged `CONTRACT.SIGNATURE_READ_FAILED` and then ran the query normally. [Another test](https://www.thanush.co.in/blog/prisma-8-upgrade-what-breaks) describes it as a failure that stops the client, so do not rely on my result. Two grants remove the problem:
+
+```sql
+GRANT USAGE ON SCHEMA prisma TO app;
+GRANT SELECT ON prisma.signatures TO app;
+```
+
+## What did not change
+
+I also checked these, and they still work as before:
+
+- **`createdAt` in a database that is not in UTC.** [A test on a release candidate](https://fabwaseem.com/blog/prisma-8) found times shifted by 5 hours. On 8.0.1, with the database set to Asia/Karachi, the difference was 0 minutes.
+- **Wildcards in a search.** `contains: '50%'` in Prisma 7 also matched "Save 500 files", because `%` was never escaped. With `like()` you write the wildcards yourself and get the same result, with the same weakness.
+- **Empty results.** A filter with an empty list returns no rows, and a sum over no rows is `null`, in both versions.
+- **The old client.** Prisma 7 kept reading and writing after I signed the database with Prisma 8.
+
+## A Prisma 7 to 8 upgrade order that limits the risk
+
+Prisma describes two ways: [everything in one pass](https://www.prisma.io/docs/guides/upgrade-prisma-orm/postgresql) or [route by route](https://www.prisma.io/docs/guides/upgrade-prisma-orm/postgresql-incremental), with both clients on one database. I recommend the second for anything in production. With the silent changes above, you want to compare answers while the old code still runs.
+
+1. Pin `prisma` and `@prisma/client` to version 7 everywhere, including Dockerfiles.
+2. Deploy all pending Prisma 7 migrations. `db sign` refuses a database that differs from the schema.
+3. Run `npx prisma@latest orm init --from-prisma7-schema prisma/schema.prisma`. It keeps the old tool as `prisma7`.
+4. Write one test per endpoint for the unhappy path: a missing row, a duplicate, the second page. Run them against Prisma 7 first.
+5. Move a read-only route, then one that writes. Run the same tests against Prisma 8.
+6. Compare the number of SQL statements for your busiest endpoints.
+7. Hand over the migrations last, after `db verify --strict` and a search through the old SQL files.
+
+Step 4 is easy to skip, and it is the one that finds bugs 1, 2 and 3. Tests that mock the client prove nothing here, because a mock still throws `P2025` if you told it to.
+
+### What to search for
+
+```bash
+grep -rnE "P20[0-9]{2}|PrismaClientKnownRequestError" src
+grep -rnE "updateFirst|deleteFirst" src
+grep -rnE "cursor\(|offset\(1\)" src
+grep -rnE "@db\.(Date|Time|Timetz)\b" prisma
+grep -rnE "\.transaction\(" src
+grep -rnE "\.sum\(" src
+grep -rn "_count" src views
+```
+
+The last line covers templates. A relation count is now on the relation itself, `author.posts` and not `author._count.posts`, and a template engine prints an empty string without complaint.
+
+## The short version
+
+Prisma 8 is a new ORM with your old schema. The compiler checks the names of the new calls, but it cannot know that your code expected an exception, a 5 second limit or a batch.
+
+Pin version 7 today. When you move, go route by route, test the unhappy paths against both clients, and read every result of `updateFirst()`. If you are not sure that you want to rewrite every query for Prisma at all, this is also a fair moment to [compare it with Drizzle](/blog/drizzle-vs-prisma-2026-typescript-orm-decision).
+
+The [lab with both clients](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/prisma-8) runs in about a minute. Replace its schema with yours and see what changes for you.
+
+## References
+
+### Sources
+- [Prisma: release status](https://www.prisma.io/docs/orm/release-status) - dates, support of versions 6 and 7, how to pin
+- [Prisma: changelog of Prisma 8](https://github.com/prisma/orm/blob/main/CHANGELOG.md) - what is stable and what is Early Access
+- [Prisma: supported versions](https://www.prisma.io/docs/orm/supported-versions) - PostgreSQL, Node.js and TypeScript
+- [Prisma: coming from Prisma ORM 7](https://www.prisma.io/docs/orm/coming-from-prisma-orm-7) - mapping of commands and queries, missing features, `sqlState`
+- [Prisma: upgrade in one pass](https://www.prisma.io/docs/guides/upgrade-prisma-orm/postgresql) - cursor, date and count differences
+- [Prisma: upgrade route by route](https://www.prisma.io/docs/guides/upgrade-prisma-orm/postgresql-incremental) - both clients side by side
+- [Prisma: writing data](https://www.prisma.io/docs/orm/fundamentals/writing-data) - `updateFirst()` and `deleteFirst()` return `null`
+- [Prisma: transactions in version 8](https://www.prisma.io/docs/orm/fundamentals/transactions) and [in version 7](https://www.prisma.io/docs/orm/v7/prisma-client/queries/transactions) - time limits
+- [Prisma: ORM client reference](https://www.prisma.io/docs/orm/reference/orm-client) - return types of `sum()` and `sumBigInt()`
+- [Prisma: query optimization in version 7](https://www.prisma.io/docs/orm/v7/prisma-client/queries/advanced/query-optimization-performance) - batching of `findUnique()`
+- [Atlas: Prisma 8 migrations](https://atlasgo.io/blog/2026/12/23/prisma-8-migrations) - what the baseline does not contain
+- [Thanush BD: what breaks moving from Prisma 7](https://www.thanush.co.in/blog/prisma-8-upgrade-what-breaks) - the loud errors and the role problem
+- [Waseem Anjum: Prisma 8 vs Prisma 7](https://fabwaseem.com/blog/prisma-8) - the time zone test on a release candidate
+- [npm: downloads per version](https://api.npmjs.org/versions/prisma/last-week) - read on January 1, 2027
+- [Lab code](https://github.com/sevastijan/code-with-seb-blog/tree/main/labs/prisma-8) - both clients, the ported and the fixed functions, full output
+
+### Further Reading
+- [Prisma: optional filters](https://www.prisma.io/docs/orm/fundamentals/optional-filters) - how to write filters that may have no value
+- [Prisma: applying a migration](https://www.prisma.io/docs/orm/migrations/applying-a-migration) - the new deploy step in a pipeline
+
+---
+
+~Seb 👊
