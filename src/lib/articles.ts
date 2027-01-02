@@ -93,13 +93,6 @@ export function findLab(slug: string): string | null {
   return getPostBySlug(slug)?.content.match(LAB_LINK)?.[0] ?? null;
 }
 
-/** Number of articles that link to code a reader can run. */
-export const countArticlesWithCode = once(
-  () =>
-    getArticles().filter((article) => article.chapters.some((chapter) => findLab(chapter.slug)))
-      .length,
-);
-
 /** The newest other article on the same topic, or the newest one at all. */
 export function getNextArticle(article: Article): Article | undefined {
   const others = getArticles().filter((other) => other.slug !== article.slug);

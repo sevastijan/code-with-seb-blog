@@ -1,11 +1,11 @@
-import Image from 'next/image';
 import { ButtonLink } from '@/components/site/Button';
 import { LatestArticles } from '@/components/site/home/LatestArticles';
+import { QueryRepair } from '@/components/site/home/QueryRepair';
 import { Place } from '@/components/site/stage/Place';
 import { Services } from '@/components/site/home/Services';
 import { Closing } from '@/components/site/page/Closing';
 import { StagePage } from '@/components/site/page/StagePage';
-import { countArticlesWithCode, getArticles } from '@/lib/articles';
+import { getArticles } from '@/lib/articles';
 import '@/styles/home.css';
 
 const LATEST = 5;
@@ -37,18 +37,7 @@ export default function HomePage() {
         </div>
       </section>
 
-      <section id="intro">
-        <Place half="a" turn={0.5} />
-        <h2>I show my work.</h2>
-        <div className="me">
-          <Image src="/brand/seb.jpg" width={80} height={80} alt="Seb" />
-          <p>
-            I test it, write down what broke and publish the code.
-            <span>{countArticlesWithCode()} articles link to code you can run yourself.</span>
-          </p>
-        </div>
-        <Place half="b" turn={-0.5} />
-      </section>
+      <QueryRepair />
 
       <Services />
       <LatestArticles articles={articles.slice(0, LATEST)} total={articles.length} />
