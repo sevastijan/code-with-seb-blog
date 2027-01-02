@@ -13,14 +13,15 @@ import '@/styles/search.css';
 import '@/styles/footer.css';
 
 // Stack Sans is newer than the font list of this Next.js version, so its files live in the repository.
+// They are public because the e-mails use them as well.
 const text = localFont({
-  src: '../../fonts/stack-sans-text-latin.woff2',
+  src: '../../../public/fonts/stack-sans-text-latin.woff2',
   weight: '300 700',
   variable: '--font-text',
   display: 'swap',
 });
 const notch = localFont({
-  src: '../../fonts/stack-sans-notch-latin.woff2',
+  src: '../../../public/fonts/stack-sans-notch-latin.woff2',
   weight: '400 700',
   variable: '--font-notch',
   display: 'swap',
